@@ -389,6 +389,7 @@ Helio is listed in the official MCP registry as `so.helio/helio`. The entry runs
 - **[Getting Started](./docs/getting-started.md)**: Install and configure in 5 minutes
 - **[Configuration Reference](./docs/configuration.md)**: Every YAML option explained
 - **[Policy Guide](./docs/policies.md)**: How to write rules with examples
+- **[Policy Recipes](./docs/policy-recipes.md)**: Copy-paste snippets for common governance policies
 - **[Scanning an upstream](./docs/policies.md#scanning-an-upstream-helio-scan)**: `helio scan` prints an MCP server's real tool surface, with hint provenance, coverage and argument candidates, before the proxy runs
 - **[Approval Workflows](./docs/approvals.md)**: Slack, webhook, and dashboard approvals
 - **[Audit Trail](./docs/audit.md)**: What's recorded, how to search, how to export
