@@ -99,6 +99,21 @@ The attribution fields and the context fields are optional-absent: `session_sour
 
 > **Note:** The sideband binds to `127.0.0.1` by default, which an external system cannot reach. If the callback comes from another host, set `dashboard.host` to a reachable interface — Helio warns at startup when a webhook channel is configured against a loopback-bound sideband. The dashboard must also stay enabled while a webhook channel is configured (`dashboard.enabled: false` plus a webhook channel is a startup error).
 
+#### Email approvals via webhook relay
+
+Helio does not include a native email approval channel. To deliver approvals by email, point a `webhook` channel at an email-sending service or a small relay that you operate.
+
+A typical relay flow is:
+
+1. Receive the webhook `approval_requested` payload.
+2. Render an email with the ticket summary and two action links: **Approve** and **Deny**.
+3. When a recipient clicks a link, have the relay call the dashboard callback API with `Authorization: Bearer <api_secret>`:
+   - `POST /api/approvals/:id/approve` with `{ "approved_by": "email-relay" }`
+   - `POST /api/approvals/:id/deny` with `{ "denied_by": "email-relay", "reason": "Denied from email" }`
+4. Return a short confirmation page from the relay so the email recipient sees the final decision.
+
+Use relay-hosted links rather than putting secrets directly in email URLs. The relay should keep the API secret server-side, verify who is allowed to act on the email, and then perform the POST to Helio.
+
 ### Slack
 
 The Slack channel sends a Block Kit message with interactive Approve and Deny buttons to a Slack channel. When a user clicks a button, Helio resolves the ticket and updates the message with the result. The card shows the arguments as JSON up to 2,000 characters; a longer value ends with an ellipsis, and the section is kept under Slack's 3,000-character limit.
