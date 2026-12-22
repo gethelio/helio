@@ -154,6 +154,7 @@ test(proxy): add rate limiter edge case coverage
 - Test files live alongside the source: `engine.ts` → `engine.test.ts`.
 - Aim for meaningful coverage of behavior, not line-count metrics. Test the cases that matter: happy path, error cases, and edge cases around policy matching and transaction controls.
 - Integration tests that spin up the proxy and send real MCP requests go in `packages/proxy/src/__tests__/`.
+- Derive a fixture's dates from the current time when the code under test compares them with the clock, for example rows read back through `AuditStore`, which deletes rows older than its retention when it opens. A fixed date there passes until it expires, then fails on every branch. Fixed dates are fine where the test injects the clock.
 
 ### Config samples in docs
 
