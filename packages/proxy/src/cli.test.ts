@@ -7673,7 +7673,9 @@ ${dashboard}audit:
 
 describe('helio init --demo (issue #397)', () => {
   const DEMO_FILES = ['helio-demo.yaml', 'helio-demo-audit.db', 'mcp-demo-server.mjs', 'README.md']
-  const AT = '2026-09-24T12:00:00Z'
+  // A week back: inside the 45-day limit, and different from the default base
+  // (the current minute), so an ignored --at fails the test.
+  const AT = new Date(Date.now() - 7 * 86_400_000).toISOString()
 
   function demoDir(): string {
     return mkdtempSync(join(tmpdir(), 'helio-cli-demo-'))

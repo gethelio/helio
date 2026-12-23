@@ -522,14 +522,14 @@ CREATE TABLE IF NOT EXISTS audit_records (
       const dbPath = join(dir, 'audit.db')
       const legacyDb = new Database(dbPath)
       legacyDb.exec(V012_TABLE_DDL)
+      const yesterday = new Date(Date.now() - 86_400_000).toISOString()
       legacyDb
         .prepare(
           `INSERT INTO audit_records (id, timestamp, tool_name, tool_input, policy_decision,
              total_duration_ms, proxy_compute_ms, created_at)
-           VALUES ('pre-1', '2026-08-01T00:00:00.000Z', 'legacy_tool', '{}', 'allow', 1, 1,
-             '2026-08-01T00:00:00.000Z')`,
+           VALUES ('pre-1', ?, 'legacy_tool', '{}', 'allow', 1, 1, ?)`,
         )
-        .run()
+        .run(yesterday, yesterday)
       legacyDb.close()
       return { dir, dbPath }
     }
@@ -789,14 +789,14 @@ CREATE TABLE IF NOT EXISTS audit_records (
       const dbPath = join(dir, 'audit.db')
       const legacyDb = new Database(dbPath)
       legacyDb.exec(ddl)
+      const yesterday = new Date(Date.now() - 86_400_000).toISOString()
       legacyDb
         .prepare(
           `INSERT INTO audit_records (id, timestamp, tool_name, tool_input, policy_decision,
              total_duration_ms, proxy_compute_ms, created_at)
-           VALUES ('pre-1', '2026-08-01T00:00:00.000Z', 'legacy_tool', '{}', 'allow', 1, 1,
-             '2026-08-01T00:00:00.000Z')`,
+           VALUES ('pre-1', ?, 'legacy_tool', '{}', 'allow', 1, 1, ?)`,
         )
-        .run()
+        .run(yesterday, yesterday)
       legacyDb.close()
       return { dir, dbPath }
     }
