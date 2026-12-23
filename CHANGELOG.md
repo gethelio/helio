@@ -19,6 +19,15 @@ Maintainer notes:
 
 ## [Unreleased]
 
+### Changed
+
+- **Two config errors say more than `Invalid input`.** An entry under
+  `session.identity` with a missing or unknown `source` now lists the accepted
+  values
+  (`Invalid discriminator value. Expected 'header' | 'meta' | 'legacy_header'`),
+  and an unknown key inside a `match.metadata` condition is named. Which
+  configs are accepted is unchanged.
+
 ### Fixed
 
 - **An output path that cannot be written is refused in one line.**
@@ -32,6 +41,36 @@ Maintainer notes:
   directory, or a file where the directory should be, before it opens the
   audit database; `helio init` prints no dashboard secret when its write is
   refused.
+
+### Security
+
+- **`zod` `4.3.6` → `4.6.6`** (GHSA-mrhx-c7xc-m3w5: validating an oversized
+  collection could exhaust memory). zod validates `helio.yaml` and the request
+  bodies of the sideband and dashboard APIs. zod 4.5 began running further
+  checks after an unknown key, so the config schema now holds its cross-field
+  checks back until the keys are clean: a typo is still reported once, as the
+  typo.
+- **`axios` lifted to `1.22.0`, `follow-redirects` to `1.16.2`** (eight high
+  advisories in axios: GHSA-6746-99mh-37fc, GHSA-96x6-9jq2-jqcp,
+  GHSA-wwgw-vggh-5g74, GHSA-g987-ghpm-49w8, GHSA-2m9r-3c99-8x45,
+  GHSA-hxh7-q3v4-r388, GHSA-r7r7-378m-mqq3 and GHSA-vwp8-gcp6-rrjw; three in
+  follow-redirects, which let credential headers follow a cross-origin
+  redirect: GHSA-q3jh-wrc6-jgq8, GHSA-8r9p-f939-6h3c and
+  GHSA-mrwp-f3q8-3g9p). The Slack SDK's HTTP transport is the one path, used
+  only under a configured Slack channel. GHSA-5gxj-9r28-x6r4 (medium) has no
+  patched axios version; it is in the fetch adapter, which that path does not
+  use.
+- **`react-router` `7.18.2` → `7.18.5`, `es-toolkit` refreshed to `1.54.0`**,
+  both in the dashboard bundle (GHSA-2rq8-3rm6-2w8f and GHSA-qhgm-jj2j-75wj:
+  faults of the router's framework mode, which the dashboard does not use;
+  GHSA-x8j4-g9rr-8j87: slow route matching on a path with many trailing
+  slashes; GHSA-mc5p-3gj7-h877: code injection through the options of
+  es-toolkit's `template`, which the dashboard does not use).
+- **Development-only packages lifted past two critical and eleven high
+  advisories:** `vite` `6.4.6`, `cross-spawn` `7.1.2`,
+  `@modelcontextprotocol/sdk` `1.32.0`, `undici` `7.30.4`, `body-parser`
+  `2.4.0` and `parse5` `8.1.1`. None reaches the shipped proxy or the
+  dashboard bundle.
 
 ## [0.16.0] - 2026-10-19
 
