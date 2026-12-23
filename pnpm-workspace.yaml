@@ -11,17 +11,20 @@ packages:
 # #194).
 overrides:
   path-to-regexp: 8.4.2
-  # Seven axios advisories, all patched 1.20.0: GHSA-c29m-xwm3-cm6r (ReDoS in
-  # the data: URL parser), GHSA-mghh-pgcx-3jjj (ReDoS in proxy-bypass host
-  # normalization via a redirect Location), GHSA-x97p-jq2g-jp4f (prototype
-  # pollution gadget in toFormData options), GHSA-3pq3-5fj3-cg6v (the HTTP/2
-  # adapter bypasses DNS lookup and proxy controls), GHSA-542g-h47m-68v8
-  # (unhandled error event in HTTP/2 session setup), GHSA-m8m8-qj5v-23w3 (Node
-  # adapter socket hijack via an inherited createConnection) and
-  # GHSA-r4gj-5m52-g5wh (maxRedirects: 0 not enforced by the fetch adapter).
-  # The one path is @slack/web-api's HTTP transport, which the proxy uses only
-  # under a configured Slack channel; an exact pin per the policy above.
-  axios: 1.20.0
+  # Eight high axios advisories. Seven are patched 1.21.0: GHSA-6746-99mh-37fc
+  # (uncaught exception in fetch signal cleanup), GHSA-96x6-9jq2-jqcp (Node
+  # adapter forwards credentials to a subdomain), GHSA-wwgw-vggh-5g74 (proxy:
+  # false bypassed by Node's proxy agent), GHSA-g987-ghpm-49w8 (NO_PROXY misses
+  # equivalent host forms), GHSA-2m9r-3c99-8x45 and GHSA-hxh7-q3v4-r388 (denial
+  # of service in form serialization) and GHSA-r7r7-378m-mqq3 (rate limiting
+  # starves the event loop). GHSA-vwp8-gcp6-rrjw (Node adapter reads proxy
+  # variables from a polluted Object.prototype) is patched 1.22.0. pnpm audit
+  # listed only the first when this pin moved; the rest are on the axios
+  # repository. GHSA-5gxj-9r28-x6r4 (medium, fetch adapter) has no patched
+  # version. The one path is @slack/web-api's HTTP transport, which the proxy
+  # uses only under a configured Slack channel and which runs on the Node HTTP
+  # adapter; an exact pin per the policy above.
+  axios: 1.22.0
   # fast-uri host confusion and SSRF via IDN canonicalization, IPv6
   # normalization, percent-decoding, scheme handling, port authority
   # injection in serialize(), and IP-literal bracket confusion
@@ -34,7 +37,11 @@ overrides:
   # carries it and self-retires once natural resolution reaches 3.1.7 or
   # later.
   'fast-uri@<3.1.7': 3.1.7
-  follow-redirects: 1.16.0
+  # Three follow-redirects advisories that let credential headers follow a
+  # cross-origin redirect: GHSA-q3jh-wrc6-jgq8 and GHSA-8r9p-f939-6h3c (patched
+  # 1.16.1) and GHSA-mrwp-f3q8-3g9p (patched 1.16.2). Reached only through
+  # axios, so on the same Slack path; an exact pin per the policy above.
+  follow-redirects: 1.16.2
   # Four brace-expansion advisories on the same two lines: GHSA-mh99-v99m-4gvg
   # (patched 1.1.17 / 5.0.8), GHSA-rgw5-rvv9-x895, which bypasses that
   # mitigation (patched 1.1.18 / 5.0.9), then GHSA-6j4f-fj2g-mc7p (stack
@@ -73,13 +80,17 @@ overrides:
   # resolution reaches 1.2.2 or later (postcss@8.5.29 already wants
   # ^1.2.2).
   'source-map-js@<1.2.2': 1.2.2
-  # undici denial of service via an unrequested WebSocket subprotocol
-  # (GHSA-rfgv-xxqx-mfg5) and a TLS certificate validation bypass via dropped
-  # connect options in BalancedPool (GHSA-w293-vg96-wgc3), both patched
-  # 7.29.1. The only path is dev-only,
-  # jsdom under the dashboard's tests; the ranged override carries the lift
-  # and self-retires once natural resolution reaches 7.29.1 or later.
-  'undici@>=7.0.0 <7.29.1': 7.29.1
+  # undici: four high advisories patched 7.30.1 (GHSA-xjj6-f33q-929c,
+  # GHSA-4w7w-5xrc-9h26, GHSA-2m5v-pch6-74hx, GHSA-qrxm-fqhp-jwvm) and eight
+  # more that affect 7.30.1 itself, one patched 7.30.2 (GHSA-mqg3-3v4r-cm32)
+  # and seven patched 7.30.4 (GHSA-fgj4-8x8v-fqhm, GHSA-h5rf-4xrf-76mc,
+  # GHSA-5p8q-mfqp-v63m, GHSA-mf4q-95qj-5v8f, GHSA-8gc2-q8ww-ghwg,
+  # GHSA-w33r-f3gw-3gch, GHSA-v75p-g438-v7rr). pnpm audit listed only the first
+  # four when this moved; the rest are on the undici repository. They cover
+  # denial of service, cache poisoning and TLS validation bypass. The only path
+  # is dev-only, jsdom under the dashboard's tests; the ranged override carries
+  # the lift and self-retires once natural resolution reaches 7.30.4 or later.
+  'undici@>=7.0.0 <7.30.4': 7.30.4
 
 # pnpm 11 reads settings from this file only; the package.json "pnpm" field
 # is ignored. The GHSA below is triaged and tracked (esbuild dev-server: #64).

@@ -87,6 +87,20 @@ const upstreamObjectSchema = z
   })
   .strict()
 
+/**
+ * Options for a check that reads several fields of an object, or several
+ * entries of a list: run it only when every key below it is known. Since zod
+ * 4.5 an unrecognized key no longer stops later checks, so without this a
+ * typo such as `api_secrett` is reported twice: once as the unknown key, and
+ * once as the missing `api_secret` the operator believes is set. The config
+ * is refused either way. `when` replaces zod's own condition, that no earlier
+ * issue is an aborting one, so the first half restates it.
+ */
+const AFTER_CLEAN_KEYS = {
+  when: ({ issues }: z.core.ParsePayload): boolean =>
+    issues.every((issue) => issue.continue === true && issue.code !== 'unrecognized_keys'),
+}
+
 // Shared by the singular `upstream:` schema and every named `upstreams:` entry
 // (issue #293). Messages, paths, and check order are pinned by tests —
 // singular configs must keep erroring byte-identically.
@@ -164,7 +178,10 @@ function upstreamEntryChecks(
  * `--upstream <url>` target takes the entry defaults and checks without going
  * through the root schema (issue #299).
  */
-export const upstreamSchema = upstreamObjectSchema.superRefine(upstreamEntryChecks)
+export const upstreamSchema = upstreamObjectSchema.superRefine(
+  upstreamEntryChecks,
+  AFTER_CLEAN_KEYS,
+)
 
 /**
  * Upstream entry names embed in mount paths, limiter keys
@@ -188,7 +205,7 @@ export const upstreamNameSchema = z
 export const namedUpstreamEntrySchema = z
   .object({ name: upstreamNameSchema, ...upstreamObjectSchema.shape })
   .strict()
-  .superRefine(upstreamEntryChecks)
+  .superRefine(upstreamEntryChecks, AFTER_CLEAN_KEYS)
 
 /** The named `upstreams:` list — non-empty, with unique entry names (issue #293). */
 export const upstreamsListSchema = z
@@ -212,7 +229,7 @@ export const upstreamsListSchema = z
       }
       seen.add(entry.name)
     }
-  })
+  }, AFTER_CLEAN_KEYS)
 
 // ---------------------------------------------------------------------------
 // Listen
@@ -287,7 +304,7 @@ const listenSchema = z
         })
       }
     }
-  })
+  }, AFTER_CLEAN_KEYS)
 
 function isLoopbackHost(host: string): boolean {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1'
@@ -399,7 +416,7 @@ const sessionSchema = z
       }
       seen.add(entry.name)
     }
-  })
+  }, AFTER_CLEAN_KEYS)
 
 // ---------------------------------------------------------------------------
 // Policy rule — match conditions
@@ -418,6 +435,7 @@ const inputConditionSchema = z
   })
   .strict()
   .refine((obj) => Object.values(obj).some((v) => v !== undefined), {
+    ...AFTER_CLEAN_KEYS,
     message: 'At least one condition operator is required',
   })
 
@@ -445,6 +463,7 @@ const metadataConditionSchema = z.union([
     })
     .strict()
     .refine((obj) => Object.keys(obj).length > 0, {
+      ...AFTER_CLEAN_KEYS,
       message: 'At least one metadata condition operator is required',
     }),
 ])
@@ -592,7 +611,7 @@ const toolRevalidationSchema = z
         message: 'tool_revalidation.interval must be at least 10s',
       })
     }
-  })
+  }, AFTER_CLEAN_KEYS)
 
 // ---------------------------------------------------------------------------
 // Policies
@@ -761,7 +780,7 @@ const budgetSchema = z
           'entries on their own; remove idle_ttl.',
       })
     }
-  })
+  }, AFTER_CLEAN_KEYS)
 
 // ---------------------------------------------------------------------------
 // Approval channels (discriminated union)
@@ -1461,11 +1480,11 @@ function upstreamVocabularyChecks(
 const singularConfigSchema = singularConfigBase.superRefine((cfg, ctx) => {
   rootConfigChecks(cfg, ctx)
   upstreamVocabularyChecks(cfg, ctx, null)
-})
+}, AFTER_CLEAN_KEYS)
 const namedConfigSchema = namedConfigBase.superRefine((cfg, ctx) => {
   rootConfigChecks(cfg, ctx)
   upstreamVocabularyChecks(cfg, ctx, new Set(cfg.upstreams.map((entry) => entry.name)))
-})
+}, AFTER_CLEAN_KEYS)
 
 /** A fully validated and defaulted singular-mode (`upstream:`) configuration. */
 export type SingularHelioConfig = z.output<typeof singularConfigSchema>

@@ -3777,6 +3777,91 @@ describe('helioConfigSchema', () => {
       expect(paths).toContain('audit')
       expect(paths).toContain('sdk')
     })
+
+    // One row per object-level or list-level check in schema.ts. Each config
+    // carries an unknown key plus a value that check rejects, so a row fails
+    // if its check runs on an object whose keys are not clean. A typo on its
+    // own would not: most of these checks have nothing to report about one.
+    const ruleMatching = (match: Record<string, unknown>) => ({
+      policies: { rules: [{ name: 'r', match: { tool: 'a', ...match }, action: 'allow' }] },
+    })
+    const namedConfig = (
+      upstreams: readonly unknown[],
+      dashboard: unknown = { enabled: false },
+    ) => ({
+      version: '1',
+      upstreams,
+      dashboard,
+    })
+    const url = 'http://localhost:8080'
+
+    it.each<[site: string, path: string, config: unknown]>([
+      ['upstream', 'upstream', minimalConfig({ upstream: { transport: 'stdio', zz: 1 } })],
+      ['upstreams entry', 'upstreams.0', namedConfig([{ name: 'a', transport: 'stdio', zz: 1 }])],
+      [
+        'upstreams list',
+        'upstreams.0',
+        namedConfig([
+          { name: 'a', url, zz: 1 },
+          { name: 'a', url },
+        ]),
+      ],
+      ['listen', 'listen', minimalConfig({ listen: { allowed_origins: ['*'], zz: 1 } })],
+      [
+        'session',
+        'session',
+        minimalConfig({
+          session: {
+            identity: [
+              { source: 'header', name: 'x-a' },
+              { source: 'header', name: 'x-a' },
+            ],
+            zz: 1,
+          },
+        }),
+      ],
+      [
+        'input condition',
+        'policies.rules.0.match.input.$.a',
+        minimalConfig(ruleMatching({ input: { '$.a': { zz: 1 } } })),
+      ],
+      [
+        'metadata condition',
+        'policies.rules.0.match.metadata.a',
+        minimalConfig(ruleMatching({ metadata: { a: { zz: 1 } } })),
+      ],
+      [
+        'tool_revalidation',
+        'policies.tool_revalidation',
+        minimalConfig({ policies: { tool_revalidation: { interval: '1s', zz: 1 } } }),
+      ],
+      [
+        'budget',
+        'budgets.0',
+        minimalConfig({
+          budgets: [
+            {
+              name: 'b',
+              limit: 1,
+              currency: 'USD',
+              window: '1h',
+              idle_ttl: '1h',
+              contributors: [{ match: { tool: 'a' }, field: '$.a' }],
+              zz: 1,
+            },
+          ],
+        }),
+      ],
+      ['root, singular', 'dashboard', minimalConfig({ dashboard: { enabled: true, zz: 1 } })],
+      ['root, named', 'dashboard', namedConfig([{ name: 'a', url }], { enabled: true, zz: 1 })],
+    ])('reports only the unknown key when the %s check would also fail', (_site, path, config) => {
+      const result = helioConfigSchema.safeParse(config)
+      expect(result.success).toBe(false)
+      if (result.success) return
+      expect(result.error.issues.map((i) => [i.code, i.path.join('.')])).toEqual([
+        ['unrecognized_keys', path],
+      ])
+    })
   })
 })
 
