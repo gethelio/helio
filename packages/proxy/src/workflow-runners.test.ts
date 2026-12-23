@@ -8,9 +8,10 @@
  * calls a reusable workflow is added, amend this test then.
  */
 import { describe, it, expect } from 'vitest'
-import { readdirSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import yaml from 'js-yaml'
+import { workflowFiles } from './__tests__/helpers/workflow-files.js'
 
 const REPO_ROOT = join(import.meta.dirname, '../../..')
 const WORKFLOWS_DIR = join(REPO_ROOT, '.github/workflows')
@@ -22,9 +23,7 @@ interface WorkflowJobs {
   readonly jobs?: unknown
 }
 
-const files: readonly string[] = readdirSync(WORKFLOWS_DIR)
-  .filter((file) => file.endsWith('.yml'))
-  .sort()
+const files: readonly string[] = workflowFiles(WORKFLOWS_DIR)
 
 function loadJobs(file: string): Readonly<Record<string, unknown>> {
   const { jobs } = yaml.load(readFileSync(join(WORKFLOWS_DIR, file), 'utf8')) as WorkflowJobs
