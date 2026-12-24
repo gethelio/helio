@@ -1908,6 +1908,48 @@ describe('GET /api/events — concurrent connection cap (issue #285)', () => {
     errorSpy.mockRestore()
   })
 
+  // The first two rows cancel before the handler is past its initial write,
+  // which is where a cleanup registered late never runs (issue #542).
+  it.each([
+    { method: 'HEAD', apiSecret: undefined },
+    { method: 'GET', apiSecret: undefined },
+    { method: 'HEAD', apiSecret: 'test-secret' },
+    { method: 'GET', apiSecret: 'test-secret' },
+  ])(
+    'a $method nobody reads gives its slot back (api_secret: $apiSecret)',
+    async ({ method, apiSecret }) => {
+      const { app } = makeCappedApp({ maxSseConnections: 1, apiSecret })
+      const headers: Record<string, string> = apiSecret
+        ? { authorization: `Bearer ${apiSecret}` }
+        : {}
+
+      const unread = await app.request('/api/events', { method, headers })
+      expect(unread.status).toBe(200)
+      await unread.body?.cancel()
+
+      const next = await app.request('/api/events', { headers })
+      expect(next.status).toBe(200)
+      await next.body?.cancel()
+    },
+  )
+
+  it('a stream canceled before its first write never subscribes to events (issue #542)', async () => {
+    const { app, eventBus } = makeCappedApp({ maxSseConnections: 1 })
+    const onAny = vi.spyOn(eventBus, 'onAny')
+
+    const unread = await app.request('/api/events')
+    await unread.body?.cancel()
+    // Longer than the microtasks the handler needs to resume past the write.
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(onAny).not.toHaveBeenCalled()
+
+    const reader = await openEventStream(app)
+    await vi.waitFor(() => {
+      expect(onAny).toHaveBeenCalledTimes(1)
+    })
+    await reader.cancel()
+  })
+
   it('bounds refusal logging to one line per window with a cumulative count', async () => {
     vi.useFakeTimers()
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -2035,7 +2077,7 @@ describe('GET /api/events — write liveness and sweep-time sever (issue #327)',
   }
 
   // Open a stream, read the initial heartbeat (so the handler is past its
-  // abort-cleanup registration), then hand the reader back — the caller
+  // initial write), then hand the reader back — the caller
   // stops reading from there, which is the stalled-consumer premise.
   async function openStalledStream(app: Hono): Promise<ReadableStreamDefaultReader<Uint8Array>> {
     const res = await app.request('/api/events')
@@ -2062,11 +2104,11 @@ describe('GET /api/events — write liveness and sweep-time sever (issue #327)',
   }
 
   it('swallow canary: writeSSE on an aborted stream resolves, never rejects', async () => {
-    // Dependency pin, not a behavior test: hono@4.12.34's StreamingApi.write
-    // wraps the writer in a bare try/catch and resolves regardless
-    // (utils/stream.js), so a write to a dead stream cannot reject. The
-    // handler's cleanup-on-reject belts, the resolution-driven lastWrite
-    // refresh, and the documented sweeper story all rest on that swallow.
+    // Dependency pin, not a behavior test: hono's StreamingApi.write wraps
+    // the writer in a bare try/catch and resolves regardless, so a write to
+    // a dead stream cannot reject. The handler's cleanup-on-reject belts,
+    // the resolution-driven lastWrite refresh, and the documented sweeper
+    // story all rest on that swallow.
     // A hono upgrade that surfaces writer failures fails this canary and
     // forces re-examining all three.
     const ts = new TransformStream<Uint8Array, Uint8Array>()

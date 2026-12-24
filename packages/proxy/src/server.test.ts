@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest'
 import { Hono } from 'hono'
 import { createApp, startServer, startSidebandServer } from './server.js'
 import type { HelioConfig } from './config/index.js'
-import { createServer as createNetServer } from 'node:net'
+import { connect, createServer as createNetServer } from 'node:net'
 import type { AddressInfo } from 'node:net'
 import type { McpForwarder, McpRequest, McpResponse } from './mcp/types.js'
 
@@ -414,6 +414,65 @@ describe('startSidebandServer', () => {
     await holdRequest.catch(() => {
       // Expected: shutdown may close the request stream abruptly.
     })
+  })
+})
+
+// A front proxy that filters by path must see the path Helio routes on, so a
+// request whose path would be rewritten is refused (issue #542). Raw sockets:
+// fetch normalizes these before they leave the client.
+describe('request targets that would be rewritten', () => {
+  function rawStatus(port: number, target: string, host: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const socket = connect(port, '127.0.0.1', () => {
+        socket.write(
+          Buffer.from(
+            `GET ${target} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
+            'latin1',
+          ),
+        )
+      })
+      let received = ''
+      socket.on('data', (chunk) => {
+        received += chunk.toString('latin1')
+      })
+      socket.on('end', () => {
+        resolve(received.split(' ')[1] ?? '')
+      })
+      socket.on('error', reject)
+    })
+  }
+
+  it.each([
+    { name: 'a plain path', target: '/healthz', host: 'localhost', status: '200' },
+    { name: 'a backslash in the query', target: '/healthz?a=\\', host: 'localhost', status: '200' },
+    {
+      name: 'a backslash in the path',
+      target: '/x\\..\\healthz',
+      host: 'localhost',
+      status: '400',
+    },
+    {
+      name: 'an encoded dot segment',
+      target: '/x/%2e%2e/healthz',
+      host: 'localhost',
+      status: '400',
+    },
+    {
+      name: 'a Host header that rewrites the path',
+      target: '/x',
+      host: '\xe9.\xe9/healthz?aaa',
+      status: '400',
+    },
+  ])('$name gets $status', async ({ target, host, status }) => {
+    const app = new Hono()
+    app.get('/healthz', (c) => c.json({ status: 'ok' }))
+    const handle = await startSidebandServer(app, 0, '127.0.0.1')
+    try {
+      const { port } = handle.server.address() as AddressInfo
+      expect(await rawStatus(port, target, host)).toBe(status)
+    } finally {
+      await handle.close()
+    }
   })
 })
 

@@ -1160,35 +1160,41 @@ export function createDashboardAppWithLifecycle(
         ;(c.env as Partial<HttpBindings> | undefined)?.outgoing?.destroy()
       }
 
-      // Belt for the cap check above: unreachable under hono@4.12.34,
-      // where streamSSE runs this callback synchronously up to its first
-      // await (helper/streaming/sse.js:29-31, :62) — the initial heartbeat
-      // write below, AFTER this set — so no interleaved request can be
-      // admitted between the outer check and this registration. It guards
-      // a future Hono that defers the callback, where two requests could
-      // pass the outer check before either registers. The loser already
-      // carries SSE headers (set before the callback runs, sse.js:58-62),
-      // so it cannot become a 503 — close it immediately by returning; do
-      // NOT hold the stream open, which would occupy the very resource
-      // being refused and invite a reconnect storm. Degrade chain: one
-      // immediately-closed empty 200 stream → one EventSource retry → the
-      // outer check's terminal 503.
+      // Belt for the cap check above: unreachable while hono's streamSSE
+      // runs this callback synchronously up to its first await — the
+      // initial heartbeat write below, AFTER this set — so no interleaved
+      // request can be admitted between the outer check and this
+      // registration. It guards a future Hono that defers the callback,
+      // where two requests could pass the outer check before either
+      // registers. The loser already carries SSE headers (streamSSE sets
+      // them before the callback runs), so it cannot become a 503 — close
+      // it immediately by returning; do NOT hold the stream open, which
+      // would occupy the very resource being refused and invite a reconnect
+      // storm. Degrade chain: one immediately-closed empty 200 stream → one
+      // EventSource retry → the outer check's terminal 503.
       if (activeConnections.size >= maxSseConnections) return
 
       activeConnections.set(connId, { cleanup, sever, lastWrite: Date.now() })
 
+      // Registered before the first await: a client that cancels ahead of the
+      // initial write aborts the stream while the handler is suspended there,
+      // and hono does not replay an abort to a listener added later.
+      stream.onAbort(cleanup)
+
       // Send initial heartbeat. The catch is a belt: unreachable for
-      // disconnects under hono@4.12.34, whose StreamingApi.write swallows
-      // writer failures (utils/stream.js:36-45 resolves regardless). Kept
-      // for a future hono that surfaces rejections: cleanup() must run
-      // BEFORE streamSSE's finally { stream.close() }, so the map entry
-      // cannot outlive the stream.
+      // disconnects while hono's StreamingApi.write swallows writer
+      // failures (it resolves regardless). Kept for a future hono that
+      // surfaces rejections: cleanup() must run BEFORE streamSSE's
+      // finally { stream.close() }, so the map entry cannot outlive the
+      // stream.
       try {
         await stream.writeSSE({ data: '', event: 'heartbeat' })
       } catch {
         cleanup()
         return
       }
+      // Cleaned up while the write was pending: subscribing now would leak.
+      if (!activeConnections.has(connId)) return
 
       // Subscribe to all dashboard events
       const unsubscribe = eventBus.onAny((eventType, data) => {
@@ -1203,14 +1209,13 @@ export function createDashboardAppWithLifecycle(
             if (conn) conn.lastWrite = Date.now()
           })
           .catch(() => {
-            // Belt: unreachable for disconnects under hono@4.12.34, whose
-            // StreamingApi.write swallows writer failures
-            // (utils/stream.js:36-45 resolves regardless); disconnects
-            // surface via onAbort, and dead-but-unaborted clients make
-            // writes pend for the sweeper. Kept so a future hono that
-            // surfaces rejections still cleans up — and so a surfaced
-            // rejection on this void chain can never become an unhandled
-            // rejection.
+            // Belt: unreachable for disconnects while hono's
+            // StreamingApi.write swallows writer failures (it resolves
+            // regardless); disconnects surface via onAbort, and
+            // dead-but-unaborted clients make writes pend for the sweeper.
+            // Kept so a future hono that surfaces rejections still cleans
+            // up — and so a surfaced rejection on this void chain can never
+            // become an unhandled rejection.
             cleanup()
           })
       })
@@ -1225,23 +1230,19 @@ export function createDashboardAppWithLifecycle(
             if (conn) conn.lastWrite = Date.now()
           })
           .catch(() => {
-            // Belt: unreachable for disconnects under hono@4.12.34, whose
-            // StreamingApi.write swallows writer failures
-            // (utils/stream.js:36-45 resolves regardless); disconnects
-            // surface via onAbort, and dead-but-unaborted clients make
-            // writes pend for the sweeper. Kept so a future hono that
-            // surfaces rejections still cleans up — and so a surfaced
-            // rejection on this void chain can never become an unhandled
-            // rejection.
+            // Belt: unreachable for disconnects while hono's
+            // StreamingApi.write swallows writer failures (it resolves
+            // regardless); disconnects surface via onAbort, and
+            // dead-but-unaborted clients make writes pend for the sweeper.
+            // Kept so a future hono that surfaces rejections still cleans
+            // up — and so a surfaced rejection on this void chain can never
+            // become an unhandled rejection.
             cleanup()
           })
       }, heartbeatMs)
       stopHeartbeat = () => {
         clearInterval(heartbeat)
       }
-
-      // Clean up on client disconnect
-      stream.onAbort(cleanup)
 
       // Hold the stream open indefinitely
       await holdOpen

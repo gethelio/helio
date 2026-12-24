@@ -68,6 +68,8 @@ Every 4xx and 5xx response across every endpoint (with the three non-JSON except
 { "error": "Human-readable error message" }
 ```
 
+A request refused before it reaches an endpoint, because its path holds a backslash or an encoded dot segment (`%2e%2e`) or its `Host` header is malformed, gets a `400` with an empty body instead.
+
 Some validation errors on POST endpoints additionally include a `details` array; see the individual endpoint sections for specifics.
 
 ### Field casing
@@ -1026,7 +1028,7 @@ Expired evidence entries are omitted from the `evidence` map in this response. H
 
 #### GET /api/events
 
-Server-Sent Events stream of dashboard events. The stream stays open indefinitely; the server sends a heartbeat every 30 seconds (configurable via `dashboard.sse_heartbeat_interval`) so network-level idle timers do not close the connection. A client that disconnects releases its connection slot immediately. A background sweeper additionally handles clients that stop reading without disconnecting: once such a connection's transport buffers fill, writes to it stop completing, and after three heartbeat intervals without a completed write the sweeper closes the connection — the socket is severed, not merely dropped from the connection count — and frees its slot. On proxy shutdown, active `/api/events` connections are drained and closed before process exit. At most 256 concurrent connections are served per proxy; a `GET` past the bound is refused with `503` and a JSON body (`{"error":"connection capacity reached"}`) and never displaces an established stream. The bound is not configurable. A browser `EventSource` treats the refusal as terminal and does not reconnect, so a refused dashboard tab keeps its last-loaded data until reloaded.
+Server-Sent Events stream of dashboard events. The stream stays open indefinitely; the server sends a heartbeat every 30 seconds (configurable via `dashboard.sse_heartbeat_interval`) so network-level idle timers do not close the connection. A client that disconnects releases its connection slot immediately, and a `HEAD` request holds none. A background sweeper additionally handles clients that stop reading without disconnecting: once such a connection's transport buffers fill, writes to it stop completing, and after three heartbeat intervals without a completed write the sweeper closes the connection — the socket is severed, not merely dropped from the connection count — and frees its slot. On proxy shutdown, active `/api/events` connections are drained and closed before process exit. At most 256 concurrent connections are served per proxy; a `GET` past the bound is refused with `503` and a JSON body (`{"error":"connection capacity reached"}`) and never displaces an established stream. The bound is not configurable. A browser `EventSource` treats the refusal as terminal and does not reconnect, so a refused dashboard tab keeps its last-loaded data until reloaded.
 
 **Authentication:** requires either a valid session cookie or `Authorization: Bearer <secret>`. Query-string token auth is intentionally not supported.
 
