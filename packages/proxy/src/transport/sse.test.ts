@@ -657,6 +657,23 @@ describe('SSE transport — concurrent session cap (issue #232)', () => {
       .filter((line) => line.includes('at session cap'))
   }
 
+  it('a HEAD request does not hold a session slot (issue #542)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const app = mountRoute(createMockForwarder(okResponse), { maxConcurrentSessions: 1 })
+
+    const head = await app.request('/sse', { method: 'HEAD' })
+    expect(head.status).toBe(200)
+
+    // The slot comes back when the canceled stream rejects the pending
+    // endpoint write, a few microtasks after the HEAD response.
+    await vi.waitFor(async () => {
+      const stream = await app.request('/sse')
+      expect(stream.status).toBe(200)
+      await stream.body?.cancel()
+    })
+    errorSpy.mockRestore()
+  })
+
   it('admits streams up to the cap and refuses past it without minting', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const forwarder = createMockForwarder(okResponse)

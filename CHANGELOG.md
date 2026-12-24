@@ -42,7 +42,25 @@ Maintainer notes:
   audit database; `helio init` prints no dashboard secret when its write is
   refused.
 
+- **A live-feed connection dropped at once gives its slot back.** When a client
+  of `GET /api/events` disconnected before the first heartbeat was written, the
+  dashboard kept counting it against the connection cap.
+
 ### Security
+
+- **`hono` `4.13.7` → `4.13.28`, `@hono/node-server` `2.0.12` → `2.1.13`**, the
+  first versions no published advisory affects. The advisories that reach Helio:
+  - GHSA-mw99-gmf7-9h45 (high): a `HEAD` request to a streaming route left the
+    stream open. `HEAD` on `/sse` and `/api/events` no longer holds a slot.
+  - GHSA-39q9-qp46-w8xg: the request size limit did not bound the memory a
+    chunked body could take.
+  - GHSA-jpvv-r467-5p4w, GHSA-2qhq-466j-6xf6 and GHSA-9p9w-j23h-x3px: a request
+    could pass a path rule in a reverse proxy and reach another path behind it.
+
+  The proxy, dashboard and sideband ports now answer `400` when the path holds
+  a backslash or an encoded dot segment (`%2e%2e`), or when the `Host` header
+  would change the path. A backslash in the query string is still accepted. A `POST` to a
+  dashboard asset gets a `404` instead of the file.
 
 - **`zod` `4.3.6` → `4.6.6`** (GHSA-mrhx-c7xc-m3w5: validating an oversized
   collection could exhaust memory). zod validates `helio.yaml` and the request
