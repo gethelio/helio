@@ -19,6 +19,8 @@ Maintainer notes:
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-24
+
 ### Changed
 
 - **Two config errors say more than `Invalid input`.** An entry under
@@ -41,10 +43,6 @@ Maintainer notes:
   directory, or a file where the directory should be, before it opens the
   audit database; `helio init` prints no dashboard secret when its write is
   refused.
-
-- **A live-feed connection dropped at once gives its slot back.** When a client
-  of `GET /api/events` disconnected before the first heartbeat was written, the
-  dashboard kept counting it against the connection cap.
 
 ### Security
 
@@ -2119,7 +2117,8 @@ Helio's first public release.
 - Secret scanning is now part of the default quality gate (pre-commit + CI),
   designed to prevent accidental credential commits before merge.
 
-[Unreleased]: https://github.com/gethelio/helio/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/gethelio/helio/compare/v0.16.1...HEAD
+[0.16.1]: https://github.com/gethelio/helio/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/gethelio/helio/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/gethelio/helio/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/gethelio/helio/compare/v0.13.1...v0.14.0
