@@ -450,4 +450,67 @@ describe('AuditWriter', () => {
       expect(store.list().records[0]?.config_sha256).toBeNull()
     })
   })
+
+  // -----------------------------------------------------------------------
+  // Large tool arguments
+  // -----------------------------------------------------------------------
+
+  describe('large tool arguments', () => {
+    const large = { path: '/srv/a.txt', content: 'x'.repeat(100_000) }
+
+    it.each(['push', 'pushImmediate'] as const)(
+      '%s truncates before the record is buffered, so no callback or buffer holds the rest',
+      (method) => {
+        const pushed: AuditRecordInput[] = []
+        writer = new AuditWriter({
+          store,
+          flushIntervalMs: 60_000,
+          onPush: (record) => pushed.push(record),
+        })
+
+        writer[method](makeRecord({ tool_input: large, evidence_chain: { rate_limit: { n: 1 } } }))
+
+        expect(pushed[0]?.tool_input).toEqual({ path: '/srv/a.txt' })
+        expect(pushed[0]?.evidence_chain).toMatchObject({
+          rate_limit: { n: 1 },
+          tool_input_truncated: { omitted_fields: 1 },
+        })
+
+        // What was buffered is what is stored: the second bound changes nothing.
+        writer.flush()
+        const [stored] = store.list().records
+        expect(stored?.tool_input).toEqual(pushed[0]?.tool_input)
+        expect(stored?.evidence_chain).toEqual(pushed[0]?.evidence_chain)
+      },
+    )
+
+    it('leaves the caller its own record', () => {
+      writer = new AuditWriter({ store, flushIntervalMs: 60_000 })
+      const record = makeRecord({ tool_input: large })
+      writer.push(record)
+      expect(record.tool_input).toBe(large)
+      expect(record.evidence_chain).toBeNull()
+    })
+
+    it('never throws into the request path on arguments that cannot be serialized', () => {
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const depth = 100_000
+      const deep = JSON.parse(`{"a":${'['.repeat(depth)}${']'.repeat(depth)}}`) as Record<
+        string,
+        unknown
+      >
+      writer = new AuditWriter({ store, flushIntervalMs: 60_000 })
+
+      expect(() => {
+        writer.push(makeRecord({ tool_input: deep }))
+      }).not.toThrow()
+
+      writer.flush()
+      expect(errors).toHaveBeenCalledWith(
+        '[helio] AuditWriter: failed to insert record:',
+        expect.any(RangeError),
+      )
+      errors.mockRestore()
+    })
+  })
 })

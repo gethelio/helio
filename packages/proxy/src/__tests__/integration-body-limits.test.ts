@@ -20,6 +20,7 @@ import { ApprovalQueue } from '../approval/queue.js'
 import { ApprovalRouter } from '../approval/router.js'
 import { QueueChannel } from '../approval/channels.js'
 import { AuditStore, AuditWriter } from '../audit/index.js'
+import { buildHeaderMismatchAuditRecord } from '../audit/header-mismatch.js'
 import { EvidenceStore } from '../evidence/store.js'
 import { RateLimiter } from '../policy/rate-limiter.js'
 import { SpendLimiter } from '../policy/spend-limiter.js'
@@ -101,6 +102,7 @@ async function startStack(
         action: 'require_approval',
         approval: { channel: 'dashboard' },
       },
+      { name: 'refuse', match: { tool: 'refused' }, action: 'deny' },
     ],
   })
   const governed = new GovernedForwarder(inner, policy, {
@@ -112,7 +114,12 @@ async function startStack(
   const app =
     options.named === true
       ? createMultiApp(config, { files: governed }, { slackActionApp })
-      : createApp(config, governed, { slackActionApp })
+      : createApp(config, governed, {
+          slackActionApp,
+          onHeaderMismatch: (rejection) => {
+            auditWriter.pushImmediate(buildHeaderMismatchAuditRecord(rejection))
+          },
+        })
   const mcp = await startServer(
     app,
     { ...config, listen: { ...config.listen, port: 0 } },
@@ -603,5 +610,80 @@ describe('time to receive a request', () => {
     const ticket = stack.queue.listPending()[0]
     stack.router.approve(ticket?.id ?? 'missing', 'ops')
     expect((await held).status).toBe(200)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// What is stored
+// ---------------------------------------------------------------------------
+
+describe('a call with large arguments', () => {
+  const args = { path: '/srv/a.txt', content: 'x'.repeat(100_000) }
+
+  it('reaches the upstream whole and is stored truncated', async () => {
+    const stack = await startStack()
+
+    const reply = await post(
+      stack.mcpPort,
+      '/mcp',
+      JSON.stringify(call('write_file', { id: 1, args })),
+    )
+
+    expect(reply.status).toBe(200)
+    expect(stack.upstream[0]?.params).toEqual({ name: 'write_file', arguments: args })
+    stack.auditWriter.flush()
+    expect(stack.auditStore.list().records[0]).toMatchObject({
+      tool_name: 'write_file',
+      policy_decision: 'allow',
+      tool_input: { path: '/srv/a.txt' },
+      evidence_chain: { tool_input_truncated: { omitted_fields: 1 } },
+    })
+  })
+
+  it.each<[string, object, Record<string, string>, object]>([
+    [
+      'denied',
+      call('refused', { id: 1, args }),
+      {},
+      { block_reason: 'policy_denied', tool_input: { path: '/srv/a.txt' } },
+    ],
+    [
+      'nameless',
+      { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { arguments: args } },
+      {},
+      { block_reason: 'missing_tool_name', tool_input: {} },
+    ],
+    [
+      'mismatched',
+      call('write_file', { id: 1, args }),
+      { 'mcp-name': 'read_file' },
+      { block_reason: 'header_mismatch', tool_input: { body_method: 'tools/call' } },
+    ],
+  ])('is stored truncated when it is %s', async (_label, body, headers, expected) => {
+    const stack = await startStack()
+
+    await post(stack.mcpPort, '/mcp', JSON.stringify(body), 'declared', headers)
+
+    expect(stack.upstream).toEqual([])
+    stack.auditWriter.flush()
+    const [record] = stack.auditStore.list().records
+    expect(record).toMatchObject(expected)
+    expect(record?.evidence_chain).toMatchObject({
+      tool_input_truncated: { sha256: expect.stringMatching(/^[0-9a-f]{64}$/) as unknown },
+    })
+    expect(JSON.stringify(record)).not.toContain('xxxxxxxx')
+  })
+
+  it('still answers a mismatched call nested too deeply to store', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const stack = await startStack()
+    const deep = `${'['.repeat(20_000)}${']'.repeat(20_000)}`
+    const body = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a","arguments":{"a":${deep}}}}`
+
+    const reply = await post(stack.mcpPort, '/mcp', body, 'declared', { 'mcp-name': 'b' })
+
+    expect(reply.status).toBe(400)
+    expect(JSON.parse(reply.body)).toMatchObject({ id: 1, error: { code: -32020 } })
+    errors.mockRestore()
   })
 })

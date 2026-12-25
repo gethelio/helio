@@ -523,6 +523,10 @@ names the size to use. Node picks its own heap limit from the memory it sees,
 so a small container can fall below the floor; set it explicitly there, for
 example `NODE_OPTIONS=--max-old-space-size=512`.
 
+The heap is not the whole process. Under a flood of refused uploads a proxy with
+a 512 MiB heap reached about 1.1 GiB of resident memory before it leveled off,
+so give a container at least 1.5 GiB.
+
 A client has 30 seconds to send a whole request, on every port Helio listens
 on, and is answered `408` after that. This times only the sending: a call held
 on an approval and an open event stream are not affected.

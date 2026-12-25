@@ -33,8 +33,19 @@ export interface ApprovalListFilter {
   readonly status?: ApprovalStatus
 }
 
+/**
+ * Bytes of arguments resolved tickets keep between them. A pending ticket
+ * holds its call's arguments whole, and the request's own limits bound those;
+ * a resolved one is history, and an hour of it would not be bounded.
+ */
+const MAX_RESOLVED_INPUT_BYTES = 1_024 * 1_024
+
 export class ApprovalQueue {
   private readonly tickets = new Map<string, ApprovalTicket>()
+  /** Argument bytes of each resolved ticket, in order of resolution. */
+  private readonly resolvedBytes = new Map<string, number>()
+  private resolvedTotalBytes = 0
+  private evictionTimer: ReturnType<typeof setImmediate> | null = null
   private readonly now: () => number
   private readonly resolvedRetentionMs: number
   private timer: ReturnType<typeof setInterval> | null = null
@@ -175,6 +186,10 @@ export class ApprovalQueue {
     if (options?.denial_reason) ticket.denial_reason = options.denial_reason
     if (options?.break_glass_reason) ticket.break_glass_reason = options.break_glass_reason
 
+    const bytes = inputBytes(ticket)
+    this.resolvedBytes.set(id, bytes)
+    this.resolvedTotalBytes += bytes
+    this.scheduleEviction()
     return true
   }
 
@@ -189,9 +204,31 @@ export class ApprovalQueue {
     for (const [id, ticket] of this.tickets) {
       if (ticket.status === 'pending') continue
       if (ticket.resolved_at && new Date(ticket.resolved_at).getTime() < cutoff) {
-        this.tickets.delete(id)
+        this.drop(id)
       }
     }
+  }
+
+  /**
+   * Evict on the next turn of the event loop, never inside `resolve`: the
+   * call that was waiting reads its ticket once more when it continues.
+   */
+  private scheduleEviction(): void {
+    if (this.evictionTimer !== null || this.resolvedTotalBytes <= MAX_RESOLVED_INPUT_BYTES) return
+    this.evictionTimer = setImmediate(() => {
+      this.evictionTimer = null
+      for (const id of this.resolvedBytes.keys()) {
+        if (this.resolvedTotalBytes <= MAX_RESOLVED_INPUT_BYTES) return
+        this.drop(id)
+      }
+    })
+    this.evictionTimer.unref()
+  }
+
+  private drop(id: string): void {
+    this.tickets.delete(id)
+    this.resolvedTotalBytes -= this.resolvedBytes.get(id) ?? 0
+    this.resolvedBytes.delete(id)
   }
 
   /** Clear the cleanup timer and mark the queue as closed. */
@@ -201,5 +238,18 @@ export class ApprovalQueue {
       clearInterval(this.timer)
       this.timer = null
     }
+    if (this.evictionTimer !== null) {
+      clearImmediate(this.evictionTimer)
+      this.evictionTimer = null
+    }
+  }
+}
+
+function inputBytes(ticket: ApprovalTicket): number {
+  try {
+    return Buffer.byteLength(JSON.stringify(ticket.tool_input), 'utf8')
+  } catch {
+    // Nested too deeply to measure: counted as more than the whole bound.
+    return MAX_RESOLVED_INPUT_BYTES + 1
   }
 }

@@ -27,7 +27,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import Database from 'better-sqlite3'
 import { AuditStore } from './audit/store.js'
-import type { AuditRecord, AuditRecordInput } from './audit/types.js'
+import type { AuditRecord, AuditRecordInput, ListedAuditRecord } from './audit/types.js'
 import { BudgetLedger } from './budget/ledger.js'
 import type { BudgetLedgerRow } from './budget/engine.js'
 import {
@@ -8075,7 +8075,7 @@ audit:
     throw new Error(`the call never read ${want}: ${JSON.stringify(body)}`)
   }
 
-  function readRecords(auditPath: string): readonly AuditRecord[] {
+  function readRecords(auditPath: string): readonly ListedAuditRecord[] {
     const store = new AuditStore({
       path: auditPath,
       retention: '90d',
@@ -11490,7 +11490,7 @@ audit:
     }
   }
 
-  function simulationRows(auditPath: string): AuditRecord[] {
+  function simulationRows(auditPath: string): ListedAuditRecord[] {
     const store = new AuditStore({
       path: auditPath,
       retention: '90d',

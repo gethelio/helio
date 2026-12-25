@@ -344,6 +344,75 @@ describe('ApprovalQueue', () => {
   })
 
   // -----------------------------------------------------------------------
+  // The bound on resolved tickets
+  // -----------------------------------------------------------------------
+
+  describe('arguments kept by resolved tickets', () => {
+    const MIB = 1_024 * 1_024
+    /** Arguments that serialize to exactly `bytes`. */
+    const inputOf = (bytes: number) => ({ c: 'x'.repeat(bytes - '{"c":""}'.length) })
+    const nextTurn = () => new Promise((resolve) => setImmediate(resolve))
+
+    it('keeps 1 MiB and evicts in order of resolution, not of creation', async () => {
+      const { queue, advance } = createQueue()
+      const first = queue.add(ticketParams({ tool_input: inputOf(MIB / 2) }))
+      const second = queue.add(ticketParams({ tool_input: inputOf(MIB / 2) }))
+      const last = queue.add(ticketParams({ tool_input: inputOf(MIB / 2) }))
+
+      // The one created last is resolved first.
+      for (const ticket of [last, first]) {
+        queue.resolve(ticket.id, 'approved', 'ops')
+        advance(1_000)
+      }
+      await nextTurn()
+      expect(queue.list()).toHaveLength(3)
+
+      queue.resolve(second.id, 'denied', 'ops')
+      await nextTurn()
+      expect(queue.list().map((ticket) => ticket.id)).toEqual([first.id, second.id])
+    })
+
+    it('never evicts a pending ticket', async () => {
+      const { queue } = createQueue()
+      const held = [1, 2, 3].map(() => queue.add(ticketParams({ tool_input: inputOf(4 * MIB) })))
+      const small = queue.add(ticketParams())
+      queue.resolve(small.id, 'approved', 'ops')
+      await nextTurn()
+
+      expect(queue.listPending().map((ticket) => ticket.id)).toEqual(held.map(({ id }) => id))
+      expect(queue.get(small.id)?.status).toBe('approved')
+    })
+
+    it('leaves a ticket readable for the call that was waiting on it', async () => {
+      const { queue } = createQueue()
+      const tickets = [1, 2, 3].map(() => queue.add(ticketParams({ tool_input: inputOf(2 * MIB) })))
+      for (const ticket of tickets) queue.resolve(ticket.id, 'shutdown_cancelled')
+
+      // The waiting call continues in the same turn, a few microtasks later.
+      await Promise.resolve()
+      for (const ticket of tickets) expect(queue.get(ticket.id)?.status).toBe('shutdown_cancelled')
+
+      await nextTurn()
+      expect(queue.list()).toEqual([])
+    })
+
+    it('stops counting what the retention sweep removes', async () => {
+      const { queue, advance } = createQueue({ resolvedRetentionMs: 1_000 })
+      const old = queue.add(ticketParams({ tool_input: inputOf(MIB) }))
+      queue.resolve(old.id, 'approved', 'ops')
+      await nextTurn()
+      advance(2_000)
+      queue.cleanup()
+
+      const fresh = queue.add(ticketParams({ tool_input: inputOf(MIB) }))
+      queue.resolve(fresh.id, 'approved', 'ops')
+      await nextTurn()
+
+      expect(queue.list().map((ticket) => ticket.id)).toEqual([fresh.id])
+    })
+  })
+
+  // -----------------------------------------------------------------------
   // close
   // -----------------------------------------------------------------------
 

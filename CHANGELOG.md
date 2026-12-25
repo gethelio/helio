@@ -34,12 +34,27 @@ Maintainer notes:
   - A client has 30 seconds to send a whole request, on every port.
   - A `tools/call` whose tool name is longer than 1,024 characters is refused
     and recorded as `tool_name_too_long`.
+  - The audit trail stores arguments over 64 KiB without their large fields and
+    marks the record in `evidence_chain.tool_input_truncated`. Policy, approvers
+    and the upstream still see the whole call.
+  - The feed and the audit list bound the bodies they send, so a database that
+    already holds very large records can be read. The dashboard export is
+    streamed and still returns every record whole.
 
 ### Changed
 
 - **Helio needs a heap of 512 MiB or more** at the default `listen.max_body`.
   It warns at startup when the heap is too small for the setting. In a small
   container, set the heap with `NODE_OPTIONS=--max-old-space-size=512`.
+- **A list row can come without its bodies.** On `GET /api/feed`,
+  `GET /api/audit` and `GET /api/audit/:id`, a record too large to send has no
+  `tool_input`, `evidence_chain` or `upstream_response`, and carries
+  `body_omitted_bytes`.
+- **`helio policy simulate` has a seventh fidelity dimension,**
+  `call arguments`, for calls whose stored arguments were truncated and whose
+  candidate policy reads them. They count as unverified.
+- **Resolved approval tickets keep at most 1 MiB of arguments** between them, so
+  one can leave the approvals list before its hour is up.
 
 ## [0.16.1] - 2026-12-24
 

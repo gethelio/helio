@@ -38,6 +38,8 @@ For pagination and boolean query fields, the sideband uses tolerant parsing at t
 
 Endpoints in this category: `GET /api/feed`, `GET /api/audit`, `GET /api/approvals`, `GET /api/budgets/:name/events`.
 
+**Large audit records.** `GET /api/feed` and `GET /api/audit` send at most 4 MiB of bodies per page and 1 MiB per record. Every record of the page is still returned, in order. One that does not fit comes without `tool_input`, `evidence_chain` and `upstream_response`, and with `body_omitted_bytes`, their stored size. Read it whole from `GET /api/audit/:id`, or from the export. Tool names over 4 KiB, which only records written by older releases can hold, are shortened in lists and aggregates.
+
 Clients that need a page number compute it as `Math.floor(offset / limit) + 1`.
 
 ### 3. RPC / aggregate endpoints → raw object, unwrapped
@@ -657,7 +659,7 @@ Searchable, filtered, paginated audit log.
 
 #### GET /api/audit/:id
 
-Look up a single audit record by ID.
+Look up a single audit record by ID. A record whose bodies are over 8 MiB comes in the reduced form described under [Paginated lists](#2-paginated-lists---data--total-n-limit-n-offset-n-), with `body_omitted_bytes`; the export returns it whole.
 
 **Response (200):**
 
@@ -678,6 +680,8 @@ Look up a single audit record by ID.
 #### GET /api/audit/export
 
 Bulk export of audit records as a downloadable attachment. **Not a JSON envelope** — the body is a bare `AuditRecord[]` array (or a CSV document). Returned with `Content-Disposition: attachment; filename="helio-audit-export.<ext>"` so browsers trigger a download.
+
+The response is streamed one record at a time and has no `Content-Length`. Records are never reduced here, whatever their size. A read failure partway ends the download early, so a JSON export that does not end in `]` is incomplete.
 
 Records are exported oldest-first (ascending `created_at`) — the opposite of the newest-first list endpoints. Combined with the `limit` cap, an export whose filters match more than 10k records returns the oldest 10k.
 
@@ -717,7 +721,7 @@ See [Approval Workflows](./approvals.md) for the full approval model, channel co
 
 #### GET /api/approvals
 
-List approval tickets. Tickets are sorted newest-first by `requested_at` before pagination, so `offset=0` always points at the most recent page regardless of queue depth.
+List approval tickets. Resolved tickets stay listed for up to an hour, within a shared 1 MiB of arguments (see [Approvals](./approvals.md)). Tickets are sorted newest-first by `requested_at` before pagination, so `offset=0` always points at the most recent page regardless of queue depth.
 
 **Query parameters:**
 

@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os'
 import { createDashboardApp, createDashboardAppWithLifecycle } from './api.js'
 import type { DashboardAppDeps, BaselineAcceptOutcome, BaselineListOutcome } from './api.js'
 import { DashboardEventBus, dashboardEventCallbacks } from './event-bus.js'
+import { recordsToCsv } from '../audit/csv.js'
 import { AuditStore } from '../audit/store.js'
 import type { AuditRecord, AuditRecordInput } from '../audit/types.js'
 import { ApprovalQueue } from '../approval/queue.js'
@@ -562,7 +563,85 @@ describe('GET /api/audit/:id', () => {
 // Audit export
 // ---------------------------------------------------------------------------
 
+describe('records with oversized bodies', () => {
+  function insertHuge(store: AuditStore, bytes: number): string {
+    const id = insertAuditRecord(store, { tool_name: 'huge' })
+    store.database
+      .prepare(
+        `UPDATE audit_records SET tool_input = '{"c":"' || hex(zeroblob(?)) || '"}' WHERE id = ?`,
+      )
+      .run(bytes / 2, id)
+    return id
+  }
+
+  it.each(['/api/feed', '/api/audit'])('%s omits the body and says how much', async (path) => {
+    const { auditStore, get } = setup()
+    const id = insertHuge(auditStore, 2 * 1_024 * 1_024)
+
+    const { data, total } = (await (await get(path)).json()) as {
+      data: Array<Record<string, unknown>>
+      total: number
+    }
+
+    expect(total).toBe(1)
+    expect(data[0]).toMatchObject({ id, tool_name: 'huge' })
+    expect(data[0]?.['body_omitted_bytes']).toBeGreaterThan(2 * 1_024 * 1_024)
+    expect(data[0]).not.toHaveProperty('tool_input')
+
+    const whole = (await (await get(`/api/audit/${id}`)).json()) as { data: object }
+    expect(whole.data).toHaveProperty('tool_input')
+  })
+
+  it('/api/audit/:id omits a body over 8 MiB', async () => {
+    const { auditStore, get } = setup()
+    const id = insertHuge(auditStore, 9 * 1_024 * 1_024)
+
+    const res = await get(`/api/audit/${id}`)
+
+    expect(res.status).toBe(200)
+    const { data } = (await res.json()) as { data: object }
+    expect(data).toHaveProperty('body_omitted_bytes')
+    expect(data).not.toHaveProperty('tool_input')
+  })
+})
+
 describe('GET /api/audit/export', () => {
+  it.each([0, 1, 60])('streams %i records exactly as they serialize together', async (count) => {
+    const { auditStore, get } = setup()
+    for (let i = 0; i < count; i += 1) {
+      insertAuditRecord(auditStore, {
+        tool_name: `tool_${String(i)}`,
+        tool_input: { text: 'line one\nline "two", caf\u00e9', nested: { list: [1, [], {}] }, i },
+        evidence_chain: i % 2 === 0 ? { budgets: [] } : null,
+      })
+    }
+    const { records } = auditStore.listForExport()
+    expect(records).toHaveLength(count)
+
+    const json = await get('/api/audit/export')
+    expect(await json.text()).toBe(JSON.stringify(records, null, 2))
+    expect(json.headers.get('content-type')).toBe('application/json')
+    expect(json.headers.get('content-disposition')).toContain('helio-audit-export.json')
+
+    const csv = await get('/api/audit/export?format=csv')
+    expect(await csv.text()).toBe(recordsToCsv(records))
+    expect(csv.headers.get('content-type')).toBe('text/csv; charset=utf-8')
+  })
+
+  it('leaves the store usable when the client cancels', async () => {
+    const { auditStore, get } = setup()
+    for (let i = 0; i < 200; i += 1) {
+      insertAuditRecord(auditStore, { tool_input: { text: 'x'.repeat(4_000) } })
+    }
+    const res = await get('/api/audit/export')
+    const reader = (res.body as ReadableStream<Uint8Array>).getReader()
+    await reader.read()
+    await reader.cancel()
+
+    insertAuditRecord(auditStore)
+    expect(auditStore.list().total).toBe(201)
+  })
+
   it('exports as JSON by default', async () => {
     const { get, auditStore } = setup()
     cleanup.push(auditStore)

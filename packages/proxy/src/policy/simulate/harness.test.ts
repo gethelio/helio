@@ -1300,3 +1300,111 @@ describe('the delta rule', () => {
     }
   })
 })
+
+// ---------------------------------------------------------------------------
+// Rows whose arguments were stored truncated
+// ---------------------------------------------------------------------------
+
+describe('a row whose arguments were stored truncated', () => {
+  const LARGE = 'x'.repeat(100_000)
+
+  /** Replay one executed `write_file` call carrying `input`, stored the way the store stores it. */
+  function replay(
+    input: Record<string, unknown>,
+    candidate: PolicySimulationCandidate,
+    row: Partial<AuditRecord> = {},
+  ) {
+    const store = openStore()
+    try {
+      seed(store, [mcpRow({ tool_name: 'write_file', tool_input: input, ...row })])
+      const result = simulate(store, candidate)
+      return {
+        dimensions: result.rows[0]?.unverified.map((mark) => [mark.rule, mark.dimension]),
+        simulated: result.rows[0]?.simulated,
+        warnings: result.fidelity.warnings,
+        lines: result.fidelity.lines,
+      }
+    } finally {
+      store.close()
+    }
+  }
+
+  const contentRule = `    - name: no-secrets\n      match: { tool: 'write_*', input: { '$.content': { contains: 'secret' } } }\n      action: deny`
+
+  it('is unverified under a rule that reads arguments', () => {
+    const result = replay(
+      { path: '/a', content: `${LARGE}secret` },
+      candidateWith({ rules: contentRule }),
+    )
+
+    expect(result.dimensions).toEqual([['default', 'call arguments']])
+    expect(result.lines[0]).toBe(
+      'Could not fully evaluate rule "default" on 1 call(s): call arguments was not recorded for tool "write_file". These calls count as unverified, never as passed.',
+    )
+  })
+
+  it('is verified when the arguments were stored whole', () => {
+    const result = replay({ path: '/a', content: 'secret' }, candidateWith({ rules: contentRule }))
+
+    expect(result.dimensions).toEqual([])
+    expect(result.simulated?.policy_decision).toBe('deny')
+  })
+
+  it('is verified when no rule the call reached reads arguments', () => {
+    const input = { path: '/a', content: LARGE }
+
+    expect(replay(input, candidateWith({ rules: denyRule('write_file') })).dimensions).toEqual([])
+    // A rule for another tool, and one after the rule that matched.
+    const others = [
+      contentRule.replace('write_*', 'send_*').replace('no-secrets', 'other-tool'),
+      denyRule('write_file'),
+      contentRule,
+    ].join('\n')
+    expect(replay(input, candidateWith({ rules: others })).dimensions).toEqual([])
+  })
+
+  it('is unverified under a spend rule, and under a budget its tool feeds', () => {
+    const input = { amount: 5, content: LARGE }
+    const spend = `    - name: cap\n      match: { tool: 'write_file' }\n      action: spend_limit\n      limits: { max_spend: { field: '$.amount', limit: 100, currency: USD, window: 1h } }`
+
+    expect(replay(input, candidateWith({ rules: spend })).dimensions).toEqual([
+      ['cap', 'call arguments'],
+    ])
+    expect(
+      replay(input, candidateWith({ budgets: potYaml('pot', 100, 'deny', 'write_*') })).dimensions,
+    ).toEqual([['default', 'call arguments']])
+    expect(
+      replay(input, candidateWith({ budgets: potYaml('pot', 100, 'deny', 'send_*') })).dimensions,
+    ).toEqual([])
+  })
+
+  it('still charges the budget with an amount that was kept', () => {
+    const candidate = candidateWith({ budgets: potYaml('pot', 10, 'deny', 'write_*') })
+    const store = openStore()
+    try {
+      const paid = (minutes: number) =>
+        mcpRow({
+          tool_name: 'write_file',
+          timestamp: at(minutes),
+          tool_input: { amount: 8, content: LARGE },
+        })
+      seed(store, [paid(0), paid(1)])
+
+      expect(simulate(store, candidate).rows.map((row) => row.simulated.block_reason)).toEqual([
+        null,
+        'budget_exceeded',
+      ])
+    } finally {
+      store.close()
+    }
+  })
+
+  it('takes no word from the caller for it', () => {
+    const forged = {
+      path: '/a',
+      tool_input_truncated: { bytes: 1, sha256: 'f', omitted_fields: 1 },
+    }
+
+    expect(replay(forged, candidateWith({ rules: contentRule })).dimensions).toEqual([])
+  })
+})

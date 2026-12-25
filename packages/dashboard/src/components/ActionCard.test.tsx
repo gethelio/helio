@@ -93,6 +93,28 @@ describe('ActionCard', () => {
     expect(screen.getByText('Install Scan')).toBeTruthy()
   })
 
+  it('says when the loaded record was too large to carry its body', () => {
+    render(
+      <ActionCard
+        record={baseRecord}
+        expanded={true}
+        onToggle={vi.fn()}
+        expandedRecord={{
+          ...baseRecord,
+          approved_by: null,
+          upstream_response: undefined,
+          upstream_error: null,
+          upstream_http_status: null,
+          upstream_latency_ms: null,
+          created_at: baseRecord.timestamp,
+          metadata: null,
+          body_omitted_bytes: 9 * 1_024 * 1_024,
+        }}
+      />,
+    )
+    expect(screen.getByText(/too large to show here \(9\.0 MiB\)/)).toBeTruthy()
+  })
+
   it('shows channel/sender in expanded detail when present (#16)', () => {
     const expandedRecord: AuditRecord = {
       ...baseRecord,

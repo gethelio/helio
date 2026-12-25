@@ -65,6 +65,8 @@ All of Helio's ports are served by one process, so a request that exhausts its m
 
 A limit on one request does not bound several sent together, so the main port also caps the body bytes it works on at once, held calls and notifications included, and answers `503` past that. A client has 30 seconds to send a whole request. The supported floor is a 512 MiB heap at the default `max_body`; see [Request size and memory](docs/configuration.md#request-size-and-memory) before raising the setting or running with less.
 
+What a call leaves behind is bounded too. The audit trail stores arguments over 64 KiB without their large fields ([Large arguments](docs/audit.md#large-arguments)), list endpoints limit the bodies they send whatever the database already holds, and resolved approval tickets keep at most 1 MiB of arguments. The database still grows with the number of calls until `audit.retention` removes them, and upstream responses are stored whole under `audit.include_responses: true`.
+
 These limits bound memory. They are not rate limiting: a client that can reach the port can still keep it busy, and a full share refuses other large calls until it drains. Keep the agent edge on loopback or a private network.
 
 ### Inbound header/body agreement on the agent edge

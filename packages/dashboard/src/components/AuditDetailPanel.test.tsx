@@ -69,6 +69,55 @@ describe('AuditDetailPanel', () => {
     expect(container.querySelectorAll('.animate-pulse').length).toBeGreaterThan(0)
   })
 
+  it('says when arguments were stored truncated, and shows what was kept', () => {
+    render(
+      <AuditDetailPanel
+        selectedRecord={makeRecord({
+          tool_input: { path: '/srv/a.txt' },
+          evidence_chain: {
+            tool_input_truncated: { bytes: 100_034, sha256: 'ab', omitted_fields: 1 },
+          },
+        })}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(
+      screen.getByText('Stored without 1 large field. The call carried 97.7 KiB of arguments.'),
+    ).toBeTruthy()
+    expect(screen.getByText(/srv\/a\.txt/)).toBeTruthy()
+  })
+
+  it('says when a body was too large to load, instead of an empty input', () => {
+    const { tool_input: _input, evidence_chain: _chain, ...rest } = makeRecord()
+    render(
+      <AuditDetailPanel
+        selectedRecord={{ ...rest, body_omitted_bytes: 9 * 1_024 * 1_024 }}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(
+      screen.getByText(
+        'Arguments, evidence and response are too large to show here (9.0 MiB). Export the audit log to read them.',
+      ),
+    ).toBeTruthy()
+  })
+
+  it('has no storage note on an ordinary record', () => {
+    render(
+      <AuditDetailPanel
+        selectedRecord={makeRecord()}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(screen.queryByText(/large field|too large/)).toBeNull()
+  })
+
   it('renders record details when selectedRecord is provided', () => {
     render(
       <AuditDetailPanel

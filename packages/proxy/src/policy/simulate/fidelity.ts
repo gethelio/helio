@@ -219,7 +219,7 @@ export function aggregateWarnings(marks: Iterable<MarkedInstant>): readonly Fide
 // The three frozen sentences
 // ---------------------------------------------------------------------------
 
-/** The closed set of six dimensions, in the order the fidelity page's table lists them. */
+/** The closed set of seven dimensions, in the order the fidelity page's table lists them. */
 export const FIDELITY_DIMENSIONS: readonly FidelityDimension[] = [
   'tool annotations',
   'tool definition drift',
@@ -227,6 +227,7 @@ export const FIDELITY_DIMENSIONS: readonly FidelityDimension[] = [
   'dependency state',
   'rate window',
   'spend amount',
+  'call arguments',
 ]
 
 /**
