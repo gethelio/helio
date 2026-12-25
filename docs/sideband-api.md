@@ -681,7 +681,7 @@ Look up a single audit record by ID. A record whose bodies are over 8 MiB comes 
 
 Bulk export of audit records as a downloadable attachment. **Not a JSON envelope** — the body is a bare `AuditRecord[]` array (or a CSV document). Returned with `Content-Disposition: attachment; filename="helio-audit-export.<ext>"` so browsers trigger a download.
 
-The response is streamed one record at a time and has no `Content-Length`. Records are never reduced here, whatever their size. A read failure partway ends the download early, so a JSON export that does not end in `]` is incomplete.
+The response is streamed one record at a time and has no `Content-Length`. Records are never reduced here, so one very large record can exhaust the proxy's heap; see [Very large records](./audit.md#very-large-records). A read failure partway ends the download early, so a JSON export that does not end in `]` is incomplete.
 
 Records are exported oldest-first (ascending `created_at`) — the opposite of the newest-first list endpoints. Combined with the `limit` cap, an export whose filters match more than 10k records returns the oldest 10k.
 

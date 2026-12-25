@@ -435,6 +435,14 @@ its `sha256:` digest) for protected `/api/*` calls (everything except `/api/heal
 `/api/auth/session`, and `/api/auth/logout`).
 The export response includes a `Content-Disposition` header for browser downloads.
 
+### Very large records
+
+The dashboard API sends an export one record at a time, so the length of the trail does not matter. Each record is sent whole, and loading a single very large one can still exhaust the proxy's heap: at 512 MiB, one record of 32 MiB made of many small values, or one of about 175 MiB of plain text, ended the process. Only records written by older releases, or very large upstream responses, are that big. The feed and the audit list show the size of such a record as `body_omitted_bytes`. To read one, use `helio export`, which runs in its own process and does not use the proxy's memory, with filters that select it and a larger heap:
+
+```bash
+NODE_OPTIONS=--max-old-space-size=4096 helio export -c helio.yaml -f json --tool write_file > large.json
+```
+
 ## CSV Format
 
 CSV exports include all 31 of the record's fields:
@@ -442,8 +450,6 @@ CSV exports include all 31 of the record's fields:
 `id`, `timestamp`, `session_id`, `agent_id`, `tool_name`, `tool_input`, `policy_decision`, `block_reason`, `matched_rule`, `evidence_chain`, `approval_status`, `approved_by`, `upstream_response`, `upstream_error`, `upstream_http_status`, `upstream_latency_ms`, `total_duration_ms`, `approval_wait_ms`, `proxy_compute_ms`, `flagged_destructive`, `dry_run`, `created_at`, `environment`, `matched_rule_index`, `record_kind`, `origin`, `metadata`, `session_source`, `protocol_version`, `upstream`, `config_sha256`
 
 New columns are only ever appended, so positional consumers of the existing columns keep working: `config_sha256` is the trailing column as of 0.14, after `upstream` (0.13).
-
-The dashboard API sends an export one record at a time, whole, however large the trail or a single record is.
 
 Dashboard API CSV exports (`GET /api/audit/export?format=csv`) serialize object fields (`tool_input`, `evidence_chain`, `upstream_response`, `metadata`) as JSON strings. Fields containing commas, newlines, or quotes are properly escaped per RFC 4180. Boolean values are exported as `true` or `false`. Null values are exported as empty strings.
 

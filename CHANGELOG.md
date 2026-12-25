@@ -39,7 +39,8 @@ Maintainer notes:
     and the upstream still see the whole call.
   - The feed and the audit list bound the bodies they send, so a database that
     already holds very large records can be read. The dashboard export is
-    streamed and still returns every record whole.
+    streamed and still returns every record whole, so read a record of tens of
+    MiB with `helio export`, outside the proxy's process.
 
 ### Changed
 

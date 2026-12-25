@@ -491,8 +491,9 @@ export function createDashboardAppWithLifecycle(
     }),
   )
 
-  // Ahead of auth: login reads a body before any credential is checked, and
-  // it is the one route a web page the operator visits can post to.
+  // Ahead of auth: login reads a body before any credential is checked, and a
+  // web page the operator visits can post to it. In open mode the same is true
+  // of the approval routes.
   app.use(
     '*',
     createBodyGate({
