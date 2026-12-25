@@ -199,6 +199,7 @@ CI runs the same checks, plus a full repository secret scan (`pnpm secrets:scan`
 - Test naming: `describe('PolicyEngine')` → `it('denies when destructiveHint is true and no explicit allow rule')`.
 - Mock MCP server pattern: Hono app returning canned JSON-RPC responses for `tools/list` and `tools/call`.
 - Always assert audit records are written correctly after each test scenario.
+- Memory tests: `src/__tests__/memory-exhaustion.test.ts` starts the built CLI at a 512 MiB heap, so it needs `pnpm build` first. It is its own Vitest project and runs after every other proxy test. A change that makes one of its cases fail has made the proxy killable again: fix the change, do not loosen the case.
 - Benchmark tests: measure p99 latency over 100+ sequential `tools/call` requests.
 - **Every new feature needs tests.** Every bug fix needs a regression test.
 - **No mocking libraries.** Use real implementations or simple test stubs. This keeps tests honest.
