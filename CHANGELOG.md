@@ -21,11 +21,11 @@ Maintainer notes:
 
 ### Security
 
-- **Request bodies are limited in size, and in how many are handled at once.**
-  In every release up to 0.16.1 a request could exhaust the proxy's memory and
-  end the process, which stops governance on every port. No credentials were
-  needed, and a web page the operator visits could send one to the dashboard
-  login.
+- **Request bodies are limited in size, and in how many are handled at once**
+  (GHSA-jmw6-fhp3-5m83). In every release up to 0.16.1 a request could exhaust
+  the proxy's memory and end the process, which stops governance on every port.
+  No credentials were needed, and a web page the operator visits could send one
+  to the dashboard login.
   - `/mcp` and `/sse` refuse a body over the new `listen.max_body` with `413`
     (default `4mb`, from `64kb` to `64mb`, needs a restart). `/slack/actions`
     takes 1 MiB and every dashboard route 64 KiB.
