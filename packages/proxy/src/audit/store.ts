@@ -236,9 +236,10 @@ export const ACTIVATION_WINDOW_SQL = {
 
 /**
  * Every `block_reason` value a shipped record can carry that is NOT a policy
- * block on a tool call (issue #400): the nameless-call, over-long-name
- * and header-mismatch rejections, the refused reload outcomes (an applied reload stores a null
- * `block_reason` and is not listed), the install-scan denial, and the kill
+ * block on a tool call (issue #400): the nameless-call, over-long-name,
+ * unserializable-params and header-mismatch rejections, the refused reload
+ * outcomes (an applied reload stores a null `block_reason` and is not listed),
+ * the install-scan denial, and the kill
  * switch (a kill record and every call refused while killed, issue #402).
  * Held in
  * byte order (`Buffer.compare` over UTF-8, the order of SQLite's BINARY
@@ -251,6 +252,7 @@ export const ACTIVATION_WINDOW_SQL = {
 export const NON_BLOCK_REASONS: readonly string[] = sortByBytes([
   'missing_tool_name',
   'tool_name_too_long',
+  'invalid_params',
   'header_mismatch',
   'install_denied',
   'kill_switch',
