@@ -1064,6 +1064,8 @@ Every `4xx` and `5xx` JSON response follows this shape:
 
 Some POST validation errors include a `details` array of `{ path, message }` entries from Zod; some 409 responses include a `status` field with the current ticket status (the native-ticket 409 carries `resolve_in` instead). The `error` field is always present.
 
+**Request bodies over 64 KiB** are refused on every route with `413` and `{ "error": "request_body_too_large" }`, before authentication and before the body is read.
+
 **Unknown `/api/*` paths** are caught by a dedicated 404 guard and return `{ "error": "Not found" }` with `404`. Unknown paths never fall through to the SPA catch-all (which would otherwise return HTML), so an API client probing the sideband always gets a parseable JSON error.
 
 ---

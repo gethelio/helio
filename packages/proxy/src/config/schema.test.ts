@@ -3,6 +3,7 @@ import type { z } from 'zod'
 import {
   helioConfigSchema,
   durationSchema,
+  parseByteSize,
   parseDuration,
   upstreamNameSchema,
   upstreamSchema,
@@ -239,7 +240,7 @@ describe('helioConfigSchema', () => {
           forward_headers: [],
           headers: {},
         },
-        listen: { port: 3000, host: '127.0.0.1', allowed_origins: [] },
+        listen: { port: 3000, host: '127.0.0.1', allowed_origins: [], max_body: '4mb' },
         session: {
           identity: [{ source: 'header', name: 'x-helio-session-id' }, { source: 'legacy_header' }],
           on_unresolved: 'deny',
@@ -1851,6 +1852,53 @@ describe('helioConfigSchema', () => {
       expect(result.success).toBe(false)
       if (result.success) return
       expect(result.error.issues[0]?.path).toEqual(['listen', 'allowed_origins', 0])
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // listen.max_body
+  // -------------------------------------------------------------------------
+
+  describe('listen.max_body', () => {
+    it('defaults to 4mb', () => {
+      const result = helioConfigSchema.safeParse(minimalConfig())
+      expect(result.success).toBe(true)
+      if (!result.success) return
+      expect(result.data.listen.max_body).toBe('4mb')
+    })
+
+    it.each([
+      ['64kb', 65_536],
+      ['512kb', 524_288],
+      ['4mb', 4_194_304],
+      ['64mb', 67_108_864],
+    ])('accepts %s', (size, bytes) => {
+      const result = helioConfigSchema.safeParse(minimalConfig({ listen: { max_body: size } }))
+      expect(result.success).toBe(true)
+      if (!result.success) return
+      expect(result.data.listen.max_body).toBe(size)
+      expect(parseByteSize(size)).toBe(bytes)
+    })
+
+    it.each(['63kb', '65mb', '0mb', '4MB', '4', '-1mb', '1.5mb', ' 4mb', '4gb', '', 4, null])(
+      'refuses %j with one issue at its own path, beside an unrelated error',
+      (size) => {
+        const result = helioConfigSchema.safeParse(
+          minimalConfig({ listen: { max_body: size }, audit: { retention: 'soon' } }),
+        )
+        expect(result.success).toBe(false)
+        if (result.success) return
+        const paths = result.error.issues.map((issue) => issue.path.join('.'))
+        expect(paths.filter((path) => path === 'listen.max_body')).toHaveLength(1)
+        expect(paths).toContain('audit.retention')
+      },
+    )
+
+    it('names the accepted range when the size is out of it', () => {
+      const result = helioConfigSchema.safeParse(minimalConfig({ listen: { max_body: '65mb' } }))
+      expect(result.success).toBe(false)
+      if (result.success) return
+      expect(result.error.issues[0]?.message).toContain('between 64kb and 64mb')
     })
   })
 

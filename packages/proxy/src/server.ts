@@ -4,8 +4,9 @@ import type { ServerType } from '@hono/node-server'
 import type { Socket } from 'node:net'
 import { createStreamableHttpRoute } from './transport/streamable-http.js'
 import { createSseRoute } from './transport/sse.js'
+import { BodyBudget, createBodyGate, plainRefusal } from './transport/body-gate.js'
 import { compileSessionIdentity } from './mcp/session-resolver.js'
-import { isNamedConfig } from './config/index.js'
+import { isNamedConfig, parseByteSize } from './config/index.js'
 import type { HelioConfig, NamedHelioConfig } from './config/index.js'
 import { INVALID_REQUEST, makeJsonRpcErrorWithoutId } from './mcp/types.js'
 import type { HeaderMismatchRejection, McpForwarder } from './mcp/types.js'
@@ -136,6 +137,33 @@ export interface CreateAppOptions {
   onHeaderMismatch?: (rejection: HeaderMismatchRejection) => void
 }
 
+/** The Slack callback carries the whole message it was clicked on. */
+const SLACK_MAX_BODY_BYTES = 1_024 * 1_024
+
+/** The size limit of the MCP doors and the one budget every main-port route shares. */
+function mainPortBodies(config: HelioConfig): {
+  readonly maxBodyBytes: number
+  readonly bodyBudget: BodyBudget
+} {
+  const maxBodyBytes = parseByteSize(config.listen.max_body)
+  return { maxBodyBytes, bodyBudget: BodyBudget.forMaxBody(maxBodyBytes) }
+}
+
+function mountSlackActions(app: Hono, slackActionApp: Hono, budget: BodyBudget): void {
+  // Ahead of the mount, so it runs before the handler reads the body its
+  // signature check needs.
+  app.use(
+    '/slack/actions',
+    createBodyGate({
+      maxBytes: SLACK_MAX_BODY_BYTES,
+      budget,
+      label: '/slack/actions',
+      refusalBody: plainRefusal,
+    }),
+  )
+  app.route('/slack/actions', slackActionApp)
+}
+
 /**
  * Create a Hono app configured with the MCP proxy routes.
  *
@@ -159,6 +187,7 @@ export function createApp(
   const app = new Hono()
   const forwardHeadersAllowlist = config.upstream.forward_headers
   const allowedOrigins = config.listen.allowed_origins
+  const bodies = mainPortBodies(config)
   // Compiled once at startup, like the listener itself — the session section
   // is restart-required at the reload boundary (issue #218).
   const session = compileSessionIdentity(config.session)
@@ -172,17 +201,21 @@ export function createApp(
     createStreamableHttpRoute(forwarder, {
       forwardHeadersAllowlist,
       allowedOrigins,
+      ...bodies,
       session,
       onHeaderMismatch: options?.onHeaderMismatch,
     }),
   )
 
   // MCP SSE transport (for older clients)
-  app.route('/sse', createSseRoute(forwarder, { forwardHeadersAllowlist, allowedOrigins, session }))
+  app.route(
+    '/sse',
+    createSseRoute(forwarder, { forwardHeadersAllowlist, allowedOrigins, ...bodies, session }),
+  )
 
   // Slack interactive action handler
   if (options?.slackActionApp) {
-    app.route('/slack/actions', options.slackActionApp)
+    mountSlackActions(app, options.slackActionApp, bodies.bodyBudget)
   }
 
   return app
@@ -260,6 +293,7 @@ export function createMultiApp(
 
   const app = new Hono()
   const allowedOrigins = config.listen.allowed_origins
+  const bodies = mainPortBodies(config)
   // Compiled ONCE and shared by every door — the session section is global
   // (one listener, one identity posture) and restart-required at the reload
   // boundary (issue #218).
@@ -274,7 +308,9 @@ export function createMultiApp(
       createStreamableHttpRoute(forwarder, {
         forwardHeadersAllowlist: entry.forward_headers,
         allowedOrigins,
+        ...bodies,
         session,
+        routeLabel: `/mcp/${name}`,
         onHeaderMismatch: options?.onHeaderMismatch
           ? (rejection) => options.onHeaderMismatch?.(rejection, name)
           : undefined,
@@ -285,6 +321,7 @@ export function createMultiApp(
       createSseRoute(forwarder, {
         forwardHeadersAllowlist: entry.forward_headers,
         allowedOrigins,
+        ...bodies,
         session,
         routeLabel: `/sse/${name}`,
         maxConcurrentSessions: options?.sse?.maxConcurrentSessions,
@@ -293,7 +330,7 @@ export function createMultiApp(
   }
 
   if (options?.slackActionApp) {
-    app.route('/slack/actions', options.slackActionApp)
+    mountSlackActions(app, options.slackActionApp, bodies.bodyBudget)
   }
 
   // Registered AFTER every mount — a catch-all registered first would shadow
@@ -323,6 +360,18 @@ export function createMultiApp(
   return app
 }
 
+/** How long a client may take to send one whole request. */
+export interface ReceiveTimeouts {
+  /** From the first byte to the last, headers included. */
+  readonly receiveMs: number
+  /** How often unfinished requests are checked, so one can run this much over. */
+  readonly checkEveryMs: number
+}
+
+// Receiving only: a request that has arrived whole is never timed, so a call
+// held on an approval and an open event stream are unaffected.
+const RECEIVE_TIMEOUTS: ReceiveTimeouts = { receiveMs: 30_000, checkEveryMs: 10_000 }
+
 /**
  * Bind `app` on `hostname:port`. Resolves with the handle once the server
  * is listening; rejects with the bind error (`EADDRINUSE`, `EADDRNOTAVAIL`,
@@ -333,9 +382,19 @@ export function createMultiApp(
  * runtime `error` event instead of letting it reach the process's crash
  * path as it does today.
  */
-function listen(app: Hono, port: number, hostname: string): Promise<ServerHandle> {
+function listen(
+  app: Hono,
+  port: number,
+  hostname: string,
+  timeouts: ReceiveTimeouts,
+): Promise<ServerHandle> {
+  const serverOptions = {
+    requestTimeout: timeouts.receiveMs,
+    headersTimeout: timeouts.receiveMs,
+    connectionsCheckingInterval: timeouts.checkEveryMs,
+  }
   return new Promise((resolve, reject) => {
-    const server = serve({ fetch: app.fetch, port, hostname }, () => {
+    const server = serve({ fetch: app.fetch, port, hostname, serverOptions }, () => {
       server.off('error', reject)
       resolve(createServerHandle(server))
     })
@@ -348,12 +407,17 @@ function listen(app: Hono, port: number, hostname: string): Promise<ServerHandle
  *
  * @param app - The Hono app to serve.
  * @param config - The validated Helio configuration (uses `listen.port` and `listen.host`).
+ * @param timeouts - How long a client may take to send a request. Default: 30 s.
  * @returns A handle with the underlying server and a `close()` method for
  *   graceful shutdown. Resolves once the server is listening; rejects with
  *   the bind error.
  */
-export function startServer(app: Hono, config: HelioConfig): Promise<ServerHandle> {
-  return listen(app, config.listen.port, config.listen.host)
+export function startServer(
+  app: Hono,
+  config: HelioConfig,
+  timeouts: ReceiveTimeouts = RECEIVE_TIMEOUTS,
+): Promise<ServerHandle> {
+  return listen(app, config.listen.port, config.listen.host, timeouts)
 }
 
 /**
@@ -366,6 +430,7 @@ export function startSidebandServer(
   app: Hono,
   port: number,
   host: string = '127.0.0.1',
+  timeouts: ReceiveTimeouts = RECEIVE_TIMEOUTS,
 ): Promise<ServerHandle> {
-  return listen(app, port, host)
+  return listen(app, port, host, timeouts)
 }

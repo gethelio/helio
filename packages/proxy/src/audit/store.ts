@@ -43,8 +43,8 @@ const DRIFT_EVENT_DECISIONS_SQL = "('tool_drift', 'tool_drift_reverted', 'baseli
 /**
  * policy_decision values excluded from top-tools rankings: they do not name a
  * real tool call. Drift events describe definition changes; `rejected` records
- * a nameless tools/call under the `<nameless>` sentinel (issue #132). Both
- * would otherwise pollute tool-usage rankings.
+ * a tools/call whose name is missing or too long, under a reserved sentinel
+ * (issue #132). Both would otherwise pollute tool-usage rankings.
  */
 const NON_TOOL_DECISIONS_SQL =
   "('tool_drift', 'tool_drift_reverted', 'baseline_accepted', 'rejected')"
@@ -218,8 +218,8 @@ export const ACTIVATION_WINDOW_SQL = {
 
 /**
  * Every `block_reason` value a shipped record can carry that is NOT a policy
- * block on a tool call (issue #400): the nameless-call and header-mismatch
- * rejections, the refused reload outcomes (an applied reload stores a null
+ * block on a tool call (issue #400): the nameless-call, over-long-name
+ * and header-mismatch rejections, the refused reload outcomes (an applied reload stores a null
  * `block_reason` and is not listed), the install-scan denial, and the kill
  * switch (a kill record and every call refused while killed, issue #402).
  * Held in
@@ -232,6 +232,7 @@ export const ACTIVATION_WINDOW_SQL = {
  */
 export const NON_BLOCK_REASONS: readonly string[] = sortByBytes([
   'missing_tool_name',
+  'tool_name_too_long',
   'header_mismatch',
   'install_denied',
   'kill_switch',

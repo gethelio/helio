@@ -19,6 +19,28 @@ Maintainer notes:
 
 ## [Unreleased]
 
+### Security
+
+- **Request bodies are limited in size, and in how many are handled at once.**
+  In every release up to 0.16.1 a request could exhaust the proxy's memory and
+  end the process, which stops governance on every port. No credentials were
+  needed, and a web page the operator visits could send one to the dashboard
+  login.
+  - `/mcp` and `/sse` refuse a body over the new `listen.max_body` with `413`
+    (default `4mb`, from `64kb` to `64mb`, needs a restart). `/slack/actions`
+    takes 1 MiB and every dashboard route 64 KiB.
+  - The main port also bounds the body bytes it works on at once and answers
+    `503` with `Retry-After: 1` past that. Calls held on an approval count.
+  - A client has 30 seconds to send a whole request, on every port.
+  - A `tools/call` whose tool name is longer than 1,024 characters is refused
+    and recorded as `tool_name_too_long`.
+
+### Changed
+
+- **Helio needs a heap of 512 MiB or more** at the default `listen.max_body`.
+  It warns at startup when the heap is too small for the setting. In a small
+  container, set the heap with `NODE_OPTIONS=--max-old-space-size=512`.
+
 ## [0.16.1] - 2026-12-24
 
 ### Changed

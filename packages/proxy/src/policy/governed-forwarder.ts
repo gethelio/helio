@@ -72,6 +72,7 @@ import {
 } from './session-gate.js'
 import { buildSessionUnresolvedFeedback } from '../feedback/self-repair.js'
 import { DEFAULT_SESSION_IDENTITY } from '../mcp/session-resolver.js'
+import { MAX_TOOL_NAME_LENGTH, TOOL_NAME_TOO_LONG } from '../mcp/tool-name.js'
 import type { CompiledSessionIdentity } from '../mcp/session-resolver.js'
 
 /**
@@ -786,7 +787,18 @@ export class GovernedForwarder implements McpForwarder {
     // governance bypass that #132 closes. Reject with invalid-params and write
     // a distinct audit record so the trail stays complete.
     if (!toolName) {
-      return this.rejectNamelessToolsCall(request, params, timestamp, startTime)
+      return this.rejectUnusableToolName(request, params, timestamp, startTime, {
+        message: 'tools/call requires a string params.name',
+        reason: 'missing_tool_name',
+        recordedName: '<nameless>',
+      })
+    }
+    if (toolName.length > MAX_TOOL_NAME_LENGTH) {
+      return this.rejectUnusableToolName(request, params, timestamp, startTime, {
+        message: `tools/call params.name is longer than ${String(MAX_TOOL_NAME_LENGTH)} characters`,
+        reason: 'tool_name_too_long',
+        recordedName: TOOL_NAME_TOO_LONG,
+      })
     }
 
     const toolArguments =
@@ -1382,7 +1394,7 @@ export class GovernedForwarder implements McpForwarder {
   }
 
   /**
-   * Reject a `tools/call` that carries no usable tool name and record it.
+   * Reject a `tools/call` whose tool name is missing or too long, and record it.
    *
    * The rejection is its own audit shape, not a governed decision: no rule was
    * evaluated, so it is written directly (like {@link writeDriftAuditRecord})
@@ -1392,18 +1404,22 @@ export class GovernedForwarder implements McpForwarder {
    * `tool_input` so an investigator can see exactly what a lenient upstream
    * could have keyed off.
    */
-  private rejectNamelessToolsCall(
+  private rejectUnusableToolName(
     request: McpRequest,
     params: unknown,
     timestamp: string,
     startTime: number,
+    refusal: {
+      readonly message: string
+      readonly reason: 'missing_tool_name' | 'tool_name_too_long'
+      /** The reserved `tool_name` the row carries in place of a real one. */
+      readonly recordedName: string
+    },
   ): ForwardResult {
-    const result = makeErrorResult(
-      request,
-      INVALID_PARAMS,
-      'tools/call requires a string params.name',
-      { blocked: true, reason: 'missing_tool_name' },
-    )
+    const result = makeErrorResult(request, INVALID_PARAMS, refusal.message, {
+      blocked: true,
+      reason: refusal.reason,
+    })
 
     if (this.auditWriter) {
       // Preserve the raw params losslessly and unambiguously: always nest the
@@ -1420,10 +1436,10 @@ export class GovernedForwarder implements McpForwarder {
         session_source: request.session?.source ?? null,
         agent_id: null,
         environment: this.environment ?? null,
-        tool_name: '<nameless>',
+        tool_name: refusal.recordedName,
         tool_input: toolInput,
         policy_decision: 'rejected',
-        block_reason: 'missing_tool_name',
+        block_reason: refusal.reason,
         matched_rule: null,
         matched_rule_index: null,
         evidence_chain: null,

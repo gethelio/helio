@@ -181,7 +181,7 @@ CI runs the same checks, plus a full repository secret scan (`pnpm secrets:scan`
 - `packages/proxy/src/approval/` Approval types, in-memory queue, router (Promise-based hold), channel abstraction, REST API, webhook channel, Slack channel + actions.
 - `packages/proxy/src/audit/` Async writer, SQLite backend (store.ts), CSV export, types; the record builders for the proxy's own records (`policy-reload.ts`, `kill-switch.ts`, `policy-simulation.ts`), each a sentinel-shaped `AuditRecordInput` with a strict Zod read of its evidence.
 - `packages/proxy/src/report/` The operator reports built once and rendered as text or JSON: `activation.ts` (`helio report activation`) and `simulation.ts` (`helio policy simulate`: the delta classifier, the first-policy predicate, the builder, the renderer).
-- `packages/proxy/src/transport/` Streamable HTTP, SSE, stdio wrapper adapters; upstream header allowlist (forward-headers.ts); JSON-RPC response normalizer.
+- `packages/proxy/src/transport/` Streamable HTTP, SSE, stdio wrapper adapters; upstream header allowlist (forward-headers.ts); the body gate (body-gate.ts: request size limits and the shared bytes-in-flight budget, ahead of every handler that reads a body); JSON-RPC response normalizer.
 - `packages/proxy/src/config/` YAML loader, Zod schema, chokidar watcher, reload-boundary diff (which config paths need a restart).
 - `packages/proxy/src/kill-switch/` The kill switch (issue #402): the two-hold state object the doors read per call, and the `<config>.kill` marker's atomic write, removal and one-second poller. `helio kill` and `helio resume` live in `cli.ts`; the record builder in `audit/kill-switch.ts`.
 - `packages/proxy/src/baseline/` Persisted tool definition baselines (issue #60): the SQLite store (`store.ts`), the `baseline_accepted` record builder (`record.ts`) and the CLI's client for the running proxy's baseline routes (`client.ts`). `helio baseline accept` and `helio baseline list` live in `cli.ts`; the drift cache itself in `policy/annotation-cache.ts`.
@@ -219,6 +219,7 @@ upstream:
 listen:
   port: 3000
   host: '127.0.0.1'
+  max_body: '4mb' # largest request body on the MCP doors, 64kb to 64mb; raising it raises the heap Helio needs
 environment: 'production' # optional label, recorded on every audit record
 session:
   identity: # ordered identity sources; first match wins (issue #218)

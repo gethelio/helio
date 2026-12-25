@@ -1,8 +1,10 @@
 /* eslint-disable no-console -- surfaces operator-visible startup warnings */
 
 import { accessSync, constants } from 'node:fs'
-import { parseDuration } from './config/schema.js'
+import { getHeapStatistics } from 'node:v8'
+import { parseByteSize, parseDuration } from './config/schema.js'
 import { isSecretDigest } from './auth/bearer.js'
+import { BodyBudget } from './transport/body-gate.js'
 
 function isLoopbackHost(host: string): boolean {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1'
@@ -45,6 +47,43 @@ export function warnIfBudgetWindowExceedsRetention(
     warned = true
   }
   return warned
+}
+
+const MIB = 1_024 * 1_024
+
+/** Heap needed per byte of request body the main port may hold at once. */
+const HEAP_PER_BODY_BYTE = 48
+
+/**
+ * V8 reports its heap limit with the young generation included, which is
+ * 192 MiB on 64-bit Node. `--max-old-space-size` does not include it, and that
+ * is the number an operator sets and the one the ratio above is stated in.
+ */
+const YOUNG_GENERATION_BYTES = 192 * MIB
+
+/**
+ * Emit a startup warning when the heap is too small for the request bytes
+ * `listen.max_body` lets the main port hold at once. Parsing a body of many
+ * small values costs tens of times its size, so raising the setting without
+ * raising the heap would let a few large requests end the proxy.
+ */
+export function warnIfHeapSmallForBodies(
+  config: { listen: { max_body: string } },
+  log: (message: string) => void = console.error,
+  heapLimitBytes: number = getHeapStatistics().heap_size_limit,
+): boolean {
+  const heap = heapLimitBytes - YOUNG_GENERATION_BYTES
+  const needed =
+    HEAP_PER_BODY_BYTE * BodyBudget.forMaxBody(parseByteSize(config.listen.max_body)).capacity
+  if (heap >= needed) return false
+  const neededMib = String(Math.ceil(needed / MIB))
+  log(
+    `[helio] Warning: listen.max_body ${config.listen.max_body} needs a heap of about ` +
+      `${neededMib} MiB, and this process has ${String(Math.floor(heap / MIB))} MiB. Large ` +
+      'requests sent together can exhaust it and end the proxy. Start Node with ' +
+      `--max-old-space-size=${neededMib} or more, or lower listen.max_body.`,
+  )
+  return true
 }
 
 /**

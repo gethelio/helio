@@ -34,6 +34,25 @@ export function parseDuration(duration: string): number {
 }
 
 // ---------------------------------------------------------------------------
+// Byte sizes, e.g. "512kb", "4mb"
+// ---------------------------------------------------------------------------
+
+const BYTE_SIZE_REGEX = /^(\d+)(kb|mb)$/
+
+function byteSizeOf(value: string): number | undefined {
+  const match = BYTE_SIZE_REGEX.exec(value)
+  if (!match) return undefined
+  return Number(match[1]) * (match[2] === 'kb' ? 1_024 : 1_024 * 1_024)
+}
+
+/** Convert a validated size string (e.g. "512kb", "4mb") to bytes. */
+export function parseByteSize(size: string): number {
+  const bytes = byteSizeOf(size)
+  if (bytes === undefined) throw new Error(`Invalid size string: "${size}"`)
+  return bytes
+}
+
+// ---------------------------------------------------------------------------
 // Upstream
 // ---------------------------------------------------------------------------
 
@@ -235,6 +254,23 @@ export const upstreamsListSchema = z
 // Listen
 // ---------------------------------------------------------------------------
 
+const MIN_MAX_BODY_BYTES = 64 * 1_024
+const MAX_MAX_BODY_BYTES = 64 * 1_024 * 1_024
+
+// One check for both the grammar and the range, so a bad value is always
+// exactly one issue at this path and never an exception out of validation.
+const maxBodySchema = z.string().superRefine((value, ctx) => {
+  const bytes = byteSizeOf(value)
+  if (bytes === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'Size must be a whole number followed by kb or mb (e.g. "512kb", "4mb")',
+    })
+  } else if (bytes < MIN_MAX_BODY_BYTES || bytes > MAX_MAX_BODY_BYTES) {
+    ctx.addIssue({ code: 'custom', message: 'Size must be between 64kb and 64mb' })
+  }
+})
+
 const listenSchema = z
   .object({
     port: z.number().int().min(1).max(65535).default(3000),
@@ -249,6 +285,12 @@ const listenSchema = z
      * embedding host injects an Origin the operator needs to name.
      */
     allowed_origins: z.array(z.string().min(1)).default([]),
+    /**
+     * Largest request body accepted on the MCP doors. It also sets how many
+     * body bytes the main port holds at once (see `transport/body-gate.ts`),
+     * so raising it raises the heap Helio needs.
+     */
+    max_body: maxBodySchema.default('4mb'),
   })
   .strict()
   .superRefine((data, ctx) => {

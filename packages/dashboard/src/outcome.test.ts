@@ -66,6 +66,12 @@ describe('outcome helpers', () => {
     ).toBe('rejected')
   })
 
+  it('renders an over-long tool name as rejected', () => {
+    expect(
+      deriveDisplayOutcome({ policy_decision: 'rejected', block_reason: 'tool_name_too_long' }),
+    ).toBe('rejected')
+  })
+
   it('renders a header-mismatch rejection as rejected, never falling through to allow', () => {
     // Regression: an unpinned block_reason with policy_decision 'rejected'
     // hits the fallthrough and renders as Allow — the exact hazard #226 pins.

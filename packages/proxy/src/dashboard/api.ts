@@ -11,6 +11,7 @@ import type { HttpBindings } from '@hono/node-server'
 import { streamSSE } from 'hono/streaming'
 import { VERSION } from '../version.js'
 import type { AuditStore } from '../audit/store.js'
+import { createBodyGate, plainRefusal } from '../transport/body-gate.js'
 import { EXPORT_MAX_RECORDS, LIST_MAX_PAGE_SIZE } from '../audit/store.js'
 import { recordsToCsv } from '../audit/csv.js'
 import type { ApprovalRouter } from '../approval/router.js'
@@ -316,6 +317,8 @@ const authSessionBodySchema = z.object({
 
 const SESSION_COOKIE = 'helio_session'
 const SESSION_TTL_MS = 8 * 60 * 60 * 1_000
+/** The largest body any dashboard route takes is a secret, a name or a reason. */
+const DASHBOARD_MAX_BODY_BYTES = 64 * 1_024
 
 function parseCookieValue(cookieHeader: string | undefined, key: string): string | undefined {
   if (!cookieHeader) return undefined
@@ -485,6 +488,17 @@ export function createDashboardAppWithLifecycle(
         }
         return null
       },
+    }),
+  )
+
+  // Ahead of auth: login reads a body before any credential is checked, and
+  // it is the one route a web page the operator visits can post to.
+  app.use(
+    '*',
+    createBodyGate({
+      maxBytes: DASHBOARD_MAX_BODY_BYTES,
+      label: 'the dashboard',
+      refusalBody: plainRefusal,
     }),
   )
 

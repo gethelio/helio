@@ -32,7 +32,7 @@ const minimalConfig = {
     forward_headers: [],
     headers: {},
   },
-  listen: { port: 3000, host: '127.0.0.1', allowed_origins: [] },
+  listen: { port: 3000, host: '127.0.0.1', allowed_origins: [], max_body: '4mb' },
   dashboard: {
     enabled: false,
     port: 3100,
@@ -94,7 +94,7 @@ describe('createApp', () => {
           headers: {},
         },
       ],
-      listen: { port: 3000, host: '127.0.0.1', allowed_origins: [] },
+      listen: { port: 3000, host: '127.0.0.1', allowed_origins: [], max_body: '4mb' },
       dashboard: {
         enabled: false,
         port: 3100,

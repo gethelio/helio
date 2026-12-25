@@ -77,6 +77,14 @@ describe('buildHeaderMismatchAuditRecord', () => {
     expect(record.tool_name).toBe('<header_mismatch>')
   })
 
+  it('stands a placeholder in for a body name longer than 1,024 characters', () => {
+    const named = (length: number) =>
+      buildHeaderMismatchAuditRecord({ ...baseRejection, bodyName: 'n'.repeat(length) }).tool_name
+
+    expect(named(1_024)).toBe('n'.repeat(1_024))
+    expect(named(1_025)).toBe('<tool_name_too_long>')
+  })
+
   it('wraps absent params as raw_params: null (parity with missing_tool_name)', () => {
     const { params: _params, ...rest } = baseRejection
     const record = buildHeaderMismatchAuditRecord(rest)

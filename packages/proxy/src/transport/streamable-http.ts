@@ -18,8 +18,16 @@ import {
 import { isJsonContentType } from './content-type.js'
 import { buildForwardHeaders } from './forward-headers.js'
 import { validateHeaderBodyAgreement } from './header-body-agreement.js'
+import {
+  BodyBudget,
+  createBodyGate,
+  DEFAULT_MAX_BODY_BYTES,
+  holdBodyUntil,
+  jsonRpcRefusal,
+} from './body-gate.js'
 import { createOriginGuard } from './origin-guard.js'
 import { normalizeUpstreamOutcome } from './response-normalizer.js'
+import { displayCap } from '../util/display-cap.js'
 
 const MCP_SESSION_HEADER = 'mcp-session-id'
 
@@ -32,8 +40,14 @@ export interface StreamableHttpRouteOptions {
   readonly forwardHeadersAllowlist?: readonly string[]
   /** Origins allowed to send an `Origin` header (issue #213). Default: none. */
   readonly allowedOrigins?: readonly string[]
+  /** Largest accepted request body, in bytes. Default: 4 MiB. */
+  readonly maxBodyBytes?: number
+  /** Bytes in flight, shared with the port's other routes. Default: this route's own. */
+  readonly bodyBudget?: BodyBudget
   /** Compiled session identity chain (issue #218). Default: the schema default chain. */
   readonly session?: CompiledSessionIdentity
+  /** The route path operator log lines name. Default: `/mcp`. */
+  readonly routeLabel?: string
   /**
    * Called once per request the header/body agreement door rejects (issue
    * #226), with the evidence an audit record needs. Fire-and-forget from the
@@ -59,9 +73,20 @@ export function createStreamableHttpRoute(
   const forwardHeaderAllowlist = options.forwardHeadersAllowlist ?? []
   const sessionIdentity = options.session ?? DEFAULT_SESSION_IDENTITY
 
-  // Hono runs middleware in registration order — the guard must stay above
-  // the handlers or it never runs for matched requests.
+  // Hono runs middleware in registration order — the guard and the gate must
+  // stay above the handlers or they never run for matched requests, and the
+  // guard comes first so a disallowed Origin is refused whatever it sends.
   app.use('*', createOriginGuard(options.allowedOrigins ?? []))
+  const maxBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
+  app.use(
+    '*',
+    createBodyGate({
+      maxBytes,
+      budget: options.bodyBudget ?? BodyBudget.forMaxBody(maxBytes),
+      label: options.routeLabel ?? '/mcp',
+      refusalBody: jsonRpcRefusal,
+    }),
+  )
 
   app.post('/', async (c) => {
     const handlerStart = performance.now()
@@ -175,11 +200,14 @@ export function createStreamableHttpRoute(
     // return 202 Accepted with an empty body.
     if (id === undefined) {
       const notificationRequest: McpRequest = { ...mcpRequest, signal: undefined }
-      void forwarder.forward(notificationRequest).catch((err: unknown) => {
+      const work = forwarder.forward(notificationRequest).catch((err: unknown) => {
         const message = err instanceof Error ? err.message : String(err)
         // eslint-disable-next-line no-console -- operational error logging
-        console.error(`[helio] Upstream notification forward failed (${method}): ${message}`)
+        console.error(
+          `[helio] Upstream notification forward failed (${displayCap(method)}): ${message}`,
+        )
       })
+      holdBodyUntil(c, work)
       return c.body(null, 202)
     }
 

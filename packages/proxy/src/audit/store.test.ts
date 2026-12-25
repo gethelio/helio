@@ -2703,6 +2703,7 @@ describe('AuditStore activation statements (issue #400)', () => {
       expect([...NON_BLOCK_REASONS]).toEqual(sorted)
       expect(NON_BLOCK_REASONS).toContain('header_mismatch')
       expect(NON_BLOCK_REASONS).toContain('missing_tool_name')
+      expect(NON_BLOCK_REASONS).toContain('tool_name_too_long')
       expect(NON_BLOCK_REASONS).toContain('install_denied')
       expect(NON_BLOCK_REASONS).toContain('rejected_invalid')
       expect(NON_BLOCK_REASONS).toContain('watch_failed')

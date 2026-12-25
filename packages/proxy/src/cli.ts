@@ -170,6 +170,7 @@ import {
   warnIfNoEnforcement,
   enforcesNothing,
   warnIfBudgetWindowExceedsRetention,
+  warnIfHeapSmallForBodies,
   warnIfManyUpstreams,
   warnIfStdioUrlIgnored,
   warnIfDashboardSecretLiteral,
@@ -1247,6 +1248,7 @@ async function startCommand(configPath: string, options: StartOptions): Promise<
   warnIfDashboardOpenMode(config)
   warnIfDashboardSecretLiteral(config, { configPath, interpolatedPaths })
   warnIfBudgetWindowExceedsRetention(config)
+  warnIfHeapSmallForBodies(config)
   const channelCount = config.approval.channels.length
   console.error(
     `Approvals: timeout ${config.approval.timeout}, default on timeout: ${config.approval.default_on_timeout}, ${String(channelCount)} channel${channelCount !== 1 ? 's' : ''} configured`,
