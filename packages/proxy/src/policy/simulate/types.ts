@@ -143,6 +143,7 @@ export type FidelityDimension =
   | 'dependency state'
   | 'rate window'
   | 'spend amount'
+  | 'call arguments'
 
 /** One thing the harness could not verify on one row: the key the report aggregates by. */
 export interface FidelityMark {

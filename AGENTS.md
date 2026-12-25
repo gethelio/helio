@@ -179,16 +179,16 @@ CI runs the same checks, plus a full repository secret scan (`pnpm secrets:scan`
 - `packages/proxy/src/evidence/` Evidence store, grounding enforcement, SDK sideband API (bearer-protected).
 - `packages/proxy/src/feedback/` Self-repair feedback builders (policy denied, evidence missing/expired, dependency missing, rate/spend limited, approval denied/timeout, client disconnected, shutdown canceled).
 - `packages/proxy/src/approval/` Approval types, in-memory queue, router (Promise-based hold), channel abstraction, REST API, webhook channel, Slack channel + actions.
-- `packages/proxy/src/audit/` Async writer, SQLite backend (store.ts), CSV export, types; the record builders for the proxy's own records (`policy-reload.ts`, `kill-switch.ts`, `policy-simulation.ts`), each a sentinel-shaped `AuditRecordInput` with a strict Zod read of its evidence.
+- `packages/proxy/src/audit/` Async writer, SQLite backend (store.ts), the bound on stored arguments (stored-input.ts), CSV export, types; the record builders for the proxy's own records (`policy-reload.ts`, `kill-switch.ts`, `policy-simulation.ts`), each a sentinel-shaped `AuditRecordInput` with a strict Zod read of its evidence.
 - `packages/proxy/src/report/` The operator reports built once and rendered as text or JSON: `activation.ts` (`helio report activation`) and `simulation.ts` (`helio policy simulate`: the delta classifier, the first-policy predicate, the builder, the renderer).
-- `packages/proxy/src/transport/` Streamable HTTP, SSE, stdio wrapper adapters; upstream header allowlist (forward-headers.ts); JSON-RPC response normalizer.
+- `packages/proxy/src/transport/` Streamable HTTP, SSE, stdio wrapper adapters; upstream header allowlist (forward-headers.ts); the body gate (body-gate.ts: request size limits and the shared bytes-in-flight budget, ahead of every handler that reads a body); JSON-RPC response normalizer.
 - `packages/proxy/src/config/` YAML loader, Zod schema, chokidar watcher, reload-boundary diff (which config paths need a restart).
 - `packages/proxy/src/kill-switch/` The kill switch (issue #402): the two-hold state object the doors read per call, and the `<config>.kill` marker's atomic write, removal and one-second poller. `helio kill` and `helio resume` live in `cli.ts`; the record builder in `audit/kill-switch.ts`.
 - `packages/proxy/src/baseline/` Persisted tool definition baselines (issue #60): the SQLite store (`store.ts`), the `baseline_accepted` record builder (`record.ts`) and the CLI's client for the running proxy's baseline routes (`client.ts`). `helio baseline accept` and `helio baseline list` live in `cli.ts`; the drift cache itself in `policy/annotation-cache.ts`.
 - `packages/proxy/src/upstream/` MCP request forwarder, response capture + summarization; `list-tools.ts` is the one internal `tools/list` step the annotation prime and `helio scan` share.
 - `packages/proxy/src/scan/` `helio scan` (issue #299): target resolution by shape (`target.ts`), the list-body reader (`tools.ts`), the argument candidates (`candidates.ts`), the report in text and JSON (`report.ts`), the config-target failure line (`failure-line.ts`), the run with its signal handling (`run.ts`) and the `--write` scaffold, which owns its own text (`scaffold.ts`; `helio init`'s template is pinned by `src/__tests__/fixtures/init-template.yaml`). The shared tool-entry extractors live in `policy/tool-definitions.ts`, `unmatchedRules` and the pair-rule label in `policy/surface.ts`, `scanCommand` in `cli.ts`.
 - `packages/proxy/src/auth/` Constant-time `Bearer <secret>` verification shared by the sideband/dashboard/approvals APIs.
-- `packages/proxy/src/dashboard/` `createDashboardApp()` REST + SSE API, auth session store (secret login, CSRF), typed event bus. (The React UI lives in `packages/dashboard/`, bundled into the proxy's `dist/`.)
+- `packages/proxy/src/dashboard/` `createDashboardApp()` REST + SSE API, auth session store (secret login, CSRF), typed event bus, streamed audit exports (export-stream.ts). (The React UI lives in `packages/dashboard/`, bundled into the proxy's `dist/`.)
 - `packages/proxy/src/util/` Small shared helpers (numeric clamp / clamped query-int parsing, Zod error formatting).
 - `packages/proxy/src/` (top level) `cli.ts`, `server.ts`, `version.ts`, `crash-drain.ts` (flush buffered state before `process.exit`), `startup-warnings.ts`.
 
@@ -199,6 +199,7 @@ CI runs the same checks, plus a full repository secret scan (`pnpm secrets:scan`
 - Test naming: `describe('PolicyEngine')` → `it('denies when destructiveHint is true and no explicit allow rule')`.
 - Mock MCP server pattern: Hono app returning canned JSON-RPC responses for `tools/list` and `tools/call`.
 - Always assert audit records are written correctly after each test scenario.
+- Memory tests: `src/__tests__/memory-exhaustion.test.ts` starts the built CLI at a 512 MiB heap, so it needs `pnpm build` first. It is its own Vitest project and runs after every other proxy test. A change that makes one of its cases fail has made the proxy killable again: fix the change, do not loosen the case.
 - Benchmark tests: measure p99 latency over 100+ sequential `tools/call` requests.
 - **Every new feature needs tests.** Every bug fix needs a regression test.
 - **No mocking libraries.** Use real implementations or simple test stubs. This keeps tests honest.
@@ -219,6 +220,7 @@ upstream:
 listen:
   port: 3000
   host: '127.0.0.1'
+  max_body: '4mb' # largest request body on the MCP doors, 64kb to 64mb; raising it raises the heap Helio needs
 environment: 'production' # optional label, recorded on every audit record
 session:
   identity: # ordered identity sources; first match wins (issue #218)

@@ -5,12 +5,51 @@ import {
   warnIfDashboardOpenMode,
   warnIfNoEnforcement,
   warnIfBudgetWindowExceedsRetention,
+  warnIfHeapSmallForBodies,
   warnIfManyUpstreams,
   warnIfStdioUrlIgnored,
   warnIfDashboardSecretLiteral,
   warnIfConfigWritableByProxyUser,
   enforcesNothing,
 } from './startup-warnings.js'
+
+describe('warnIfHeapSmallForBodies', () => {
+  const MIB = 1_024 * 1_024
+  const run = (maxBody: string, oldSpaceMib: number): string[] => {
+    const messages: string[] = []
+    // V8 reports the limit with its young generation on top.
+    const heapLimitBytes = (oldSpaceMib + 192) * MIB
+    const warned = warnIfHeapSmallForBodies(
+      { listen: { max_body: maxBody } },
+      (m) => messages.push(m),
+      heapLimitBytes,
+    )
+    expect(warned).toBe(messages.length === 1)
+    return messages
+  }
+
+  it('says nothing at the default size on a 512 MiB heap', () => {
+    expect(run('4mb', 512)).toEqual([])
+  })
+
+  it('warns once when the size asks for more heap than there is', () => {
+    expect(run('8mb', 512)).toEqual([
+      '[helio] Warning: listen.max_body 8mb needs a heap of about 864 MiB, and this process has ' +
+        '512 MiB. Large requests sent together can exhaust it and end the proxy. Start Node with ' +
+        '--max-old-space-size=864 or more, or lower listen.max_body.',
+    ])
+  })
+
+  it('warns at the default size on a heap below the supported floor', () => {
+    expect(run('4mb', 384)).toHaveLength(1)
+  })
+
+  it('reads the limit of this process when it is given none', () => {
+    const messages: string[] = []
+    warnIfHeapSmallForBodies({ listen: { max_body: '64kb' } }, (m) => messages.push(m))
+    expect(messages).toEqual([])
+  })
+})
 
 describe('warnIfManyUpstreams', () => {
   const upstreams = (count: number) =>

@@ -1650,6 +1650,60 @@ describe('GovernedForwarder', () => {
       expect(record['origin']).toBe('mcp')
     })
 
+    it('forwards a tool name of 1,024 characters', async () => {
+      const inner = mockForwarder()
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }))
+
+      await governed.forward({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'n'.repeat(1_024), arguments: {} },
+      })
+
+      expect(inner.forward).toHaveBeenCalledTimes(1)
+    })
+
+    it('refuses a longer tool name before evaluation, under its own reason and placeholder', async () => {
+      const inner = mockForwarder()
+      const auditWriter = fakeAuditWriter()
+      const evidenceStore = new EvidenceStore({ cleanupIntervalMs: 0 })
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+        auditWriter,
+        evidenceStore,
+      })
+      const params = { name: 'n'.repeat(1_025), arguments: { to: 'ops@example.com' } }
+
+      const result = await governed.forward({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params,
+        session: { id: 'run-a', source: 'header' },
+      })
+
+      expect(inner.forward).not.toHaveBeenCalled()
+      const error = errorFromResult(result)
+      expect(error.code).toBe(-32602)
+      expect(error.message).toBe('tools/call params.name is longer than 1024 characters')
+      expect(error.data).toMatchObject({ blocked: true, reason: 'tool_name_too_long' })
+      expect(auditWriter.push).not.toHaveBeenCalled()
+      expect(auditWriter.pushImmediate).toHaveBeenCalledTimes(1)
+      expect(auditWriter.pushImmediate.mock.calls[0]?.[0]).toMatchObject({
+        tool_name: '<tool_name_too_long>',
+        tool_input: { raw_params: params },
+        policy_decision: 'rejected',
+        block_reason: 'tool_name_too_long',
+        matched_rule: null,
+        session_id: 'run-a',
+        record_kind: 'tool_call',
+        origin: 'mcp',
+      })
+      // The store keys on the name, so a refused one must never reach it.
+      expect(evidenceStore.hasCompletedTool('run-a', params.name)).toBe(false)
+      evidenceStore.close()
+    })
+
     it('wraps every params shape under raw_params without collision', async () => {
       const cases: Array<{ params: unknown; expected: unknown }> = [
         { params: undefined, expected: null }, // params field omitted

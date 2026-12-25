@@ -1,4 +1,5 @@
 import type { HeaderMismatchRejection } from '../mcp/types.js'
+import { MAX_TOOL_NAME_LENGTH, TOOL_NAME_TOO_LONG } from '../mcp/tool-name.js'
 import type { AuditRecordInput } from './types.js'
 
 /**
@@ -12,7 +13,8 @@ import type { AuditRecordInput } from './types.js'
  * included: it is the MCP-door request bucket, and `block_reason` is the
  * query key. `tool_name` carries the body's name-bearing field (the body
  * truth an investigator filters for) when the method has one, else the
- * reserved `'<header_mismatch>'` sentinel — either way `top_tools` already
+ * reserved `'<header_mismatch>'` sentinel, and a body name too long to be a key
+ * is replaced by `'<tool_name_too_long>'` — in every case `top_tools` already
  * excludes rejected records, so these rows never pollute tool rankings.
  */
 export function buildHeaderMismatchAuditRecord(
@@ -20,13 +22,14 @@ export function buildHeaderMismatchAuditRecord(
   environment?: string,
   upstream?: string,
 ): AuditRecordInput {
+  const bodyName = rejection.bodyName ?? '<header_mismatch>'
   return {
     timestamp: new Date().toISOString(),
     session_id: rejection.session?.id ?? null,
     session_source: rejection.session?.source ?? null,
     agent_id: null,
     environment: environment ?? null,
-    tool_name: rejection.bodyName ?? '<header_mismatch>',
+    tool_name: bodyName.length > MAX_TOOL_NAME_LENGTH ? TOOL_NAME_TOO_LONG : bodyName,
     // Wrap parity with the nameless precedent: the wire params always nest
     // under `raw_params`, so a wrapped scalar can never be confused with an
     // object that happens to contain a `raw_params` key. Headers are the

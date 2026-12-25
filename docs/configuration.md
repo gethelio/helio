@@ -37,6 +37,7 @@ listen:
   port: 3000 # Proxy listening port
   host: '127.0.0.1' # Bind address
   allowed_origins: [] # Origins allowed on /mcp and /sse (default: refuse every Origin)
+  max_body: '4mb' # Largest request body on /mcp and /sse (64kb to 64mb)
 
 environment: 'production' # Label for policy matching
 
@@ -377,11 +378,12 @@ nothing about the upstream, the prime or the kill switch; the Docker image's
 HEALTHCHECK uses it. See
 [Availability and Failure Modes](./availability.md#running-under-a-supervisor).
 
-| Field             | Type     | Required | Default     | Description                                                      |
-| ----------------- | -------- | -------- | ----------- | ---------------------------------------------------------------- |
-| `port`            | integer  | No       | `3000`      | Port number (1–65535).                                           |
-| `host`            | string   | No       | `127.0.0.1` | Hostname or IP to bind.                                          |
-| `allowed_origins` | string[] | No       | `[]`        | Origins allowed to send an `Origin` header to `/mcp` and `/sse`. |
+| Field             | Type     | Required | Default     | Description                                                                                                                                                                                |
+| ----------------- | -------- | -------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `port`            | integer  | No       | `3000`      | Port number (1–65535).                                                                                                                                                                     |
+| `host`            | string   | No       | `127.0.0.1` | Hostname or IP to bind.                                                                                                                                                                    |
+| `allowed_origins` | string[] | No       | `[]`        | Origins allowed to send an `Origin` header to `/mcp` and `/sse`.                                                                                                                           |
+| `max_body`        | size     | No       | `4mb`       | Largest request body accepted on `/mcp` and `/sse`. A whole number followed by `kb` or `mb` (1,024-based), from `64kb` to `64mb`. See [Request size and memory](#request-size-and-memory). |
 
 The defaults are what Helio's entry in the official MCP registry
 (`so.helio/helio`) hands a client: it spawns `npx @gethelio/proxy start` and
@@ -485,6 +487,49 @@ version claim but cannot send the standard headers should send a legacy
 `MCP-Protocol-Version` value or a fully conformant modern request; Helio's
 governance evaluates the parsed body either way. The `/sse` transport
 predates the standard request headers and is not validated.
+
+#### Request size and memory
+
+A request body over `max_body` is refused with `413` before Helio parses it. The
+other routes have fixed limits: 1 MiB on `/slack/actions`, and 64 KiB on every
+dashboard route.
+
+Helio also bounds how many body bytes it works on at once, across every route
+on this port. A body counts from the moment it is accepted until its call is
+finished, so a call held on an approval counts for as long as it waits, and so
+does a notification that was already answered `202`.
+
+| Bodies         | Share                                |
+| -------------- | ------------------------------------ |
+| Over 64 KiB    | twice `max_body` (8 MiB by default)  |
+| 64 KiB or less | 2 MiB, separate from the large share |
+
+A request that does not fit its share is refused with `503` and
+`Retry-After: 1`. The shares are separate so that large calls waiting on an
+approver cannot block ordinary ones. At the defaults two calls of 4 MiB, or
+eight of 1 MiB, can be held at once; the next large one gets `503` until one of
+them is decided. Not every MCP client retries a `503`, so raise `max_body` if
+your agents hold several large calls at a time.
+
+On the MCP doors both refusals carry a JSON-RPC error with code `-32600` and no
+`id`. They are logged, at most one line per route every 10 seconds with running
+counts, and they are not audited: no session is known before the body is read.
+
+Helio supports a heap of 512 MiB or more at the default `max_body`. Raising
+`max_body` raises the heap it needs by about 96 times the increase, because
+JSON made of many small values takes far more memory once parsed than it does on
+the wire. At startup Helio warns when the heap is too small for the setting and
+names the size to use. Node picks its own heap limit from the memory it sees,
+so a small container can fall below the floor; set it explicitly there, for
+example `NODE_OPTIONS=--max-old-space-size=512`.
+
+The heap is not the whole process. Under a flood of refused uploads a proxy with
+a 512 MiB heap reached about 1.1 GiB of resident memory before it leveled off,
+so give a container at least 1.5 GiB.
+
+A client has 30 seconds to send a whole request, on every port Helio listens
+on, and is answered `408` after that. This times only the sending: a call held
+on an approval and an open event stream are not affected.
 
 ### environment
 

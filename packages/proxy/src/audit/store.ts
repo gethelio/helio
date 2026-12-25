@@ -11,6 +11,7 @@ import {
   type ResponseSummary,
 } from '../upstream/response-summary.js'
 import { clamp } from '../util/clamp.js'
+import { boundStoredInput, withTruncationMarker } from './stored-input.js'
 import type {
   ActivationTimeline,
   ActivationWindow,
@@ -24,6 +25,7 @@ import type {
   AuditListResult,
   AuditAggregateStats,
   AuditStoreOptions,
+  ListedAuditRecord,
   ReplayFilters,
   ReplayRowFilters,
 } from './types.js'
@@ -43,11 +45,15 @@ const DRIFT_EVENT_DECISIONS_SQL = "('tool_drift', 'tool_drift_reverted', 'baseli
 /**
  * policy_decision values excluded from top-tools rankings: they do not name a
  * real tool call. Drift events describe definition changes; `rejected` records
- * a nameless tools/call under the `<nameless>` sentinel (issue #132). Both
- * would otherwise pollute tool-usage rankings.
+ * a tools/call whose name is missing or too long, under a reserved sentinel
+ * (issue #132). Both would otherwise pollute tool-usage rankings.
  */
 const NON_TOOL_DECISIONS_SQL =
   "('tool_drift', 'tool_drift_reverted', 'baseline_accepted', 'rejected')"
+
+/** SQL for a text column cut to 1,024 characters when it is over 4 KiB, so the whole value never leaves SQLite. */
+const shortened = (column: string): string =>
+  `CASE WHEN octet_length(${column}) > 4096 THEN substr(${column}, 1, 1024) || '… (truncated)' ELSE ${column} END`
 
 /**
  * record_kind of the proxy's own config reload records (issue #341), for the
@@ -90,6 +96,18 @@ const NON_TOOL_KINDS_SQL =
  * the store's actual cap cannot diverge.
  */
 export const EXPORT_MAX_RECORDS = 10_000
+
+/**
+ * The bodies one `list()` page carries, and the largest one row may add. A
+ * body is far larger as objects than as stored text, and a database can hold
+ * rows written before arguments were bounded, so a page is limited by size as
+ * well as by row count.
+ */
+const PAGE_BODY_BYTES = 4 * 1_024 * 1_024
+const PAGE_ROW_BODY_BYTES = 1_024 * 1_024
+
+/** The largest body a single-record read carries. */
+const RECORD_BODY_BYTES = 8 * 1_024 * 1_024
 
 /**
  * Maximum page size for paginated `list()` reads. Shared with the dashboard
@@ -173,10 +191,10 @@ export const PERSISTED_SUMMARY_SQL = {
       MIN(created_at) AS first_seen_in_window, MAX(created_at) AS last_seen_in_window
     FROM audit_records
     WHERE record_kind = 'tool_call' AND created_at >= ? AND policy_decision NOT IN ${NON_TOOL_DECISIONS_SQL}`,
-  pairs: `SELECT tool_name, upstream, origin, COUNT(*) AS calls
+  pairs: `SELECT ${shortened('tool_name')} AS tool_name, upstream, origin, COUNT(*) AS calls
     FROM audit_records
     WHERE record_kind = 'tool_call' AND created_at >= ? AND policy_decision NOT IN ${NON_TOOL_DECISIONS_SQL}
-    GROUP BY tool_name, upstream, origin`,
+    GROUP BY audit_records.tool_name, upstream, origin`,
   first_seen: `SELECT MIN(created_at) AS first_seen
     FROM audit_records
     WHERE record_kind = 'tool_call' AND policy_decision NOT IN ${NON_TOOL_DECISIONS_SQL}`,
@@ -218,8 +236,8 @@ export const ACTIVATION_WINDOW_SQL = {
 
 /**
  * Every `block_reason` value a shipped record can carry that is NOT a policy
- * block on a tool call (issue #400): the nameless-call and header-mismatch
- * rejections, the refused reload outcomes (an applied reload stores a null
+ * block on a tool call (issue #400): the nameless-call, over-long-name
+ * and header-mismatch rejections, the refused reload outcomes (an applied reload stores a null
  * `block_reason` and is not listed), the install-scan denial, and the kill
  * switch (a kill record and every call refused while killed, issue #402).
  * Held in
@@ -232,6 +250,7 @@ export const ACTIVATION_WINDOW_SQL = {
  */
 export const NON_BLOCK_REASONS: readonly string[] = sortByBytes([
   'missing_tool_name',
+  'tool_name_too_long',
   'header_mismatch',
   'install_denied',
   'kill_switch',
@@ -310,7 +329,7 @@ export const ACTIVATION_TIMELINE_SQL = {
     WHERE record_kind = ${POLICY_GENERATION_KIND_SQL}
     ORDER BY created_at LIMIT 1`,
   any_policy_block: buildAnyPolicyBlockSql(NON_BLOCK_REASONS),
-  first_blocked_call: `SELECT created_at, block_reason, tool_name
+  first_blocked_call: `SELECT created_at, block_reason, ${shortened('tool_name')} AS tool_name
     FROM audit_records
     WHERE record_kind = 'tool_call' AND block_reason IS NOT NULL AND dry_run = 0
       AND block_reason <> 'kill_switch'
@@ -320,6 +339,38 @@ export const ACTIVATION_TIMELINE_SQL = {
     WHERE record_kind NOT IN (${POLICY_SIMULATION_KIND_SQL}, ${POLICY_GENERATION_KIND_SQL})
     ORDER BY created_at DESC LIMIT 1`,
 } as const
+
+// ---------------------------------------------------------------------------
+// Bounded reads
+// ---------------------------------------------------------------------------
+
+const BODY_COLUMNS = ['tool_input', 'evidence_chain', 'upstream_response'] as const
+
+/** Stored size of a row's bodies. SQLite reads it from the row header, not the values. */
+const BODY_BYTES_SQL = BODY_COLUMNS.map((name) => `COALESCE(octet_length(${name}), 0)`).join(' + ')
+
+const PLAIN_COLUMNS_SQL = `id, timestamp, session_id, session_source, agent_id, environment,
+  ${shortened('tool_name')} AS tool_name, policy_decision, block_reason, matched_rule,
+  matched_rule_index, approval_status, approved_by, upstream_http_status, upstream_latency_ms,
+  total_duration_ms, approval_wait_ms, proxy_compute_ms, flagged_destructive, dry_run,
+  record_kind, origin, metadata, protocol_version, upstream, config_sha256, created_at`
+
+const WHOLE_ROW_SQL = `SELECT ${PLAIN_COLUMNS_SQL}, upstream_error, ${BODY_COLUMNS.join(', ')}
+  FROM audit_records WHERE rowid = ?`
+
+const REDUCED_ROW_SQL = `SELECT ${PLAIN_COLUMNS_SQL}, ${shortened('upstream_error')} AS upstream_error,
+  '{}' AS tool_input, NULL AS evidence_chain, NULL AS upstream_response
+  FROM audit_records WHERE rowid = ?`
+
+/** A row's position and sizes, read before the row itself. */
+interface RowHead {
+  readonly rid: number
+  readonly body_bytes: number
+  readonly error_bytes: number
+}
+
+const ROW_HEAD_SQL = `rowid AS rid, ${BODY_BYTES_SQL} AS body_bytes,
+  COALESCE(octet_length(upstream_error), 0) AS error_bytes`
 
 const INSERT_SQL = `
 INSERT INTO audit_records (
@@ -850,6 +901,8 @@ export class AuditStore {
   insert(record: AuditRecordInput, createdAt?: string, id?: string): string {
     const resolvedId = id ?? randomUUID()
     const now = createdAt ?? new Date().toISOString()
+    const input = boundStoredInput(record.tool_input)
+    const evidenceChain = withTruncationMarker(record.evidence_chain, input.truncation)
 
     this.insertStmt.run({
       id: resolvedId,
@@ -859,12 +912,12 @@ export class AuditStore {
       agent_id: record.agent_id,
       environment: record.environment,
       tool_name: record.tool_name,
-      tool_input: JSON.stringify(record.tool_input),
+      tool_input: input.json,
       policy_decision: record.policy_decision,
       block_reason: record.block_reason,
       matched_rule: record.matched_rule,
       matched_rule_index: record.matched_rule_index,
-      evidence_chain: record.evidence_chain ? JSON.stringify(record.evidence_chain) : null,
+      evidence_chain: evidenceChain ? JSON.stringify(evidenceChain) : null,
       approval_status: record.approval_status,
       approved_by: record.approved_by,
       upstream_response:
@@ -937,12 +990,53 @@ export class AuditStore {
     return row ? deserializeRow(row) : undefined
   }
 
-  /** Query records with filters and pagination. Capped at 1,000 per page. */
+  /** Get a single record by ID, reduced when its bodies are over 8 MiB. */
+  getBounded(id: string): ListedAuditRecord | undefined {
+    const head = this.db
+      .prepare(`SELECT ${ROW_HEAD_SQL} FROM audit_records WHERE id = ?`)
+      .get(id) as RowHead | undefined
+    if (head === undefined) return undefined
+    return this.readRow(head, head.body_bytes + head.error_bytes <= RECORD_BODY_BYTES)
+  }
+
+  /**
+   * Query records with filters and pagination. Capped at 1,000 per page and
+   * at 4 MiB of bodies: every row of the page is returned, and one whose
+   * bodies do not fit comes back as a {@link ReducedAuditRecord}.
+   */
   list(filters: AuditQueryFilters = {}, pagination: AuditPaginationOptions = {}): AuditListResult {
     const limit = clamp(pagination.limit ?? 50, 1, LIST_MAX_PAGE_SIZE)
     const offset = Math.max(pagination.offset ?? 0, 0)
-    const order = pagination.order === 'asc' ? 'ASC' : 'DESC'
-    return this.query(filters, limit, offset, order)
+    const heads = this.select<RowHead>(
+      ROW_HEAD_SQL,
+      filters,
+      limit,
+      offset,
+      pagination.order === 'asc' ? 'ASC' : 'DESC',
+    )
+    let room = PAGE_BODY_BYTES
+    const records = heads.map((head) => {
+      const bytes = head.body_bytes + head.error_bytes
+      const whole = bytes <= PAGE_ROW_BODY_BYTES && bytes <= room
+      if (whole) room -= bytes
+      return this.readRow(head, whole)
+    })
+    return { records, total: this.count(filters), limit, offset }
+  }
+
+  private readRow(head: RowHead, whole: boolean): ListedAuditRecord {
+    const row = this.db
+      .prepare(whole ? WHOLE_ROW_SQL : REDUCED_ROW_SQL)
+      .get(head.rid) as RawAuditRow
+    const record = deserializeRow(row)
+    if (whole) return record
+    const {
+      tool_input: _input,
+      evidence_chain: _chain,
+      upstream_response: _response,
+      ...rest
+    } = record
+    return { ...rest, body_omitted_bytes: head.body_bytes }
   }
 
   /**
@@ -951,38 +1045,53 @@ export class AuditStore {
    * {@link EXPORT_MAX_RECORDS} in a single call. Always oldest-first
    * (ascending `created_at`), so a capped export keeps the earliest records.
    */
-  listForExport(filters: AuditQueryFilters = {}, limit?: number): AuditListResult {
+  listForExport(filters: AuditQueryFilters = {}, limit?: number): AuditListResult<AuditRecord> {
     const clamped = clamp(limit ?? EXPORT_MAX_RECORDS, 1, EXPORT_MAX_RECORDS)
-    return this.query(filters, clamped, 0, 'ASC')
+    const rows = this.select<RawAuditRow>('*', filters, clamped, 0, 'ASC')
+    return {
+      records: rows.map(deserializeRow),
+      total: this.count(filters),
+      limit: clamped,
+      offset: 0,
+    }
   }
 
-  private query(
+  /**
+   * The records of {@link listForExport}, in the same order and whole, read
+   * one at a time so an export holds one row whatever the trail holds. The
+   * set of rows is fixed at the first step; one that retention deletes before
+   * its turn is skipped. No statement stays open between steps, so writes go
+   * on and an abandoned export leaves nothing behind.
+   */
+  *iterateForExport(
+    filters: AuditQueryFilters = {},
+    limit?: number,
+  ): Generator<AuditRecord, void, undefined> {
+    const clamped = clamp(limit ?? EXPORT_MAX_RECORDS, 1, EXPORT_MAX_RECORDS)
+    const heads = this.select<{ rid: number }>('rowid AS rid', filters, clamped, 0, 'ASC')
+    const read = this.db.prepare('SELECT * FROM audit_records WHERE rowid = ?')
+    for (const { rid } of heads) {
+      const row = read.get(rid) as RawAuditRow | undefined
+      if (row !== undefined) yield deserializeRow(row)
+    }
+  }
+
+  private select<Row>(
+    columns: string,
     filters: AuditQueryFilters,
     limit: number,
     offset: number,
     order: 'ASC' | 'DESC',
-  ): AuditListResult {
+  ): Row[] {
     const { clause, params } = buildWhereClause(filters)
-
-    const { total } = this.db
-      .prepare(`SELECT COUNT(*) as total FROM audit_records ${clause}`)
-      .get(...params) as { total: number }
-
     // rowid tiebreaker: created_at has millisecond resolution and a batched
     // flush stamps many rows identically, so without it the cut point of a
     // capped export (and tie order across queries) would be nondeterministic.
-    const rows = this.db
+    return this.db
       .prepare(
-        `SELECT * FROM audit_records ${clause} ORDER BY created_at ${order}, rowid ${order} LIMIT ? OFFSET ?`,
+        `SELECT ${columns} FROM audit_records ${clause} ORDER BY created_at ${order}, rowid ${order} LIMIT ? OFFSET ?`,
       )
-      .all(...params, limit, offset) as RawAuditRow[]
-
-    return {
-      records: rows.map(deserializeRow),
-      total,
-      limit,
-      offset,
-    }
+      .all(...params, limit, offset) as Row[]
   }
 
   /** Count records matching the given filters. */
@@ -1063,9 +1172,9 @@ export class AuditStore {
       : `WHERE policy_decision NOT IN ${NON_TOOL_DECISIONS_SQL} AND record_kind NOT IN ${NON_TOOL_KINDS_SQL}`
     const top_tools = this.db
       .prepare(
-        `SELECT tool_name, upstream, COUNT(*) as count
+        `SELECT ${shortened('tool_name')} AS tool_name, upstream, COUNT(*) as count
          FROM audit_records ${toolsClause}
-         GROUP BY tool_name, upstream
+         GROUP BY audit_records.tool_name, upstream
          ORDER BY count DESC
          LIMIT 10`,
       )

@@ -43,7 +43,7 @@ import {
   sessionLimitKey,
 } from '../session-gate.js'
 import { SpendLimiter } from '../spend-limiter.js'
-import type { CompiledPolicyRule, MatchContext } from '../types.js'
+import type { CompiledPolicyRule, MatchContext, ToolMatcher } from '../types.js'
 import {
   buildDecideInput,
   budgetBlocksOf,
@@ -871,6 +871,14 @@ class ReplayRun {
     }
     if (row.origin !== 'mcp')
       marks.push({ rule: label, dimension: 'tool definition drift', subject })
+    // The stored copy of large arguments leaves fields out, so a condition or
+    // an amount may have been evaluated on less than the call carried.
+    if (
+      row.evidence_chain?.['tool_input_truncated'] !== undefined &&
+      this.readsArguments(row, rule)
+    ) {
+      marks.push({ rule: label, dimension: 'call arguments', subject })
+    }
     if (pipeline.evidenceResult !== undefined && rule?.evidence !== undefined) {
       const classified = row.session_id === null ? undefined : this.classified.get(row.session_id)
       if (row.origin !== 'mcp' || rule.evidence.requires.some((key) => !classified?.has(key))) {
@@ -894,6 +902,28 @@ class ReplayRun {
         }
       }
     }
+  }
+
+  /**
+   * Whether the candidate read this call's arguments: an `input` condition on
+   * a rule the call was tested against, the amount of the spend rule it
+   * matched, or a budget its tool feeds.
+   */
+  private readsArguments(row: AuditRecord, matched: CompiledPolicyRule | undefined): boolean {
+    const covers = (tool: ToolMatcher | undefined, upstreams: readonly string[] | undefined) =>
+      (tool === undefined || tool.test(row.tool_name)) &&
+      (upstreams === undefined || (row.upstream !== null && upstreams.includes(row.upstream)))
+    if (matched?.limits?.maxSpend !== undefined) return true
+    const last = matched?.index ?? Number.POSITIVE_INFINITY
+    return (
+      this.candidate.policy.rules.some(
+        ({ index, match }) =>
+          index <= last && match.input !== undefined && covers(match.tool, match.upstreams),
+      ) ||
+      this.candidate.budgets.some((budget) =>
+        budget.contributors.some(({ match, upstreams }) => covers(match.tool, upstreams)),
+      )
+    )
   }
 
   // -------------------------------------------------------------------------

@@ -1,5 +1,6 @@
 /* eslint-disable no-console -- audit writer reports errors to stderr */
 import { randomUUID } from 'node:crypto'
+import { boundStoredInput, withTruncationMarker } from './stored-input.js'
 import type { AuditRecordInput } from './types.js'
 import type { AuditStore } from './store.js'
 
@@ -90,7 +91,7 @@ export class AuditWriter {
    */
   push(input: AuditRecordInput, id: string = randomUUID()): void {
     if (this.closed) return
-    const record = this.stamp(input)
+    const record = this.prepare(input)
     this.buffer.push({ id, record })
     this.onPush?.(record, id)
     if (this.buffer.length >= this.bufferSize) {
@@ -108,7 +109,7 @@ export class AuditWriter {
    */
   pushImmediate(input: AuditRecordInput, id: string = randomUUID()): void {
     if (this.closed) return
-    const record = this.stamp(input)
+    const record = this.prepare(input)
     this.buffer.push({ id, record })
     this.onPush?.(record, id)
     this.scheduleFlushSoon()
@@ -125,12 +126,37 @@ export class AuditWriter {
   }
 
   /**
-   * Stamp the active config hash onto a record whose builder left the field
-   * nullish; a record that already carries a hash is passed through. The
-   * stamped record is what `onPush`, the store, and `onPersist` see.
+   * Ready a record for the buffer: bound its arguments, and stamp the active
+   * config hash when its builder left the field nullish (a record that already
+   * carries a hash is passed through). The result is what `onPush`, the store,
+   * and `onPersist` see.
+   *
+   * The bound is applied here and not only at insert, because the request's
+   * bytes stop being counted when the call ends: a buffer of full arguments
+   * would hold them past that. The store applies it again for the records that
+   * reach it without the writer, which changes nothing on these.
    */
-  private stamp(record: AuditRecordInput): AuditRecordInput {
-    return record.config_sha256 == null ? { ...record, config_sha256: this.configSha256 } : record
+  private prepare(record: AuditRecordInput): AuditRecordInput {
+    const bounded = this.boundInput(record)
+    return bounded.config_sha256 == null
+      ? { ...bounded, config_sha256: this.configSha256 }
+      : bounded
+  }
+
+  private boundInput(record: AuditRecordInput): AuditRecordInput {
+    try {
+      const { json, truncation } = boundStoredInput(record.tool_input)
+      if (truncation === undefined) return record
+      return {
+        ...record,
+        tool_input: JSON.parse(json) as Record<string, unknown>,
+        evidence_chain: withTruncationMarker(record.evidence_chain, truncation),
+      }
+    } catch {
+      // Arguments nested too deeply to serialize. A push runs on the request
+      // path and must not fail the call, so the insert reports it instead.
+      return record
+    }
   }
 
   /**

@@ -40,15 +40,16 @@ export interface AuditRecord {
   readonly agent_id: string | null
   readonly environment: string | null
   readonly tool_name: string
-  readonly tool_input: Record<string, unknown>
+  /** Absent, like `evidence_chain` and `upstream_response`, when `body_omitted_bytes` is set. */
+  readonly tool_input?: Record<string, unknown>
   readonly policy_decision: string
   readonly block_reason: string | null
   readonly matched_rule: string | null
   readonly matched_rule_index: number | null
-  readonly evidence_chain: Record<string, unknown> | null
+  readonly evidence_chain?: Record<string, unknown> | null
   readonly approval_status: string | null
   readonly approved_by: string | null
-  readonly upstream_response: unknown
+  readonly upstream_response?: unknown
   readonly upstream_error: string | null
   readonly upstream_http_status: number | null
   readonly upstream_latency_ms: number | null
@@ -69,6 +70,8 @@ export interface AuditRecord {
     | 'policy_generation'
   readonly origin: string
   readonly metadata: Record<string, unknown> | null
+  /** Stored size of the three body fields, when they were too large to send. */
+  readonly body_omitted_bytes?: number
 }
 
 export interface AuditListResponse {

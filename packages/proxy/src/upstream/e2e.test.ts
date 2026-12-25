@@ -46,7 +46,7 @@ function makeConfig(upstreamUrl: string): HelioConfig {
       forward_headers: [],
       headers: {},
     },
-    listen: { port: 0, host: '127.0.0.1', allowed_origins: [] },
+    listen: { port: 0, host: '127.0.0.1', allowed_origins: [], max_body: '4mb' },
     dashboard: {
       enabled: false,
       port: 3100,

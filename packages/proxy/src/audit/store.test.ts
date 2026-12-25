@@ -2048,6 +2048,184 @@ function seedToolCalls(
   })()
 }
 
+describe('AuditStore large tool arguments', () => {
+  const large = { path: '/srv/a.txt', content: 'x'.repeat(100_000) }
+
+  it('truncates a record inserted without the writer and marks it in evidence_chain', () => {
+    const store = createStore()
+    const record = insertAndGet(
+      store,
+      makeRecord({ tool_input: large, evidence_chain: { budgets: [{ name: 'pot' }] } }),
+    )
+
+    expect(record.tool_input).toEqual({ path: '/srv/a.txt' })
+    expect(record.evidence_chain).toEqual({
+      budgets: [{ name: 'pot' }],
+      tool_input_truncated: {
+        bytes: Buffer.byteLength(JSON.stringify(large)),
+        sha256: expect.stringMatching(/^[0-9a-f]{64}$/) as unknown,
+        omitted_fields: 1,
+      },
+    })
+    store.close()
+  })
+
+  it('writes no marker for a caller that sends one as an argument', () => {
+    const store = createStore()
+    const forged = { tool_input_truncated: { bytes: 1, sha256: 'f', omitted_fields: 9 } }
+    const record = insertAndGet(store, makeRecord({ tool_input: forged }))
+
+    expect(record.tool_input).toEqual(forged)
+    expect(record.evidence_chain).toBeNull()
+    store.close()
+  })
+})
+
+describe('AuditStore reads over oversized rows', () => {
+  const KIB = 1_024
+  const MIB = 1_024 * KIB
+  let store: AuditStore
+
+  beforeEach(() => {
+    store = createStore()
+  })
+  afterEach(() => {
+    store.close()
+  })
+
+  /** Insert a row, then grow its stored arguments or name in SQL, as a release without the bounds left them. */
+  function oldRow(
+    options: { inputBytes?: number; name?: string; nameBytes?: number },
+    minute: number,
+  ): string {
+    const at = new Date(Date.now() - (60 - minute) * 60_000).toISOString()
+    const id = store.insert(
+      makeRecord({ tool_name: options.name ?? 'old_tool', upstream_response: null }),
+      at,
+    )
+    if (options.inputBytes !== undefined) {
+      store.database
+        .prepare(
+          `UPDATE audit_records SET tool_input = '{"c":"' || hex(zeroblob(?)) || '"}' WHERE id = ?`,
+        )
+        .run((options.inputBytes - '{"c":""}'.length) / 2, id)
+    }
+    if (options.nameBytes !== undefined) {
+      store.database
+        .prepare(`UPDATE audit_records SET tool_name = tool_name || hex(zeroblob(?)) WHERE id = ?`)
+        .run(options.nameBytes / 2, id)
+    }
+    return id
+  }
+
+  it('returns every row in order and stops carrying bodies past 4 MiB a page', () => {
+    const ids = Array.from({ length: 8 }, (_, i) => oldRow({ inputBytes: 900 * KIB }, i))
+    const small = store.insert(makeRecord({ tool_input: { a: 1 } }), new Date(0).toISOString())
+
+    const page = store.list()
+
+    expect(page.total).toBe(9)
+    expect(page.records.map((record) => record.id)).toEqual([...ids.reverse(), small])
+    const whole = page.records.map((record) => record.tool_input !== undefined)
+    // Four of 900 KiB fit, the next four do not, and a small one still does.
+    expect(whole).toEqual([true, true, true, true, false, false, false, false, true])
+    expect(page.records[4]).toMatchObject({
+      tool_name: 'old_tool',
+      body_omitted_bytes: 900 * KIB,
+    })
+    for (const key of ['tool_input', 'upstream_response', 'evidence_chain']) {
+      expect(page.records[4]).not.toHaveProperty(key)
+    }
+    expect(page.records[8]).not.toHaveProperty('body_omitted_bytes')
+  })
+
+  it('omits a body over 1 MiB even when the page has room', () => {
+    const over = oldRow({ inputBytes: MIB + 2 }, 2)
+    const fits = oldRow({ inputBytes: MIB }, 1)
+
+    const [first, second] = store.list().records
+
+    expect(first?.id).toBe(over)
+    expect(first).toHaveProperty('body_omitted_bytes', MIB + 2)
+    expect(second?.id).toBe(fits)
+    expect(second).toHaveProperty('tool_input')
+  })
+
+  it('reads one record whole up to 8 MiB and reduced past it', () => {
+    const fits = oldRow({ inputBytes: 7 * MIB }, 1)
+    const over = oldRow({ inputBytes: 9 * MIB }, 2)
+
+    expect(store.getBounded(fits)).toEqual(store.get(fits))
+    const reduced = store.getBounded(over)
+    expect(reduced).toMatchObject({ id: over, tool_name: 'old_tool' })
+    expect(reduced).not.toHaveProperty('tool_input')
+    expect(reduced?.body_omitted_bytes).toBe(9 * MIB)
+    expect(store.getBounded('unknown')).toBeUndefined()
+  })
+
+  it('shortens names over 4 KiB in lists, and keeps shorter ones', () => {
+    oldRow({ name: 'n'.repeat(4 * KIB) }, 1)
+    oldRow({ name: 'long_', nameBytes: 4 * MIB }, 2)
+
+    const [long, kept] = store.list().records
+
+    expect(long?.tool_name).toBe(`long_${'0'.repeat(1_019)}… (truncated)`)
+    expect(kept?.tool_name).toBe('n'.repeat(4 * KIB))
+  })
+
+  it('shortens names in every aggregate and keeps two that share a prefix apart', () => {
+    for (const minute of [1, 2]) oldRow({ nameBytes: 4 * MIB }, minute)
+    const other = oldRow({ nameBytes: 4 * MIB }, 3)
+    store.database
+      .prepare(`UPDATE audit_records SET tool_name = tool_name || 'z' WHERE id = ?`)
+      .run(other)
+    const short = `old_tool${'0'.repeat(1_016)}… (truncated)`
+
+    expect(store.aggregate().top_tools).toEqual([
+      { tool_name: short, upstream: null, count: 2 },
+      { tool_name: short, upstream: null, count: 1 },
+    ])
+    const { pairs } = store.persistedSummary(new Date(0).toISOString())
+    expect(pairs.map((pair) => [pair.tool_name, pair.calls]).sort()).toEqual([
+      [short, 1],
+      [short, 2],
+    ])
+    store.database.exec(`UPDATE audit_records SET block_reason = 'policy_denied'`)
+    expect(store.activationTimeline().first_blocked_call?.tool_name).toBe(short)
+  })
+
+  it('exports every row whole, one at a time', () => {
+    const big = oldRow({ inputBytes: 3 * MIB }, 2)
+    const first = oldRow({}, 1)
+
+    const rows = [...store.iterateForExport()]
+
+    expect(rows.map((record) => record.id)).toEqual([first, big])
+    expect(rows).toEqual(store.listForExport().records)
+  })
+
+  it('exports the earliest rows up to the limit, under the filters', () => {
+    const ids = [1, 2, 3].map((minute) => oldRow({ name: 'kept' }, minute))
+    oldRow({ name: 'other' }, 0)
+
+    const rows = [...store.iterateForExport({ tool_name: 'kept' }, 2)]
+
+    expect(rows.map((record) => record.id)).toEqual(ids.slice(0, 2))
+  })
+
+  it('stays usable when an export stops halfway', () => {
+    for (const minute of [1, 2, 3]) oldRow({}, minute)
+    const rows = store.iterateForExport()
+    rows.next()
+
+    // Neither a write nor another read waits on the open export.
+    store.insert(makeRecord())
+    expect(store.list().total).toBe(4)
+    rows.return()
+    expect(store.list().total).toBe(4)
+  })
+})
+
 describe('AuditStore.persistedSummary', () => {
   const since = () => new Date(Date.now() - 4 * 60 * 60 * 1000).toISOString()
 
@@ -2703,6 +2881,7 @@ describe('AuditStore activation statements (issue #400)', () => {
       expect([...NON_BLOCK_REASONS]).toEqual(sorted)
       expect(NON_BLOCK_REASONS).toContain('header_mismatch')
       expect(NON_BLOCK_REASONS).toContain('missing_tool_name')
+      expect(NON_BLOCK_REASONS).toContain('tool_name_too_long')
       expect(NON_BLOCK_REASONS).toContain('install_denied')
       expect(NON_BLOCK_REASONS).toContain('rejected_invalid')
       expect(NON_BLOCK_REASONS).toContain('watch_failed')

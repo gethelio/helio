@@ -11,8 +11,9 @@ import type { HttpBindings } from '@hono/node-server'
 import { streamSSE } from 'hono/streaming'
 import { VERSION } from '../version.js'
 import type { AuditStore } from '../audit/store.js'
+import { createBodyGate, plainRefusal } from '../transport/body-gate.js'
 import { EXPORT_MAX_RECORDS, LIST_MAX_PAGE_SIZE } from '../audit/store.js'
-import { recordsToCsv } from '../audit/csv.js'
+import { csvChunks, jsonChunks, textStream } from './export-stream.js'
 import type { ApprovalRouter } from '../approval/router.js'
 import type { ApprovalQueue } from '../approval/queue.js'
 import { createApprovalApp } from '../approval/api.js'
@@ -316,6 +317,8 @@ const authSessionBodySchema = z.object({
 
 const SESSION_COOKIE = 'helio_session'
 const SESSION_TTL_MS = 8 * 60 * 60 * 1_000
+/** The largest body any dashboard route takes is a secret, a name or a reason. */
+const DASHBOARD_MAX_BODY_BYTES = 64 * 1_024
 
 function parseCookieValue(cookieHeader: string | undefined, key: string): string | undefined {
   if (!cookieHeader) return undefined
@@ -485,6 +488,18 @@ export function createDashboardAppWithLifecycle(
         }
         return null
       },
+    }),
+  )
+
+  // Ahead of auth: login reads a body before any credential is checked, and a
+  // web page the operator visits can post to it. In open mode the same is true
+  // of the approval routes.
+  app.use(
+    '*',
+    createBodyGate({
+      maxBytes: DASHBOARD_MAX_BODY_BYTES,
+      label: 'the dashboard',
+      refusalBody: plainRefusal,
     }),
   )
 
@@ -673,28 +688,24 @@ export function createDashboardAppWithLifecycle(
       session_source: query.session_source,
     }
 
-    const result = auditStore.listForExport(filters, limit)
-
-    if (format === 'csv') {
-      const csv = recordsToCsv(result.records)
-      return new Response(csv, {
-        headers: {
-          'content-type': 'text/csv; charset=utf-8',
-          'content-disposition': 'attachment; filename="helio-audit-export.csv"',
-        },
-      })
-    }
-
-    return new Response(JSON.stringify(result.records, null, 2), {
-      headers: {
-        'content-type': 'application/json',
-        'content-disposition': 'attachment; filename="helio-audit-export.json"',
-      },
-    })
+    const records = auditStore.iterateForExport(filters, limit)
+    return format === 'csv'
+      ? new Response(textStream(csvChunks(records)), {
+          headers: {
+            'content-type': 'text/csv; charset=utf-8',
+            'content-disposition': 'attachment; filename="helio-audit-export.csv"',
+          },
+        })
+      : new Response(textStream(jsonChunks(records)), {
+          headers: {
+            'content-type': 'application/json',
+            'content-disposition': 'attachment; filename="helio-audit-export.json"',
+          },
+        })
   })
 
   app.get('/api/audit/:id', (c) => {
-    const record = auditStore.get(c.req.param('id'))
+    const record = auditStore.getBounded(c.req.param('id'))
     if (!record) {
       return c.json({ error: 'Record not found' }, 404)
     }

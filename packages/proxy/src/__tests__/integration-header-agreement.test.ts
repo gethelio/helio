@@ -144,14 +144,14 @@ describe('inbound header/body agreement through production wiring (issue #226)',
     expect(record?.session_id).toBe('reject-run-a')
     expect(record?.session_source).toBe('header')
     expect(record?.environment).toBe('integration')
-    expect(record?.tool_input['body_method']).toBe('tools/call')
-    expect(record?.tool_input['mismatch_reason']).toContain('mismatched mcp-name')
-    expect(record?.tool_input['headers']).toEqual({
+    expect(record?.tool_input?.['body_method']).toBe('tools/call')
+    expect(record?.tool_input?.['mismatch_reason']).toContain('mismatched mcp-name')
+    expect(record?.tool_input?.['headers']).toEqual({
       'mcp-method': 'tools/call',
       'mcp-name': 'list_orders',
       'mcp-protocol-version': MODERN,
     })
-    expect(record?.tool_input['raw_params']).toEqual({
+    expect(record?.tool_input?.['raw_params']).toEqual({
       name: 'transfer_funds',
       arguments: { amount: 5 },
       _meta: { [MIRROR_KEY]: MODERN },
@@ -219,8 +219,8 @@ describe('inbound header/body agreement through production wiring (issue #226)',
       tool_name: '<header_mismatch>',
     }).records
     expect(records).toHaveLength(1)
-    expect(records[0]?.tool_input['body_method']).toBe('tools/list')
-    expect(records[0]?.tool_input['mismatch_reason']).toContain('missing mcp-method')
+    expect(records[0]?.tool_input?.['body_method']).toBe('tools/list')
+    expect(records[0]?.tool_input?.['mismatch_reason']).toContain('missing mcp-method')
   })
 
   it('(d) rejects a lying mcp-name with no version claim at all (tier 2)', async () => {
@@ -249,7 +249,7 @@ describe('inbound header/body agreement through production wiring (issue #226)',
     expect(records).toHaveLength(1)
     // No version claim on the wire: the record's protocol_version is null.
     expect(records[0]?.protocol_version).toBeNull()
-    expect(records[0]?.tool_input['headers']).toEqual({ 'mcp-name': 'other_tool' })
+    expect(records[0]?.tool_input?.['headers']).toEqual({ 'mcp-name': 'other_tool' })
   })
 
   it('(e) passes a legacy client with no markers end-to-end unchanged', async () => {

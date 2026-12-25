@@ -254,6 +254,24 @@ describe('SSE transport', () => {
     errorSpy.mockRestore()
   })
 
+  it('shortens a long method in the failed-notification log line', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const app = mountRoute(createThrowingForwarder())
+    const events = await readSseEvents(await app.request('/sse'), 1)
+
+    await postSse(app, extractSessionId(events[0]?.data ?? ''), {
+      jsonrpc: '2.0',
+      method: 'm'.repeat(5_000),
+    })
+
+    await vi.waitFor(() => {
+      expect(errorSpy).toHaveBeenCalledWith(
+        `[helio] Upstream notification forward failed (${'m'.repeat(256)}… (truncated)): upstream exploded`,
+      )
+    })
+    errorSpy.mockRestore()
+  })
+
   it('POST with unknown sessionId returns 404', async () => {
     const forwarder = createMockForwarder(okResponse)
     const app = mountRoute(forwarder)
