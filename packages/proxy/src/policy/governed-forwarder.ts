@@ -771,12 +771,7 @@ export class GovernedForwarder implements McpForwarder {
           ? original
           : { ...original, params: structuredClone(original.params) }
     } catch {
-      return makeErrorResult(
-        original,
-        INVALID_PARAMS,
-        'tools/call params must be JSON-serializable',
-        { blocked: true, reason: 'invalid_params' },
-      )
+      return this.rejectUnserializableParams(original, timestamp, startTime)
     }
     const params = request.params as Record<string, unknown> | undefined
     const toolName = typeof params?.['name'] === 'string' ? params['name'] : undefined
@@ -1421,48 +1416,107 @@ export class GovernedForwarder implements McpForwarder {
       reason: refusal.reason,
     })
 
-    if (this.auditWriter) {
-      // Preserve the raw params losslessly and unambiguously: always nest the
-      // wire value (object, array, scalar, null, or absent) under a single
-      // `raw_params` key. Storing a plain object verbatim would collide — a
-      // caller sending `{ raw_params: 42 }` would be indistinguishable from a
-      // caller sending the scalar `42` once wrapped — so wrap uniformly.
-      // `tool_input` stays a Record<string, unknown> as its type requires.
-      const toolInput: Record<string, unknown> = { raw_params: params ?? null }
-
-      this.auditWriter.pushImmediate({
-        timestamp,
-        session_id: request.session?.id ?? null,
-        session_source: request.session?.source ?? null,
-        agent_id: null,
-        environment: this.environment ?? null,
-        tool_name: refusal.recordedName,
-        tool_input: toolInput,
-        policy_decision: 'rejected',
-        block_reason: refusal.reason,
-        matched_rule: null,
-        matched_rule_index: null,
-        evidence_chain: null,
-        approval_status: null,
-        approved_by: null,
-        upstream_response: null,
-        upstream_error: null,
-        upstream_http_status: null,
-        upstream_latency_ms: null,
-        total_duration_ms: performance.now() - startTime,
-        approval_wait_ms: 0,
-        proxy_compute_ms: performance.now() - startTime,
-        flagged_destructive: false,
-        dry_run: false,
-        record_kind: 'tool_call',
-        origin: 'mcp',
-        metadata: null,
-        protocol_version: request.protocolVersion ?? null,
-        upstream: this.upstreamName ?? null,
-      })
-    }
+    // Preserve the raw params losslessly and unambiguously: always nest the
+    // wire value (object, array, scalar, null, or absent) under a single
+    // `raw_params` key. Storing a plain object verbatim would collide — a
+    // caller sending `{ raw_params: 42 }` would be indistinguishable from a
+    // caller sending the scalar `42` once wrapped — so wrap uniformly.
+    // `tool_input` stays a Record<string, unknown> as its type requires.
+    this.writeRejectedRecord(request, timestamp, startTime, {
+      toolName: refusal.recordedName,
+      toolInput: { raw_params: params ?? null },
+      reason: refusal.reason,
+    })
 
     return result
+  }
+
+  /**
+   * Reject a `tools/call` whose params cannot be cloned (issue #550), and
+   * record it. The clone throws on payloads a JSON round-trip could never
+   * carry faithfully, such as arguments nested several thousand levels deep,
+   * so the raw params cannot be stored either. The record keeps the tool name
+   * when it is a usable string (the `<nameless>` sentinel otherwise, and
+   * `<tool_name_too_long>` for an over-long one), no arguments, and
+   * `block_reason: invalid_params` as the marker. No rule is evaluated and
+   * nothing is forwarded.
+   */
+  private rejectUnserializableParams(
+    request: McpRequest,
+    timestamp: string,
+    startTime: number,
+  ): ForwardResult {
+    const result = makeErrorResult(
+      request,
+      INVALID_PARAMS,
+      'tools/call params must be JSON-serializable',
+      { blocked: true, reason: 'invalid_params' },
+    )
+
+    const rawName = (request.params as Record<string, unknown> | undefined)?.['name']
+    const toolName =
+      typeof rawName !== 'string' || rawName.length === 0
+        ? '<nameless>'
+        : rawName.length > MAX_TOOL_NAME_LENGTH
+          ? TOOL_NAME_TOO_LONG
+          : rawName
+
+    this.writeRejectedRecord(request, timestamp, startTime, {
+      toolName,
+      toolInput: {},
+      reason: 'invalid_params',
+    })
+
+    return result
+  }
+
+  /**
+   * Write the immediate `rejected` record shared by the forwarder's own
+   * refusals (no rule evaluated, nothing forwarded). Skipped when no audit
+   * writer is wired, as the library embedding allows.
+   */
+  private writeRejectedRecord(
+    request: McpRequest,
+    timestamp: string,
+    startTime: number,
+    row: {
+      readonly toolName: string
+      readonly toolInput: Record<string, unknown>
+      readonly reason: 'missing_tool_name' | 'tool_name_too_long' | 'invalid_params'
+    },
+  ): void {
+    if (!this.auditWriter) return
+
+    this.auditWriter.pushImmediate({
+      timestamp,
+      session_id: request.session?.id ?? null,
+      session_source: request.session?.source ?? null,
+      agent_id: null,
+      environment: this.environment ?? null,
+      tool_name: row.toolName,
+      tool_input: row.toolInput,
+      policy_decision: 'rejected',
+      block_reason: row.reason,
+      matched_rule: null,
+      matched_rule_index: null,
+      evidence_chain: null,
+      approval_status: null,
+      approved_by: null,
+      upstream_response: null,
+      upstream_error: null,
+      upstream_http_status: null,
+      upstream_latency_ms: null,
+      total_duration_ms: performance.now() - startTime,
+      approval_wait_ms: 0,
+      proxy_compute_ms: performance.now() - startTime,
+      flagged_destructive: false,
+      dry_run: false,
+      record_kind: 'tool_call',
+      origin: 'mcp',
+      metadata: null,
+      protocol_version: request.protocolVersion ?? null,
+      upstream: this.upstreamName ?? null,
+    })
   }
 
   /**

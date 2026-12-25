@@ -86,6 +86,7 @@ A truncated record keeps the top-level fields of up to 4 KiB each, at most 64 of
 | `install_denied`                                                                                      | An install scan matched a `deny_install` rule.                                                                                                                                                                                                                                                             |
 | `missing_tool_name`                                                                                   | A `tools/call` carried no usable tool name (missing, non-string, or empty `params.name`) and was rejected (see [Nameless Call Rejections](#nameless-call-rejections)).                                                                                                                                     |
 | `tool_name_too_long`                                                                                  | A `tools/call` carried a `params.name` longer than 1,024 characters and was rejected (see [Over-long tool names](#over-long-tool-names)).                                                                                                                                                                  |
+| `invalid_params`                                                                                      | A `tools/call` whose params cannot be cloned (for example, arguments nested too deeply for structured cloning) is refused before evaluation and recorded (see [Unserializable params](#unserializable-params)).                                                                                            |
 | `header_mismatch`                                                                                     | A present `Mcp-Method` or `Mcp-Name` disagreed with the body, or a request claiming protocol version `2026-07-28` was missing a required `Mcp-Method`, `Mcp-Name`, or `_meta` protocol-version mirror; rejected at the inbound door (see [Header Mismatch Rejections](#header-mismatch-rejections)).       |
 | `rejected_invalid`, `rejected_unroutable`, `rejected_budget_flush`, `rejected_pinned`, `watch_failed` | On `policy_reload` records only: the reload attempt was refused for that reason, or the watch was lost (see [Policy Reload Records](#policy-reload-records)).                                                                                                                                              |
 
@@ -140,6 +141,10 @@ A `tools/call` must carry a string `params.name`. When it does not — the field
 A `tools/call` whose `params.name` is longer than 1,024 characters is refused the same way, with `-32602` and nothing forwarded. Its record uses `block_reason: tool_name_too_long` and the reserved `tool_name: <tool_name_too_long>`, with the params under `tool_input.raw_params`. No rule is evaluated.
 
 > Note: on the notification path (a `tools/call` with no JSON-RPC `id`), the rejection response is not delivered — notifications receive no response per JSON-RPC — but the audit record is still written.
+
+### Unserializable params
+
+A `tools/call` whose params cannot be cloned (arguments nested too deeply for structured cloning, for example, around 4,000 levels) is refused the same way, with `-32602` and nothing forwarded, and it is recorded so the trail stays complete. The raw params cannot be stored either, so the record carries `block_reason: invalid_params`, no arguments (`tool_input` is `{}`), and the tool name when `params.name` is a usable string. A missing or empty name is recorded as `<nameless>`, and an over-long one as `<tool_name_too_long>`. No rule is evaluated.
 
 ## Header Mismatch Rejections
 
