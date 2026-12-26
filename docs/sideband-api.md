@@ -986,6 +986,7 @@ Accept a drifted tool's current definition as its baseline on one upstream door:
 - `409 door_not_primed`: the door has not applied a live `tools/list` yet.
 - `409 not_drifted`: the tool is not drifted; nothing to accept.
 - `409 ambiguous_definition`: the upstream lists the tool more than once; fix the upstream.
+- `409 baseline_limit`: the current definition does not fit the 4 MiB of definitions Helio baselines per upstream; shorten it on the upstream.
 
 ---
 
@@ -1022,7 +1023,7 @@ Get the full evidence + context + completed-tools state for a single resolved [s
 }
 ```
 
-Expired evidence entries are omitted from the `evidence` map in this response. Helio may still keep session-level "seen key" metadata internally so evidence checks can distinguish `evidence_missing` from `evidence_expired` within the same session.
+Expired evidence entries are omitted from the `evidence` map in this response. Helio may still keep session-level "seen key" metadata internally so evidence checks can distinguish `evidence_missing` from `evidence_expired` within the same session. Session state is bounded: a session that has not been used for a while can be dropped to make room, and then reads as empty (see [How much session state Helio keeps](./policies.md#how-much-session-state-helio-keeps)).
 
 **Resource-singleton envelope.**
 

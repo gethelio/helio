@@ -1,3 +1,4 @@
+import { requiredToolsOf } from '../evidence/grounding.js'
 import { createHash, randomUUID } from 'node:crypto'
 import type {
   McpForwarder,
@@ -14,6 +15,13 @@ import { decide } from './decision-pipeline.js'
 import type { DriftMode } from './decision-pipeline.js'
 import { ToolAnnotationCache } from './annotation-cache.js'
 import { classifyPrimeFailure, listToolsInternal } from '../upstream/list-tools.js'
+import {
+  DISCARDED_MESSAGE,
+  ResponseDiscardedError,
+  discardedResponseData,
+  serializeAnswer,
+} from '../upstream/discarded-response.js'
+import { windowedLog } from '../util/windowed-log.js'
 import type { SurfaceTool } from './surface.js'
 import type {
   ToolDriftEvent,
@@ -220,6 +228,7 @@ function budgetChainBlock(
     limit: entry.budget.limit,
     remaining: entry.remaining,
     currency: entry.budget.currency,
+    ...(entry.reason ? { reason: entry.reason } : {}),
     ...(kind ? { kind } : {}),
     ...(entry.stale ? { stale: true } : {}),
   }
@@ -315,6 +324,7 @@ export class GovernedForwarder implements McpForwarder {
   private readonly killSwitch: { readonly killed: boolean } | undefined
   private readonly baselineStore: BaselinePersistence | undefined
   private readonly annotationCache = new ToolAnnotationCache()
+  private readonly logUnbaselined = windowedLog()
   /** When each baseline was first seen, from the store's rows or this process's inserts. */
   private readonly baselineFirstSeen = new Map<string, string>()
   /** True once a live tools/list has been applied to this door. */
@@ -338,6 +348,7 @@ export class GovernedForwarder implements McpForwarder {
     this.session = options?.session ?? DEFAULT_SESSION_IDENTITY
     if (this.evidenceStore) {
       this.evidenceStore.setAllowedEvidenceKeys(collectAllowedEvidenceKeys(policy))
+      this.evidenceStore.setRequiredTools(requiredToolsOf(policy))
     }
   }
 
@@ -360,6 +371,7 @@ export class GovernedForwarder implements McpForwarder {
     this.policy = policy
     if (this.evidenceStore) {
       this.evidenceStore.setAllowedEvidenceKeys(collectAllowedEvidenceKeys(policy))
+      this.evidenceStore.setRequiredTools(requiredToolsOf(policy))
     }
 
     if (this.rateLimiter) {
@@ -516,9 +528,26 @@ export class GovernedForwarder implements McpForwarder {
     if (!this.baselineStore) return 0
     const rows = this.baselineStore.load(this.upstreamName)
     for (const row of rows) this.baselineFirstSeen.set(row.tool, row.first_seen)
-    return this.annotationCache.restore(
-      rows.map((row) => ({ name: row.tool, definition: row.definition })),
+    const stored = this.baselineStore.count?.(this.upstreamName) ?? rows.length
+    const restored = this.annotationCache.restore(
+      rows.map((row) => ({
+        name: row.tool,
+        get definition() {
+          return row.definition
+        },
+      })),
+      { omitted: stored > rows.length },
     )
+    if (restored < stored) {
+      // eslint-disable-next-line no-console -- Intentional operational warning
+      console.error(
+        `${helioLogTag(this.upstreamName)} Helio has ${String(stored)} stored tool baselines for ` +
+          `${this.upstreamName ?? 'the upstream'}, more stored tool baselines than it keeps. It ` +
+          `loaded the first ${String(restored)} seen, and handles calls to any other tool as ` +
+          'drift (policies.on_tool_drift).',
+      )
+    }
+    return restored
   }
 
   /**
@@ -594,8 +623,11 @@ export class GovernedForwarder implements McpForwarder {
 
     // Intercept tools/list responses to diff tool definitions
     if (request.method === 'tools/list') {
+      // First, because the diff below walks the definitions as deep as they go.
+      const serialized = serializeAnswer(result.response.body)
       this.applyToolDefinitionUpdate(result.response.body, request.session)
-      this.clampCacheHints(result.response.body)
+      const clamped = this.clampCacheHints(result.response.body)
+      return clamped ? result : { ...result, serialized }
     }
 
     return result
@@ -613,17 +645,20 @@ export class GovernedForwarder implements McpForwarder {
    * `tools/list` view is not caller-varying, so it has no basis to alter a
    * scope hint the upstream set. No-op when tool revalidation is disabled
    * (including hand-built `CompiledPolicy` fixtures that omit the field).
+   * Returns whether the body was changed.
    */
-  private clampCacheHints(responseBody: unknown): void {
+  private clampCacheHints(responseBody: unknown): boolean {
     const rv = this.policy.toolRevalidation
-    if (!rv?.enabled) return
-    if (typeof responseBody !== 'object' || responseBody === null) return
+    if (!rv?.enabled) return false
+    if (typeof responseBody !== 'object' || responseBody === null) return false
     const result = (responseBody as Record<string, unknown>)['result']
-    if (typeof result !== 'object' || result === null) return
+    if (typeof result !== 'object' || result === null) return false
     const r = result as Record<string, unknown>
     if (typeof r['ttlMs'] === 'number' && r['ttlMs'] > rv.maxAdvertisedTtlMs) {
       r['ttlMs'] = rv.maxAdvertisedTtlMs
+      return true
     }
+    return false
   }
 
   /**
@@ -639,6 +674,14 @@ export class GovernedForwarder implements McpForwarder {
     const update = this.annotationCache.update(responseBody)
     if (!update.updated) return update
     this.livePrimed = true
+    if (update.unbaselined > 0) {
+      this.logUnbaselined(
+        () =>
+          `${helioLogTag(this.upstreamName)} ${String(update.unbaselined)} listed tools have no ` +
+          'baseline: Helio keeps 10,000 tools and 4 MiB of definitions per upstream. Calls to ' +
+          'them are handled as drift (policies.on_tool_drift).',
+      )
+    }
 
     const tag = helioLogTag(this.upstreamName)
     const acceptCommand = `helio baseline accept "%s"${this.upstreamName ? ` --upstream ${this.upstreamName}` : ''}`
@@ -954,17 +997,28 @@ export class GovernedForwarder implements McpForwarder {
             } else {
               gate.commitRuleLimit?.()
               forwarded = true
-              result = await this.inner.forward(request)
+              const answer = await this.inner.forward(request)
+              // Here and not in the route: an answer that cannot be relayed
+              // must still leave a row, because the tool ran.
+              result = { ...answer, serialized: serializeAnswer(answer.response.body) }
             }
           }
         }
       }
     } catch (error) {
       forwardingError = error instanceof Error ? error : new Error(String(error))
-      result = makeErrorResult(request, INTERNAL_ERROR, 'upstream forwarding failed', {
-        failure_class: 'upstream_forward_error',
-        failure_reason: forwardingError.message,
-      })
+      result =
+        forwardingError instanceof ResponseDiscardedError
+          ? makeErrorResult(
+              request,
+              INTERNAL_ERROR,
+              DISCARDED_MESSAGE,
+              discardedResponseData(forwardingError),
+            )
+          : makeErrorResult(request, INTERNAL_ERROR, 'upstream forwarding failed', {
+              failure_class: 'upstream_forward_error',
+              failure_reason: forwardingError.message,
+            })
     }
 
     // Post-forward bookkeeping is isolated: counters and the upstream call
@@ -1270,8 +1324,10 @@ export class GovernedForwarder implements McpForwarder {
     // A single deny-breach (or invalid amount) denies the call outright —
     // the money gate forbids what a break-glass approver would be asked to
     // allow, so no ticket is raised for the require_approval breaches either.
+    // Nor for a pot that cannot be tracked: approving one would not make room.
     const anyHardDeny =
-      failures.length > 0 || breaches.some((entry) => entry.budget.onExceed === 'deny')
+      failures.length > 0 ||
+      breaches.some((entry) => entry.budget.onExceed === 'deny' || entry.reason === 'capacity')
 
     // Breach events fire here, the moment the gate's outcome is a fact:
     // every breach-carrying path below either denies the call or raises the
@@ -1279,7 +1335,8 @@ export class GovernedForwarder implements McpForwarder {
     // (handleDryRun peeks on its own). Invalid-amount failures never emit —
     // an unreadable amount is an input error with no truthful
     // attempted_amount, not a breach.
-    if (breaches.length > 0) engine.reportBreaches(breaches)
+    const overspent = breaches.filter((entry) => entry.reason !== 'capacity')
+    if (overspent.length > 0) engine.reportBreaches(overspent)
 
     if (anyHardDeny) {
       if (failures.length > 0) {
@@ -1295,7 +1352,9 @@ export class GovernedForwarder implements McpForwarder {
       const message =
         failures.length > 0
           ? `Budget denied: invalid amount for ${failures.map((f) => `"${f.budget.name}"`).join(', ')}`
-          : `Budget exceeded: ${breaches.map((entry) => `"${entry.budget.name}"`).join(', ')}`
+          : overspent.length > 0
+            ? `Budget exceeded: ${overspent.map((entry) => `"${entry.budget.name}"`).join(', ')}`
+            : `Budget cannot track another key: ${breaches.map((entry) => `"${entry.budget.name}"`).join(', ')}`
       return {
         kind: 'blocked',
         result: makeErrorResult(request, POLICY_DENIED, message, { ...feedback }),
@@ -1686,7 +1745,10 @@ export class GovernedForwarder implements McpForwarder {
 
     if (!rateLimitResult.allowed) {
       const feedback = buildRateLimitedFeedback(decision, rateLimitResult)
-      const message = matchedRule.feedback?.message ?? `Rate limit exceeded for ${key}`
+      const message =
+        rateLimitResult.reason === 'capacity'
+          ? 'Rate limit cannot track another key'
+          : (matchedRule.feedback?.message ?? `Rate limit exceeded for ${key}`)
       return {
         proceed: false,
         result: makeErrorResult(request, POLICY_DENIED, message, { ...feedback }),
@@ -1798,8 +1860,10 @@ export class GovernedForwarder implements McpForwarder {
       const message =
         spendLimitResult.reason === 'invalid_amount'
           ? `Spend limit denied: invalid amount for field "${maxSpend.field}"`
-          : (decision.matchedRule.feedback?.message ??
-            `Spend limit exceeded for ${key} (${maxSpend.currency})`)
+          : spendLimitResult.reason === 'capacity'
+            ? 'Spend limit cannot track another key'
+            : (decision.matchedRule.feedback?.message ??
+              `Spend limit exceeded for ${key} (${maxSpend.currency})`)
       return {
         proceed: false,
         result: makeErrorResult(request, POLICY_DENIED, message, { ...feedback }),
@@ -2147,6 +2211,7 @@ export class GovernedForwarder implements McpForwarder {
           limit: rateLimitResult.limit,
           window_ms: rateLimitResult.windowMs,
           reset_at_ms: rateLimitResult.resetAtMs,
+          ...(rateLimitResult.reason ? { reason: rateLimitResult.reason } : {}),
         },
       }
     }
@@ -2236,9 +2301,9 @@ export class GovernedForwarder implements McpForwarder {
     const isEnforcementDecision =
       !isDryRun && (!forwarded || approvalOutcome !== undefined || budgetApproval !== undefined)
     if (isEnforcementDecision) {
-      this.auditWriter.pushImmediate(record, auditRecordId)
+      this.auditWriter.pushImmediate(record, auditRecordId, result.serialized)
     } else {
-      this.auditWriter.push(record, auditRecordId)
+      this.auditWriter.push(record, auditRecordId, result.serialized)
     }
   }
 
@@ -2247,7 +2312,9 @@ export class GovernedForwarder implements McpForwarder {
     return makeErrorResult(
       request,
       POLICY_DENIED,
-      `Tool definition drift: "${drift.toolName}" changed after baseline`,
+      lacksBaseline(drift)
+        ? `Tool "${drift.toolName}" has no baseline`
+        : `Tool definition drift: "${drift.toolName}" changed after baseline`,
       { ...feedback },
     )
   }
@@ -2421,6 +2488,11 @@ function makeErrorResult(
 /** The resolver identity of an outcome, when it carries one. */
 function approvedByOf(outcome: ApprovalOutcome | undefined): string | null {
   return outcome && 'resolvedBy' in outcome ? outcome.resolvedBy : null
+}
+
+/** Whether the tool was never baselined, rather than changed since. */
+function lacksBaseline(drift: ToolDriftEvent): boolean {
+  return drift.changes.some((change) => change.aspect === 'no_baseline')
 }
 
 /** A drift mode that can reach an approval ticket: `block` denies first. */

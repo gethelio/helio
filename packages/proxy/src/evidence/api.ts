@@ -181,6 +181,9 @@ export function createSidebandApp(store: EvidenceStore, options: SidebandAppOpti
       if (writeResult.reason === 'closed') {
         return c.json({ error: 'sideband_shutting_down' }, 503)
       }
+      if (writeResult.reason === 'session_full') {
+        return c.json({ error: 'session_state_full' }, 507)
+      }
 
       return c.json(
         {
@@ -216,6 +219,9 @@ export function createSidebandApp(store: EvidenceStore, options: SidebandAppOpti
 
     const writeResult = store.putContext(session_id, key, value)
     if (!writeResult.stored) {
+      if (writeResult.reason === 'session_full') {
+        return c.json({ error: 'session_state_full' }, 507)
+      }
       return c.json({ error: 'sideband_shutting_down' }, 503)
     }
 

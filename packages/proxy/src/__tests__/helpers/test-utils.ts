@@ -71,6 +71,7 @@ export function makeConfig(
     upstream: {
       url: 'http://unused',
       transport: 'streamable-http',
+      max_response: '8mb',
       ...overrides.upstream,
     },
     listen: { port: 0, host: '127.0.0.1', max_body: '4mb', ...overrides.listen },
@@ -128,6 +129,7 @@ export function makeNamedConfig(
       protocol_version: 'auto',
       connect_timeout: '10s',
       request_timeout: '30s',
+      max_response: '8mb',
       forward_headers: [],
       headers: {},
     })),

@@ -5,6 +5,7 @@ import type {
   BudgetBreachContext,
   ToolDriftContext,
 } from './types.js'
+import { HeldValue } from '../util/held-value.js'
 import { snapshotValue } from '../util/snapshot.js'
 
 // ---------------------------------------------------------------------------
@@ -75,7 +76,8 @@ export class ApprovalQueue {
    */
   add(params: {
     tool_name: string
-    tool_input: Record<string, unknown>
+    /** A held value is parsed on each read instead of being kept parsed. */
+    tool_input: Record<string, unknown> | HeldValue
     matched_rule: string | null
     rule_index: number | null
     channel_name: string
@@ -93,10 +95,13 @@ export class ApprovalQueue {
     if (this.closed) throw new Error('ApprovalQueue is closed')
 
     const now = this.now()
+    const input = params.tool_input
     const ticket: ApprovalTicket = {
       id: randomUUID(),
       tool_name: params.tool_name,
-      tool_input: params.tool_input,
+      get tool_input() {
+        return input instanceof HeldValue ? (input.read() as Record<string, unknown>) : input
+      },
       matched_rule: params.matched_rule,
       rule_index: params.rule_index,
       channel_name: params.channel_name,
@@ -114,10 +119,14 @@ export class ApprovalQueue {
       // annotation cache's definitions and the ticket is a long-lived wire
       // object, so the one choke point both router paths share snapshots
       // them (issue #379); a later tools/list cannot rewrite a held ticket.
+      // The cache's own events come frozen, and every ticket for one shares
+      // it: thousands of calls can wait on the same drifted tool.
       ...(params.tool_drift?.changes.length
         ? {
             tool_drift: {
-              changes: snapshotValue(params.tool_drift.changes),
+              changes: Object.isFrozen(params.tool_drift.changes)
+                ? params.tool_drift.changes
+                : snapshotValue(params.tool_drift.changes),
               mode: params.tool_drift.mode,
             },
           }

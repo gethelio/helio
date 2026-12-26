@@ -205,6 +205,11 @@ const BASELINE_ACCEPT_REFUSALS: Record<
     suggestion:
       'the upstream lists the tool more than once; Helio cannot accept an ambiguous definition, fix the upstream',
   },
+  baseline_limit: {
+    status: 409,
+    suggestion:
+      'the current definition does not fit the 4 MiB of definitions Helio baselines per upstream; shorten it on the upstream',
+  },
 }
 
 const optionalQueryString = z.preprocess(

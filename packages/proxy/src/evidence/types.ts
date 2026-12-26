@@ -63,11 +63,15 @@ export type PutEvidenceResult =
       readonly rejectedKey: string
       readonly allowlist: EvidenceKeyAllowlistPreview
     }
+  /** The session already holds as much state as one session may. */
+  | { readonly stored: false; readonly reason: 'session_full' }
 
 /** Result of attempting to write context via putContext(). */
 export type PutContextResult =
   | { readonly stored: true }
   | { readonly stored: false; readonly reason: 'closed' }
+  /** The session already holds as much state as one session may. */
+  | { readonly stored: false; readonly reason: 'session_full' }
 
 /** Options for constructing an EvidenceStore. */
 export interface EvidenceStoreOptions {
@@ -87,6 +91,12 @@ export interface EvidenceStoreOptions {
    * rejected to prevent high-cardinality session growth from dynamic keys.
    */
   readonly allowedEvidenceKeys?: readonly string[]
+  /** State held for all sessions together, in bytes (default: 8 MiB). */
+  readonly maxBytes?: number
+  /** State held for one session, in bytes (default: 2 MiB). */
+  readonly maxSessionBytes?: number
+  /** Operator log for sessions dropped at that bound. Defaults to stderr. */
+  readonly log?: (line: string) => void
   /** Injectable clock for testing (default: Date.now). */
   readonly now?: () => number
 }

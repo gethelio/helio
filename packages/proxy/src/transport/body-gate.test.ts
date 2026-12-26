@@ -300,15 +300,21 @@ describe('BodyBudget', () => {
   })
 
   it('leaves a refused lease holding what it held before', () => {
-    const budget = new BodyBudget(LARGE, 100)
+    const budget = new BodyBudget(LARGE, 2_000)
     const lease = budget.lease()
-    expect(lease.resize(100)).toBe(true)
-    expect(lease.resize(101)).toBe(false)
-    expect(budget.inFlight).toBe(100)
+    expect(lease.resize(2_000)).toBe(true)
+    expect(lease.resize(2_001)).toBe(false)
+    expect(budget.inFlight).toBe(2_000)
 
     lease.release()
     lease.release()
     expect(budget.inFlight).toBe(0)
+  })
+
+  it('counts a waiting call as 1 KiB at least, so about 2,000 can wait at once', () => {
+    const budget = BodyBudget.forMaxBody(LIMIT)
+    const admitted = Array.from({ length: 3_000 }, () => budget.lease().resize(60))
+    expect(admitted.filter(Boolean)).toHaveLength(2_048)
   })
 })
 

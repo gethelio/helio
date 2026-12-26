@@ -19,6 +19,7 @@ import {
   PolicyReloadRejectedError,
   readConfigPin,
   isNamedConfig,
+  largestMaxResponse,
 } from './config/index.js'
 import type { ConfigSource } from './config/index.js'
 import { durationSchema } from './config/schema.js'
@@ -63,6 +64,7 @@ import type { Hono } from 'hono'
 import { createApp, createMultiApp, startServer, startSidebandServer } from './server.js'
 import { applyReloadedPolicy } from './reload-fanout.js'
 import { createForwarderFromConfig } from './cli-forwarder.js'
+import { ResponseBudget } from './upstream/response-budget.js'
 import yaml from 'js-yaml'
 import { classifyUpstreamArgument, resolveScanTarget, scanNeedsConfig } from './scan/target.js'
 import type { ScanConfigInput, ScanTarget } from './scan/target.js'
@@ -170,7 +172,7 @@ import {
   warnIfNoEnforcement,
   enforcesNothing,
   warnIfBudgetWindowExceedsRetention,
-  warnIfHeapSmallForBodies,
+  warnIfHeapSmall,
   warnIfManyUpstreams,
   warnIfStdioUrlIgnored,
   warnIfDashboardSecretLiteral,
@@ -490,10 +492,11 @@ function auditPathProblem(auditPath: string): string | undefined {
  */
 async function connectUpstream(
   upstream: SingularHelioConfig['upstream'],
-  upstreamName?: string,
+  upstreamName: string | undefined,
+  responseBudget: ResponseBudget,
 ): Promise<BuiltForwarder> {
   try {
-    return await createForwarderFromConfig({ upstream }, upstreamName)
+    return await createForwarderFromConfig({ upstream }, upstreamName, { responseBudget })
   } catch (err) {
     // A connect failure is a diagnosed boot failure, not a crash (#233). A
     // named entry's failure names the entry; singular mode prints the
@@ -712,6 +715,9 @@ async function startCommand(configPath: string, options: StartOptions): Promise<
     ? config.upstreams.map((entry) => ({ name: entry.name, upstream: entry }))
     : [{ name: undefined, upstream: config.upstream }]
 
+  // One for the whole process: every upstream reads into it and every door
+  // writes out of it.
+  const responseBudget = ResponseBudget.forMaxResponse(largestMaxResponse(config))
   const doors: Array<{
     name: string | undefined
     forwarder: McpForwarder
@@ -719,7 +725,7 @@ async function startCommand(configPath: string, options: StartOptions): Promise<
   }> = []
   for (const { name, upstream } of upstreamSections) {
     try {
-      const built = await connectUpstream(upstream, name)
+      const built = await connectUpstream(upstream, name, responseBudget)
       doors.push({ name, forwarder: built.forwarder, close: built.close })
     } catch (err) {
       await closeDoorsBestEffort(doors)
@@ -923,6 +929,7 @@ async function startCommand(configPath: string, options: StartOptions): Promise<
     }
     app = createMultiApp(config, forwarders, {
       slackActionApp,
+      responseBudget,
       onHeaderMismatch: (rejection, upstreamName) => {
         auditWriter.pushImmediate(
           buildHeaderMismatchAuditRecord(rejection, config.environment, upstreamName),
@@ -936,6 +943,7 @@ async function startCommand(configPath: string, options: StartOptions): Promise<
     }
     app = createApp(config, stack.governedForwarder, {
       slackActionApp,
+      responseBudget,
       onHeaderMismatch: (rejection) => {
         auditWriter.pushImmediate(buildHeaderMismatchAuditRecord(rejection, config.environment))
       },
@@ -1248,7 +1256,7 @@ async function startCommand(configPath: string, options: StartOptions): Promise<
   warnIfDashboardOpenMode(config)
   warnIfDashboardSecretLiteral(config, { configPath, interpolatedPaths })
   warnIfBudgetWindowExceedsRetention(config)
-  warnIfHeapSmallForBodies(config)
+  warnIfHeapSmall(config)
   const channelCount = config.approval.channels.length
   console.error(
     `Approvals: timeout ${config.approval.timeout}, default on timeout: ${config.approval.default_on_timeout}, ${String(channelCount)} channel${channelCount !== 1 ? 's' : ''} configured`,
@@ -3002,6 +3010,11 @@ async function baselineAcceptCommand(tool: string, opts: BaselineAcceptOptions):
         throw new StartupError(
           `Error: "${tool}" is listed more than once by ${door}; Helio cannot accept an ambiguous ` +
             'definition, fix the upstream',
+        )
+      case 'baseline_limit':
+        throw new StartupError(
+          `Error: the current definition of "${tool}" does not fit the 4 MiB of definitions Helio ` +
+            `baselines per upstream; shorten it on ${door}`,
         )
       case 'api_error':
         throw new StartupError(

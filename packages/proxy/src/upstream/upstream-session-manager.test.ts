@@ -88,7 +88,7 @@ function neverClosingStream(): ReadableStream<Uint8Array> {
 
 /**
  * A stream that delivers more than MAX_SSE_SCAN_BYTES (256 KiB) of SSE
- * comment lines — a leading `:` is valid SSE syntax that `parseSseChunk`
+ * comment lines — a leading `:` is valid SSE syntax that `SseReader`
  * ignores — so it never produces a matching envelope. Only the byte cap can
  * end the scan.
  */

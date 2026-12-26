@@ -52,6 +52,24 @@ export function parseByteSize(size: string): number {
   return bytes
 }
 
+const MIN_MESSAGE_BYTES = 64 * 1_024
+const MAX_MESSAGE_BYTES = 64 * 1_024 * 1_024
+
+// The limit on one message in either direction. One check for both the grammar
+// and the range, so a bad value is always exactly one issue at its path and
+// never an exception out of validation.
+const messageSizeSchema = z.string().superRefine((value, ctx) => {
+  const bytes = byteSizeOf(value)
+  if (bytes === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'Size must be a whole number followed by kb or mb (e.g. "512kb", "4mb")',
+    })
+  } else if (bytes < MIN_MESSAGE_BYTES || bytes > MAX_MESSAGE_BYTES) {
+    ctx.addIssue({ code: 'custom', message: 'Size must be between 64kb and 64mb' })
+  }
+})
+
 // ---------------------------------------------------------------------------
 // Upstream
 // ---------------------------------------------------------------------------
@@ -100,6 +118,12 @@ const upstreamObjectSchema = z
     args: z.array(z.string()).optional(),
     connect_timeout: durationSchema.default('10s'),
     request_timeout: durationSchema.default('30s'),
+    /**
+     * Largest answer accepted from this upstream, after decompression. It also
+     * sets how many answer bytes Helio holds at once (see
+     * `upstream/response-budget.ts`), so raising it raises the heap Helio needs.
+     */
+    max_response: messageSizeSchema.default('8mb'),
     forward_headers: z.array(z.string().min(1)).default([]),
     headers: z.record(z.string(), z.string()).default({}),
     env: z.record(z.string(), z.string()).optional(),
@@ -254,23 +278,6 @@ export const upstreamsListSchema = z
 // Listen
 // ---------------------------------------------------------------------------
 
-const MIN_MAX_BODY_BYTES = 64 * 1_024
-const MAX_MAX_BODY_BYTES = 64 * 1_024 * 1_024
-
-// One check for both the grammar and the range, so a bad value is always
-// exactly one issue at this path and never an exception out of validation.
-const maxBodySchema = z.string().superRefine((value, ctx) => {
-  const bytes = byteSizeOf(value)
-  if (bytes === undefined) {
-    ctx.addIssue({
-      code: 'custom',
-      message: 'Size must be a whole number followed by kb or mb (e.g. "512kb", "4mb")',
-    })
-  } else if (bytes < MIN_MAX_BODY_BYTES || bytes > MAX_MAX_BODY_BYTES) {
-    ctx.addIssue({ code: 'custom', message: 'Size must be between 64kb and 64mb' })
-  }
-})
-
 const listenSchema = z
   .object({
     port: z.number().int().min(1).max(65535).default(3000),
@@ -290,7 +297,7 @@ const listenSchema = z
      * body bytes the main port holds at once (see `transport/body-gate.ts`),
      * so raising it raises the heap Helio needs.
      */
-    max_body: maxBodySchema.default('4mb'),
+    max_body: messageSizeSchema.default('4mb'),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -1646,3 +1653,9 @@ export type BudgetConfig = z.infer<typeof budgetSchema>
 
 /** The `budgets` section of the config. */
 export type BudgetsConfig = readonly BudgetConfig[]
+
+/** The largest `max_response` of any configured upstream, in bytes. */
+export function largestMaxResponse(config: HelioConfig): number {
+  const upstreams = isNamedConfig(config) ? config.upstreams : [config.upstream]
+  return Math.max(...upstreams.map((upstream) => parseByteSize(upstream.max_response)))
+}

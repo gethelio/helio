@@ -6,10 +6,11 @@ import { createStreamableHttpRoute } from './transport/streamable-http.js'
 import { createSseRoute } from './transport/sse.js'
 import { BodyBudget, createBodyGate, plainRefusal } from './transport/body-gate.js'
 import { compileSessionIdentity } from './mcp/session-resolver.js'
-import { isNamedConfig, parseByteSize } from './config/index.js'
+import { isNamedConfig, largestMaxResponse, parseByteSize } from './config/index.js'
 import type { HelioConfig, NamedHelioConfig } from './config/index.js'
 import { INVALID_REQUEST, makeJsonRpcErrorWithoutId } from './mcp/types.js'
 import type { HeaderMismatchRejection, McpForwarder } from './mcp/types.js'
+import { ResponseBudget } from './upstream/response-budget.js'
 
 /** Handle returned by `startServer` for lifecycle management. */
 export interface ServerHandle {
@@ -135,18 +136,32 @@ export interface CreateAppOptions {
    * library-embedding posture `missing_tool_name` also takes).
    */
   onHeaderMismatch?: (rejection: HeaderMismatchRejection) => void
+  /**
+   * Answer bytes in flight. Pass the budget the upstream forwarders were
+   * built with, so that every answer is counted once and in one place.
+   * Default: one sized from the config, for the doors alone.
+   */
+  responseBudget?: ResponseBudget
 }
 
 /** The Slack callback carries the whole message it was clicked on. */
 const SLACK_MAX_BODY_BYTES = 1_024 * 1_024
 
-/** The size limit of the MCP doors and the one budget every main-port route shares. */
-function mainPortBodies(config: HelioConfig): {
+/** The size limit of the MCP doors and the budgets every main-port route shares. */
+function mainPortBudgets(
+  config: HelioConfig,
+  responseBudget: ResponseBudget | undefined,
+): {
   readonly maxBodyBytes: number
   readonly bodyBudget: BodyBudget
+  readonly responseBudget: ResponseBudget
 } {
   const maxBodyBytes = parseByteSize(config.listen.max_body)
-  return { maxBodyBytes, bodyBudget: BodyBudget.forMaxBody(maxBodyBytes) }
+  return {
+    maxBodyBytes,
+    bodyBudget: BodyBudget.forMaxBody(maxBodyBytes),
+    responseBudget: responseBudget ?? ResponseBudget.forMaxResponse(largestMaxResponse(config)),
+  }
 }
 
 function mountSlackActions(app: Hono, slackActionApp: Hono, budget: BodyBudget): void {
@@ -187,7 +202,7 @@ export function createApp(
   const app = new Hono()
   const forwardHeadersAllowlist = config.upstream.forward_headers
   const allowedOrigins = config.listen.allowed_origins
-  const bodies = mainPortBodies(config)
+  const budgets = mainPortBudgets(config, options?.responseBudget)
   // Compiled once at startup, like the listener itself — the session section
   // is restart-required at the reload boundary (issue #218).
   const session = compileSessionIdentity(config.session)
@@ -201,7 +216,7 @@ export function createApp(
     createStreamableHttpRoute(forwarder, {
       forwardHeadersAllowlist,
       allowedOrigins,
-      ...bodies,
+      ...budgets,
       session,
       onHeaderMismatch: options?.onHeaderMismatch,
     }),
@@ -210,12 +225,12 @@ export function createApp(
   // MCP SSE transport (for older clients)
   app.route(
     '/sse',
-    createSseRoute(forwarder, { forwardHeadersAllowlist, allowedOrigins, ...bodies, session }),
+    createSseRoute(forwarder, { forwardHeadersAllowlist, allowedOrigins, ...budgets, session }),
   )
 
   // Slack interactive action handler
   if (options?.slackActionApp) {
-    mountSlackActions(app, options.slackActionApp, bodies.bodyBudget)
+    mountSlackActions(app, options.slackActionApp, budgets.bodyBudget)
   }
 
   return app
@@ -243,6 +258,8 @@ export interface CreateMultiAppOptions {
    * to config — absent means the hardcoded 1024.
    */
   sse?: { readonly maxConcurrentSessions?: number }
+  /** Answer bytes in flight, shared by every door. See {@link CreateAppOptions}. */
+  responseBudget?: ResponseBudget
 }
 
 /**
@@ -293,7 +310,7 @@ export function createMultiApp(
 
   const app = new Hono()
   const allowedOrigins = config.listen.allowed_origins
-  const bodies = mainPortBodies(config)
+  const budgets = mainPortBudgets(config, options?.responseBudget)
   // Compiled ONCE and shared by every door — the session section is global
   // (one listener, one identity posture) and restart-required at the reload
   // boundary (issue #218).
@@ -308,7 +325,7 @@ export function createMultiApp(
       createStreamableHttpRoute(forwarder, {
         forwardHeadersAllowlist: entry.forward_headers,
         allowedOrigins,
-        ...bodies,
+        ...budgets,
         session,
         routeLabel: `/mcp/${name}`,
         onHeaderMismatch: options?.onHeaderMismatch
@@ -321,7 +338,7 @@ export function createMultiApp(
       createSseRoute(forwarder, {
         forwardHeadersAllowlist: entry.forward_headers,
         allowedOrigins,
-        ...bodies,
+        ...budgets,
         session,
         routeLabel: `/sse/${name}`,
         maxConcurrentSessions: options?.sse?.maxConcurrentSessions,
@@ -330,7 +347,7 @@ export function createMultiApp(
   }
 
   if (options?.slackActionApp) {
-    mountSlackActions(app, options.slackActionApp, bodies.bodyBudget)
+    mountSlackActions(app, options.slackActionApp, budgets.bodyBudget)
   }
 
   // Registered AFTER every mount — a catch-all registered first would shadow

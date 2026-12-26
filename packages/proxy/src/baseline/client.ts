@@ -37,6 +37,7 @@ export type BaselineAcceptRefusalCode =
   | 'door_not_primed'
   | 'not_drifted'
   | 'ambiguous_definition'
+  | 'baseline_limit'
 
 const REFUSAL_CODES: ReadonlySet<string> = new Set<BaselineAcceptRefusalCode>([
   'baseline_accept_requires_secret',
@@ -45,6 +46,7 @@ const REFUSAL_CODES: ReadonlySet<string> = new Set<BaselineAcceptRefusalCode>([
   'door_not_primed',
   'not_drifted',
   'ambiguous_definition',
+  'baseline_limit',
 ])
 
 export type BaselineAcceptFetchResult =

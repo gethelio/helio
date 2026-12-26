@@ -1,8 +1,9 @@
-import { describe, it, expect, afterEach, vi } from 'vitest'
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { StdioForwarder } from './stdio-wrapper.js'
+import { ResponseBudget, ResponseLease } from '../upstream/response-budget.js'
 import type { McpRequest } from '../mcp/types.js'
 
 // ---------------------------------------------------------------------------
@@ -483,4 +484,184 @@ describe('StdioForwarder.start(signal)', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   }, 10_000)
+})
+
+// ---------------------------------------------------------------------------
+// The response limit
+// ---------------------------------------------------------------------------
+
+/**
+ * Writes `params.write` to stdout, a chunk at a time with a pause between
+ * them. `$ID` stands for the request's id and `$PID` for the child's.
+ */
+const SCRIPTED_CHILD = `
+  const rl = require('readline').createInterface({ input: process.stdin });
+  rl.on('line', async (line) => {
+    const req = JSON.parse(line);
+    for (const text of req.params.write) {
+      const [piece, times] = Array.isArray(text) ? text : [text, 1];
+      const out = piece.replaceAll('$ID', JSON.stringify(req.id)).replaceAll('$PID', process.pid);
+      await new Promise((resolve) => process.stdout.write(out.repeat(times), resolve));
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+  });
+`
+
+describe('StdioForwarder response limit', () => {
+  const LIMIT = 200_000
+  const OPEN = '{"jsonrpc":"2.0","id":$ID,"result":"'
+  const SMALL = '{"jsonrpc":"2.0","id":$ID,"result":"$PID"}\n'
+  let forwarder: StdioForwarder
+  let budget: ResponseBudget
+  let logged: string[]
+
+  async function start(
+    options: { requestTimeoutMs?: number; largeShareBytes?: number } = {},
+  ): Promise<void> {
+    budget = new ResponseBudget({ largeShareBytes: options.largeShareBytes ?? 2 * LIMIT })
+    forwarder = new StdioForwarder({
+      command: process.execPath,
+      args: ['-e', SCRIPTED_CHILD],
+      requestTimeoutMs: options.requestTimeoutMs ?? 4_000,
+      maxResponseBytes: LIMIT,
+      responseBudget: budget,
+    })
+    await forwarder.start()
+  }
+
+  const call = async (
+    id: number | string,
+    write: ReadonlyArray<string | readonly [string, number]>,
+    lease?: ResponseLease,
+  ): Promise<unknown> => {
+    const request: McpRequest = { jsonrpc: '2.0', id, method: 'x', params: { write } }
+    if (lease) request.responseLease = lease
+    const { response } = await forwarder.forward(request)
+    return (response.body as { result: unknown }).result
+  }
+
+  beforeEach(() => {
+    logged = []
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(' '))
+    })
+  })
+
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    await forwarder.close()
+  })
+
+  it('passes a line of exactly the limit', async () => {
+    await start()
+    const frame = OPEN.replace('$ID', '1').length + '"}'.length
+    const result = await call(1, [OPEN, ['a', LIMIT - frame], '"}\r\n'])
+    expect(result).toHaveLength(LIMIT - frame)
+  })
+
+  it('fails the call whose line is one byte over, and the same child answers the next', async () => {
+    await start()
+    const pid = await call(1, [SMALL])
+    const frame = OPEN.replace('$ID', '2').length + '"}'.length
+    await expect(call(2, [OPEN, ['a', LIMIT - frame + 1], '"}\n'])).rejects.toMatchObject({
+      failureClass: 'upstream_response_too_large',
+      limitBytes: LIMIT,
+    })
+    expect(await call(3, [SMALL])).toBe(pid)
+    expect(budget.inFlight).toBe(0)
+  })
+
+  it('fails the call before its line ends when the id comes first', async () => {
+    await start()
+    // The line is never finished, so only its start can name the call.
+    await expect(call('a-1', [OPEN, ['a', LIMIT * 2]])).rejects.toMatchObject({
+      failureClass: 'upstream_response_too_large',
+    })
+  })
+
+  it('finds an id that comes last', async () => {
+    await start()
+    await expect(
+      call(1, ['{"jsonrpc":"2.0","result":"', ['a', LIMIT * 2], '","id":$ID}\n']),
+    ).rejects.toMatchObject({ failureClass: 'upstream_response_too_large' })
+    expect(logged).toEqual([])
+  })
+
+  it('lets the call time out, and says so once, when the id is at neither end', async () => {
+    await start({ requestTimeoutMs: 700 })
+    const middle = [
+      '{"result":["',
+      ['a', LIMIT],
+      '"],"id":$ID,"x":"',
+      ['b', LIMIT],
+      '"}\n',
+    ] as const
+    await expect(call(1, middle)).rejects.toThrow('timed out')
+    await expect(call(2, middle)).rejects.toThrow('timed out')
+    expect(logged).toHaveLength(1)
+    expect(logged[0]).toContain(`over the ${String(LIMIT)}-byte limit`)
+    expect(await call(3, [SMALL])).toMatch(/^\d+$/)
+  })
+
+  it('survives an over-long line whose id is not valid JSON', async () => {
+    await start({ requestTimeoutMs: 700 })
+    await expect(
+      call(1, ['{"jsonrpc":"2.0","id":007,"result":"', ['a', LIMIT * 2], '"}\n']),
+    ).rejects.toThrow('timed out')
+    await expect(
+      call(2, ['{"jsonrpc":"2.0","result":"', ['a', LIMIT * 2], '","id":"\\q"}\n']),
+    ).rejects.toThrow('timed out')
+    expect(await call(3, [SMALL])).toMatch(/^\d+$/)
+  })
+
+  it('does not let the end of a dropped line fail a later call that reuses its id', async () => {
+    await start()
+    const dropped = call(1, [OPEN, ['a', LIMIT * 2], ['a', 10], ['a', 10], '","id":$ID}\n'])
+    await expect(dropped).rejects.toMatchObject({ failureClass: 'upstream_response_too_large' })
+    // Sent while the dropped line is still arriving.
+    expect(await call(1, ['', '', '', '', '', SMALL])).toMatch(/^\d+$/)
+  })
+
+  it('hands the held bytes to the call, and holds nothing for one without a lease', async () => {
+    await start()
+    const lease = budget.lease()
+    await call(1, [OPEN, ['a', 100_000], '"}\n'], lease)
+    expect(budget.inFlight).toBeGreaterThan(100_000)
+    lease.release()
+    await call(2, [OPEN, ['a', 100_000], '"}\n'])
+    expect(budget.inFlight).toBe(0)
+  })
+
+  it('waits for room, then reads everything that arrived meanwhile, in order', async () => {
+    await start({ largeShareBytes: LIMIT })
+    const other = budget.lease()
+    await other.hold(LIMIT, LIMIT)
+    const answered: number[] = []
+    const large = call(1, [OPEN, ['a', 100_000], '"}\n']).then(() => answered.push(1))
+    await vi.waitFor(() => {
+      expect(budget.waiting).toBe(1)
+    })
+    const rest = [2, 3, 4].map((id) => call(id, [SMALL]).then(() => answered.push(id)))
+    await new Promise((resolve) => setTimeout(resolve, 200))
+    expect(answered).toEqual([])
+    // The child writes nothing after this: releasing is all that wakes the reader.
+    other.release()
+    await Promise.all([large, ...rest])
+    expect(answered).toEqual([1, 2, 3, 4])
+  })
+
+  it('goes on with the lines behind one that failed to be handled', async () => {
+    await start({ requestTimeoutMs: 700 })
+    class Broken extends ResponseLease {
+      override adopt(): void {
+        throw new Error('broken lease')
+      }
+    }
+    const first = call(1, [], new Broken(budget))
+    const failed = expect(first).rejects.toThrow('timed out')
+    // Both answers arrive in one chunk; handling the first one throws.
+    expect(await call(2, ['{"jsonrpc":"2.0","id":1,"result":"x"}\n' + SMALL])).toMatch(/^\d+$/)
+    await failed
+    expect(logged.join('\n')).toContain('broken lease')
+  })
 })

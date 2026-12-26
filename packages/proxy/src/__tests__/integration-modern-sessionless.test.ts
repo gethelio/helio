@@ -74,6 +74,7 @@ describe('modern sessionless client against a modern-only upstream', () => {
         url: `http://127.0.0.1:${String(upstream.port)}/mcp`,
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
       },
     })
     const built = await createForwarderFromConfig(config)

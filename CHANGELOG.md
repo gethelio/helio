@@ -19,6 +19,45 @@ Maintainer notes:
 
 ## [Unreleased]
 
+### Security
+
+- **Upstream answers and the state that calls leave behind are limited.** In every
+  release up to 0.17.0 a large or compressed answer, clients that do not read,
+  many session ids, or a long list of tools could exhaust the proxy's memory and
+  end the process, which stops governance on every port. A long enough list of
+  tools ended it again at every restart. The session ids needed no credentials.
+  - An answer over the new `upstream.max_response` is discarded (default `8mb`,
+    from `64kb` to `64mb`, per upstream, needs a restart). The agent is told that
+    the call was made: `failure_class: upstream_response_too_large`,
+    `forwarded: true`, `retry_allowed: false`. The call keeps its audit record,
+    and what it charged stays charged.
+  - The answer bytes held at once are bounded. An answer that does not fit waits.
+    A client that stops reading is disconnected, but only while others wait.
+  - Rate limits, spend limits and budgets each track 10,000 keys for every 512 MiB
+    of heap. Past that a call that needs a new key is refused and says why. No
+    tracked key is dropped, so no spent limit is given back.
+  - Session state is limited to 8 MiB in all and 2 MiB per session. A full session
+    gets `507` from `POST /evidence` and `POST /context`; when all are full the one
+    unused for longest is dropped, and rules that need what it held deny.
+  - Tool baselines are limited to 10,000 tools and 4 MiB of definitions per
+    upstream. Past that, calls to a tool without a baseline are handled as drift.
+  - On the adapter API, pending evaluations hold 8 MiB (was 64 MiB), tool
+    definitions 4 MiB over all origins, distinct senders follow the heap (was
+    50,000), and the latest 50,000 finished evaluations are remembered.
+- **An answer nested too deeply to relay leaves an audit record.** The tool had
+  run, the client got a bare `500`, and the trail had nothing.
+
+### Changed
+
+- **Helio needs a heap of 640 MiB or more** at the default limits (was 512 MiB),
+  and a container of at least 2 GiB (was 1.5 GiB). It warns at startup when the
+  heap is too small, and starts either way. In a small container, set
+  `NODE_OPTIONS=--max-old-space-size=640`.
+- The audit trail stores a response over 256 KiB without its large fields and
+  marks the record in `evidence_chain.upstream_response_truncated`. The client
+  still gets the answer whole.
+- A drift record stores a changed value over 4 KiB as its size and digest.
+
 ## [0.17.0] - 2026-12-25
 
 ### Security

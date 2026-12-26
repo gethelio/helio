@@ -6,7 +6,10 @@ import {
 import { mergeUpstreamHeaders, UPSTREAM_POST_ACCEPT } from './merge-headers.js'
 import { helioLogTag } from '../util/log-label.js'
 import { describeUnreachableUpstream } from './connection-error.js'
-import { parseSseChunk, readSseJsonRpcResponse } from './sse-parse.js'
+import { SseReader, readSseJsonRpcResponse } from './sse-parse.js'
+import { readBounded } from './bounded-reader.js'
+import type { BoundedReadOptions } from './bounded-reader.js'
+import { DEFAULT_MAX_RESPONSE_BYTES, ResponseBudget } from './response-budget.js'
 /**
  * Throttle on era re-probing, armed by a probe failure and by both
  * falsified-era clears (relay falsification and the internal initialize
@@ -71,6 +74,10 @@ export interface UpstreamSessionManagerOptions {
   url: string
   staticHeaders: Record<string, string>
   requestTimeoutMs?: number
+  /** Largest accepted answer, in bytes after decompression. Default: 8 MiB. */
+  maxResponseBytes?: number
+  /** Answer bytes in flight, shared with the relayed traffic. Default: its own. */
+  responseBudget?: ResponseBudget
   protocolVersion?: UpstreamProtocolVersionPin
   /**
    * The operator-chosen upstream entry name (issue #295): tags the era
@@ -138,6 +145,8 @@ export class UpstreamSessionManager {
   private readonly url: string
   private readonly staticHeaders: Record<string, string>
   private readonly requestTimeoutMs: number
+  private readonly maxResponseBytes: number
+  private readonly responseBudget: ResponseBudget
   private readonly pin: UpstreamProtocolVersionPin
   private internal: UpstreamSession | undefined
   private era: UpstreamEra | undefined
@@ -151,6 +160,9 @@ export class UpstreamSessionManager {
     this.url = options.url
     this.staticHeaders = options.staticHeaders
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
+    this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
+    this.responseBudget =
+      options.responseBudget ?? ResponseBudget.forMaxResponse(this.maxResponseBytes)
     this.pin = options.protocolVersion ?? 'auto'
     this.logTag = helioLogTag(options.upstreamName)
   }
@@ -496,7 +508,7 @@ export class UpstreamSessionManager {
       }
     }
 
-    const raw = await res.text()
+    const raw = await this.readOwn((options) => readBounded(res, options))
     if (!raw.trim()) return { kind: 'unparseable' }
     let parsed: unknown
     try {
@@ -598,11 +610,13 @@ export class UpstreamSessionManager {
   ): Promise<Record<string, unknown>> {
     const contentType = res.headers.get('content-type') ?? ''
     if (contentType.includes('text/event-stream')) {
-      const payload = await readSseJsonRpcResponse(res, requestId)
+      const payload = await this.readOwn((options) =>
+        readSseJsonRpcResponse(res, requestId, options),
+      )
       return payload as unknown as Record<string, unknown>
     }
 
-    const raw = await res.text()
+    const raw = await this.readOwn((options) => readBounded(res, options))
     if (!raw.trim()) {
       throw new Error(`upstream ${step} returned an empty body`)
     }
@@ -641,7 +655,7 @@ export class UpstreamSessionManager {
       }
     }
 
-    const raw = await res.text()
+    const raw = await this.readOwn((options) => readBounded(res, options))
     if (!raw.trim()) return undefined
     let parsed: unknown
     try {
@@ -651,6 +665,20 @@ export class UpstreamSessionManager {
     }
     if (typeof parsed !== 'object' || parsed === null) return undefined
     return extractJsonRpcErrorMessage(parsed as Record<string, unknown>)
+  }
+
+  /** Read an answer to one of Helio's own requests, under the limit every answer has. */
+  private async readOwn<T>(read: (options: BoundedReadOptions) => Promise<T>): Promise<T> {
+    const lease = this.responseBudget.lease()
+    try {
+      return await read({
+        maxBytes: this.maxResponseBytes,
+        lease,
+        signal: AbortSignal.timeout(this.requestTimeoutMs),
+      })
+    } finally {
+      lease.release()
+    }
   }
 
   /**
@@ -664,23 +692,25 @@ export class UpstreamSessionManager {
     select: (payload: Record<string, unknown>) => T | undefined,
   ): Promise<SseScanResult<T>> {
     const reader = body.getReader()
-    const decoder = new TextDecoder()
-    let state = { event: '', data: '', remainder: '' }
+    const events = new SseReader(MAX_SSE_SCAN_BYTES)
     let found: T | undefined
     let scannedBytes = 0
     const deadline = Date.now() + this.requestTimeoutMs
 
-    const onEvent = (event: string, data: string): void => {
-      if (found !== undefined) return
-      if (event && event !== 'message') return
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(data)
-      } catch {
-        return
+    const scan = (chunk: Uint8Array): void => {
+      for (const part of events.push(chunk)) {
+        if (part.kind !== 'event') continue
+        if (part.event && part.event !== 'message') continue
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(part.data.toString())
+        } catch {
+          continue
+        }
+        if (typeof parsed !== 'object' || parsed === null) continue
+        found = select(parsed as Record<string, unknown>)
+        if (found !== undefined) return
       }
-      if (typeof parsed !== 'object' || parsed === null) return
-      found = select(parsed as Record<string, unknown>)
     }
 
     for (;;) {
@@ -703,19 +733,13 @@ export class UpstreamSessionManager {
           await reader.cancel().catch(() => undefined)
           return { outcome: 'too-large' }
         }
-        state = parseSseChunk(decoder.decode(value, { stream: true }), state, onEvent)
+        scan(value)
         if (found !== undefined) {
           await reader.cancel().catch(() => undefined)
           return { outcome: 'found', value: found }
         }
       }
-      if (done) {
-        const tail = decoder.decode()
-        if (tail) {
-          state = parseSseChunk(tail, state, onEvent)
-        }
-        return found !== undefined ? { outcome: 'found', value: found } : { outcome: 'closed' }
-      }
+      if (done) return { outcome: 'closed' }
     }
   }
 }

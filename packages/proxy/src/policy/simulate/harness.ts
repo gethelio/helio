@@ -10,6 +10,7 @@
 // (policy_decision, block_reason, dry_run, ticket).
 // ---------------------------------------------------------------------------
 
+import { requiredToolsOf } from '../../evidence/grounding.js'
 import type { AuditStore } from '../../audit/store.js'
 import type {
   AuditRecord,
@@ -340,13 +341,16 @@ class ReplayRun {
       ((): void => {
         this.suppressed += 1
       })
-    this.evidenceStore = new EvidenceStore({ now, cleanupIntervalMs: 0 })
-    this.candidateRate = new RateLimiter({ now, cleanupIntervalMs: 0 })
-    this.candidateSpend = new SpendLimiter({ now, cleanupIntervalMs: 0 })
+    // The live bounds apply to the replay too; their operator lines do not.
+    const bounded = { now, cleanupIntervalMs: 0, log: this.warn }
+    this.evidenceStore = new EvidenceStore(bounded)
+    this.evidenceStore.setRequiredTools(requiredToolsOf(this.candidate.policy))
+    this.candidateRate = new RateLimiter(bounded)
+    this.candidateSpend = new SpendLimiter(bounded)
     const sources = [options.candidate.source, ...(options.sources ?? [])]
     this.historical = new HistoricalTracker(
-      new RateLimiter({ now, cleanupIntervalMs: 0 }),
-      new SpendLimiter({ now, cleanupIntervalMs: 0 }),
+      new RateLimiter(bounded),
+      new SpendLimiter(bounded),
       createLimitPin(sources),
     )
     // No ledger without its table: constructing one would create it.
@@ -362,8 +366,7 @@ class ReplayRun {
       : undefined
     this.engine = new BudgetEngine({
       budgets: this.candidate.budgets,
-      now,
-      cleanupIntervalMs: 0,
+      ...bounded,
       ...(this.ledger ? { ledger: this.ledger } : {}),
     })
   }

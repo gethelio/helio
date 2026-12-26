@@ -470,6 +470,25 @@ When the limit is hit, the denied call returns structured self-repair feedback. 
 
 `reset_at` (ISO 8601) is when the oldest call ages out of the sliding window, freeing the next slot.
 
+### When a limit cannot track another key
+
+Callers choose their session ids, so Helio bounds how many it tracks: 10,000 keys
+for every 512 MiB of heap, counted separately for rate limits, spend limits and
+budget pots. A 640 MiB heap tracks 12,500 of each.
+
+At that bound a call that needs a **new** key is refused, since a call that cannot
+be counted cannot be limited. Keys already tracked go on as before, and none is
+ever dropped to make room, because that would hand a caller back a limit it had
+spent. The refusal is the ordinary one (`rate_limited`, `spend_limited` or
+`budget_exceeded`) with `retry_allowed: true`, a `suggestion` that names the cause,
+and `reason: "capacity"` in the audit record's `evidence_chain`. It raises no
+break-glass ticket. Helio logs it at most once every 10 seconds, with a count.
+
+Room returns when a key's window passes. A caller without credentials can fill the
+table and so keep new sessions out for that long: keep the agent edge on loopback
+or a private network, prefer short windows on `key: session`, and give Helio a
+larger heap if you serve that many sessions.
+
 ## Spend Limits
 
 Spend limits track cumulative monetary amounts extracted from tool call arguments. Configure them with `limits.max_spend`:
@@ -614,7 +633,7 @@ A denial returns structured feedback with `reason: budget_exceeded` and a `budge
 }
 ```
 
-`rule`/`rule_index` name the matched policy rule when one matched — a budget denial can shadow an `allow` rule, since budgets gate after the decision. `retry_allowed` is `true` only when every breached budget has a duration window (session pots never replenish, so retrying cannot help). `reset_at` is `null` for session windows; an invalid-amount failure carries `reason: "invalid_amount"` inside its block with `attempted_amount: null`. On the MCP door the reset field is ISO-8601 `reset_at`; the sideband's `limits.budgets` blocks and `GET /api/budgets` use epoch `reset_at_ms` instead — a deliberate per-surface idiom (each door keeps its existing reset-field convention), not drift.
+`rule`/`rule_index` name the matched policy rule when one matched — a budget denial can shadow an `allow` rule, since budgets gate after the decision. `retry_allowed` is `true` only when every breached budget has a duration window (session pots never replenish, so retrying cannot help). `reset_at` is `null` for session windows; an invalid-amount failure carries `reason: "invalid_amount"` inside its block with `attempted_amount: null`. A budget that [cannot track another pot](#when-a-limit-cannot-track-another-key) carries `reason: "capacity"` and is retryable whatever its window. On the MCP door the reset field is ISO-8601 `reset_at`; the sideband's `limits.budgets` blocks and `GET /api/budgets` use epoch `reset_at_ms` instead — a deliberate per-surface idiom (each door keeps its existing reset-field convention), not drift.
 
 ### Break-glass overages
 
@@ -669,6 +688,23 @@ Rules using `evidence.requires` or `requires` are session-bound. If no [session 
 SDK evidence keys are validated against policy: `POST /evidence` accepts keys that appear in at least one rule's `evidence.requires` list. If an SDK client sends an unknown key, the sideband returns `400` with `code: "evidence_key_not_in_policy_allowlist"` plus a capped preview of configured keys so operators can quickly align policy and SDK call sites. Whitespace-only `session_id` values are rejected with `400` on the evidence and context routes: the governance doors treat a trim-empty id as no identity, so such a write could never be read back.
 
 **The SDK correlation contract:** the Python SDK's `session_id` is the canonical correlation key. Give the SDK an explicit `session_id` and send the same value as the `x-helio-session-id` header on every MCP request — the default [session identity](./configuration.md#session) chain resolves it with zero extra configuration. The SDK's auto-generated UUID default cannot satisfy gates on its own, because the proxy never sees it on the MCP side.
+
+### How much session state Helio keeps
+
+Evidence, context and the record of which tools a session called are kept in
+memory, up to 8 MiB for all sessions and 2 MiB for one, counted as JSON text plus a
+fixed cost per entry.
+
+- **One session is full:** `POST /evidence` and `POST /context` answer `507` with
+  `{ "error": "session_state_full" }`. Expired evidence is cleared first, and
+  replacing a key gives back what it held.
+- **All sessions together are full:** the session unused for longest is dropped
+  whole. What it held reads as missing, so a rule that needs it denies until the
+  evidence is written, or the tool called, again. Helio logs that at most once every
+  10 seconds, with a count.
+- **Tool names:** at most 1,000 per session are recorded. A name that some rule
+  `requires` is always recorded, so using many tools can never push a prerequisite
+  out. A rule added by a reload may need its prerequisite to be called again.
 
 ## Dependency Chains
 
@@ -1147,7 +1183,7 @@ With `block` (the default), a call to a drifted tool is denied with structured s
 }
 ```
 
-`rule` and `rule_index` are `null` because drift gating is a pipeline guard, not a policy rule. `drifted_aspects` names each part of the definition that changed: `annotations`, `inputSchema`, `outputSchema`, `description`, `title`, `duplicate` (repeated tool name), or `other` (non-standard fields).
+`rule` and `rule_index` are `null` because drift gating is a pipeline guard, not a policy rule. `drifted_aspects` names each part of the definition that changed: `annotations`, `inputSchema`, `outputSchema`, `description`, `title`, `duplicate` (repeated tool name), `other` (non-standard fields), or `no_baseline` (see [How many tools are baselined](#how-many-tools-are-baselined)).
 
 Policy rules always see the baseline annotations for non-drifted tools.
 Reverting the upstream definition to its baseline clears the drift state
@@ -1167,6 +1203,21 @@ bind to the malicious duplicate.
 
 This closes the MCP "rug-pull" class of attack, where a tool definition
 changes _after_ review so a one-time approval gives no lasting protection.
+
+### How many tools are baselined
+
+Helio keeps baselines for 10,000 tools and 4 MiB of definitions per upstream. Tools
+it knows are always kept and compared. A tool that appears past that limit gets no
+baseline, so a change to it could not be seen. From then on every call to a tool
+without a baseline on that upstream is handled as drift under `on_tool_drift`, with
+the aspect `no_baseline`: denied under `block`, held under `require_approval`, and
+recorded under `log`. Otherwise an upstream could list its way past drift detection.
+
+At startup the stored baselines seen first are loaded, up to the same limit. If some
+were left out, Helio says so and baselines nothing new on that upstream, because an
+unknown tool may be one that changed. To start over, stop Helio and delete that
+upstream's rows from the [`tool_baselines` table](./audit.md#tool-baselines-table);
+every tool is then baselined as it is at the next start.
 
 ### Baselines across restarts
 
@@ -1197,7 +1248,8 @@ definition (keeping its first-seen instant, recording who accepted it and
 when), drops the drift state, writes a
 [`baseline_accepted` audit record](./audit.md#tool-definition-drift-records)
 and lifts the block at once, no restart. A tool the upstream lists more than
-once is never accepted (`ambiguous_definition`): fix the upstream first.
+once is never accepted (`ambiguous_definition`): fix the upstream first. Nor is a
+definition that would not fit the 4 MiB (`baseline_limit`).
 
 To see what a door holds, run `helio baseline list` (add `--upstream <name>`
 to narrow a config with named upstreams to one door; without it every door

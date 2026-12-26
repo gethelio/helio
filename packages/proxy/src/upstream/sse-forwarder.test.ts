@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from 'vitest'
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
 import { Hono } from 'hono'
 import { serve } from '@hono/node-server'
 import type { ServerType } from '@hono/node-server'
@@ -6,6 +6,8 @@ import { createServer } from 'node:http'
 import type { ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { SseUpstreamForwarder } from './sse-forwarder.js'
+import { ResponseBudget } from './response-budget.js'
+import type { ResponseLease } from './response-budget.js'
 import type { McpRequest } from '../mcp/types.js'
 
 // ---------------------------------------------------------------------------
@@ -809,4 +811,139 @@ describe('SseUpstreamForwarder.connect before the endpoint event', () => {
       await stand.close()
     }
   }, 5_000)
+})
+
+// ---------------------------------------------------------------------------
+// The response limit
+// ---------------------------------------------------------------------------
+
+describe('SseUpstreamForwarder response limit', () => {
+  const LIMIT = 100_000
+  let server: ReturnType<typeof createServer>
+  let stream: ServerResponse
+  let postsClosed: number
+  let forwarder: SseUpstreamForwarder
+  let budget: ResponseBudget
+  let logged: string[]
+
+  beforeEach(() => {
+    logged = []
+    postsClosed = 0
+    vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      logged.push(args.map(String).join(' '))
+    })
+  })
+
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    await forwarder.close()
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  })
+
+  /** An upstream that writes `answer(id)` to the stream; POST bodies never end. */
+  async function start(
+    answer: (id: number) => string,
+    options: { requestTimeoutMs?: number; largeShareBytes?: number } = {},
+  ): Promise<void> {
+    server = createServer((req, res) => {
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write('event: endpoint\ndata: /messages\n\n')
+        stream = res
+        return
+      }
+      let raw = ''
+      req.on('data', (chunk: Buffer) => (raw += chunk.toString()))
+      req.on('end', () => {
+        const { id } = JSON.parse(raw) as { id?: number }
+        res.on('close', () => postsClosed++)
+        res.writeHead(202)
+        res.write('unread')
+        if (id !== undefined) stream.write(answer(id))
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    budget = new ResponseBudget({ largeShareBytes: options.largeShareBytes ?? 2 * LIMIT })
+    forwarder = new SseUpstreamForwarder({
+      url: `http://127.0.0.1:${String((server.address() as AddressInfo).port)}/`,
+      requestTimeoutMs: options.requestTimeoutMs ?? 4_000,
+      maxResponseBytes: LIMIT,
+      responseBudget: budget,
+    })
+    await forwarder.connect()
+  }
+
+  const event = (data: string): string => `event: message\ndata: ${data}\n\n`
+  const answerOf = (id: number, bytes: number): string => {
+    const open = `{"jsonrpc":"2.0","id":${String(id)},"result":"`
+    return `${open}${'a'.repeat(bytes - open.length - 2)}"}`
+  }
+  const call = (id: number, lease?: ResponseLease): Promise<unknown> =>
+    forwarder.forward({
+      jsonrpc: '2.0',
+      id,
+      method: 'x',
+      ...(lease && { responseLease: lease }),
+    })
+
+  it('passes exactly the limit, fails one byte more, and the stream goes on', async () => {
+    await start((id) => event(answerOf(id, id === 2 ? LIMIT + 1 : LIMIT)))
+    await call(1)
+    await expect(call(2)).rejects.toMatchObject({
+      failureClass: 'upstream_response_too_large',
+      limitBytes: LIMIT,
+    })
+    await call(3)
+    expect(budget.inFlight).toBe(0)
+  })
+
+  it('survives an over-long event whose id is not valid JSON', async () => {
+    await start(
+      (id) =>
+        id === 1
+          ? event(`{"jsonrpc":"2.0","id":007,"result":"${'a'.repeat(LIMIT)}"}`)
+          : event(answerOf(id, 100)),
+      { requestTimeoutMs: 400 },
+    )
+    await expect(call(1)).rejects.toThrow('timed out')
+    await call(2)
+    expect(logged).toHaveLength(1)
+    expect(logged[0]).toContain(`over the ${String(LIMIT)}-byte limit`)
+  })
+
+  it('waits for room, then reads what arrived meanwhile, in order', async () => {
+    await start((id) => event(answerOf(id, id === 1 ? 90_000 : 100)), { largeShareBytes: LIMIT })
+    const other = budget.lease()
+    await other.hold(LIMIT, LIMIT)
+    const answered: number[] = []
+    const calls = [call(1).then(() => answered.push(1))]
+    await vi.waitFor(() => {
+      expect(budget.waiting).toBe(1)
+    })
+    calls.push(...[2, 3].map((id) => call(id).then(() => answered.push(id))))
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(answered).toEqual([])
+    other.release()
+    await Promise.all(calls)
+    expect(answered).toEqual([1, 2, 3])
+  })
+
+  it('hands the held bytes to the call that brought a lease', async () => {
+    await start((id) => event(answerOf(id, 90_000)))
+    const lease = budget.lease()
+    await call(1, lease)
+    expect(budget.inFlight).toBe(90_000)
+    lease.release()
+    expect(budget.inFlight).toBe(0)
+  })
+
+  it('does not leave the body of a message POST unread', async () => {
+    await start((id) => event(answerOf(id, 100)))
+    await call(1)
+    await forwarder.forward({ jsonrpc: '2.0', method: 'notifications/x' })
+    await vi.waitFor(() => {
+      expect(postsClosed).toBe(2)
+    })
+  })
 })

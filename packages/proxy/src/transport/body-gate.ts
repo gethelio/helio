@@ -23,6 +23,13 @@ export const SMALL_BODY_BYTES = 64 * 1_024
 /** Bytes of small bodies in flight at once. */
 const SMALL_SHARE_BYTES = 2 * 1_024 * 1_024
 
+/**
+ * What a waiting call counts as at least. One held on an approval costs
+ * several KiB of heap however short its body is, so counting only the body
+ * would let tens of thousands of tiny ones wait at once.
+ */
+const MIN_COUNTED_BYTES = 1_024
+
 /** Large bodies in flight at once, counted in bodies of the maximum size. */
 const LARGE_SHARE_BODIES = 2
 
@@ -39,7 +46,8 @@ const REFUSAL_LOG_WINDOW_MS = 10_000
 export interface BodyLease {
   /**
    * Set how many bytes this request holds, moving it between the shares as
-   * its size asks. Returns false, and changes nothing, when they do not fit.
+   * its size asks. Fewer than 1 KiB count as 1 KiB. Returns false, and
+   * changes nothing, when they do not fit.
    */
   readonly resize: (bytes: number) => boolean
   /** Give every held byte back. Safe to call more than once. */
@@ -82,7 +90,8 @@ export class BodyBudget {
       heldLarge = large
     }
     return {
-      resize: (bytes) => {
+      resize: (size) => {
+        const bytes = Math.max(size, MIN_COUNTED_BYTES)
         if (bytes > SMALL_BODY_BYTES) {
           if (this.large - heldLarge + bytes > this.largeShareBytes) return false
           hold(0, bytes)
