@@ -19,13 +19,16 @@ Maintainer notes:
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-26
+
 ### Security
 
-- **Upstream answers and the state that calls leave behind are limited.** In every
-  release up to 0.17.0 a large or compressed answer, clients that do not read,
-  many session ids, or a long list of tools could exhaust the proxy's memory and
-  end the process, which stops governance on every port. A long enough list of
-  tools ended it again at every restart. The session ids needed no credentials.
+- **Upstream answers and the state that calls leave behind are limited**
+  (GHSA-2mfw-9vrc-9gwq). In every release up to 0.17.0 a large or compressed
+  answer, clients that do not read, many session ids, or a long list of tools
+  could exhaust the proxy's memory and end the process, which stops governance
+  on every port. A long enough list of tools ended it again at every restart.
+  The session ids needed no credentials.
   - An answer over the new `upstream.max_response` is discarded (default `8mb`,
     from `64kb` to `64mb`, per upstream, needs a restart). The agent is told that
     the call was made: `failure_class: upstream_response_too_large`,
@@ -2201,7 +2204,8 @@ Helio's first public release.
 - Secret scanning is now part of the default quality gate (pre-commit + CI),
   designed to prevent accidental credential commits before merge.
 
-[Unreleased]: https://github.com/gethelio/helio/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/gethelio/helio/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/gethelio/helio/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/gethelio/helio/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/gethelio/helio/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/gethelio/helio/compare/v0.15.0...v0.16.0
