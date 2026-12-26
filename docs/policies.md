@@ -1212,6 +1212,7 @@ baseline, so a change to it could not be seen. From then on every call to a tool
 without a baseline on that upstream is handled as drift under `on_tool_drift`, with
 the aspect `no_baseline`: denied under `block`, held under `require_approval`, and
 recorded under `log`. Otherwise an upstream could list its way past drift detection.
+A listed name longer than 1,024 characters is ignored, because no call may carry one.
 
 At startup the stored baselines seen first are loaded, up to the same limit. If some
 were left out, Helio says so and baselines nothing new on that upstream, because an

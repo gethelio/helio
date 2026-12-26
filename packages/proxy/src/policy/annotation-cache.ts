@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import type { ToolAnnotationHints } from './types.js'
 import type { SurfaceTool } from './surface.js'
 import { extractAnnotations, extractTools, pickHints } from './tool-definitions.js'
+import { MAX_TOOL_NAME_LENGTH } from '../mcp/tool-name.js'
+import { ResponseDiscardedError } from '../upstream/discarded-response.js'
 import { canonicalize } from '../util/canonical-json.js'
 import { textBytes } from '../util/text-bytes.js'
 
@@ -228,11 +230,6 @@ export class ToolAnnotationCache {
     const tools = extractTools(responseBody)
     if (!tools) return EMPTY_UPDATE
 
-    const result = emptyResult()
-    this.present = new Set()
-    this.currentAnnotations = new Map()
-    for (const name of [...this.currentDefinitions.keys()]) this.dropCurrent(name)
-
     // First pass: collect the definitions of each name, so duplicates can be
     // handled per-NAME, not per-occurrence. Last-write-wins per-occurrence
     // processing lets a malicious entry's drift be cleared by a benign
@@ -242,18 +239,31 @@ export class ToolAnnotationCache {
       if (typeof tool !== 'object' || tool === null) continue
       const t = tool as Record<string, unknown>
       const name = t['name']
-      if (typeof name !== 'string') continue
+      if (!isKeptName(name)) continue
       const definitions = byName.get(name)
       if (definitions) definitions.push(t)
       else byName.set(name, [t])
     }
-
-    for (const [name, definitions] of byName) {
+    // Every definition is written out before anything held is changed: one
+    // that cannot be must not leave the rest of the list half compared.
+    const listed = [...byName].map(([name, definitions]) => {
       const [first] = definitions
-      if (definitions.length === 1 && first) this.absorb(name, first, result)
-      else this.absorbDuplicate(name, definitions, result)
+      const single = definitions.length === 1 ? first : undefined
+      return { name, definitions, single, key: definitionText(single ?? definitions) }
+    })
+
+    const result = emptyResult()
+    this.present = new Set()
+    this.currentAnnotations = new Map()
+    for (const name of [...this.currentDefinitions.keys()]) this.dropCurrent(name)
+    try {
+      for (const { name, definitions, single, key } of listed) {
+        if (single) this.absorb(name, single, key, result)
+        else this.absorbDuplicate(name, definitions, key, result)
+      }
+    } finally {
+      if (result.unbaselined > 0) this.overflowed = true
     }
-    if (result.unbaselined > 0) this.overflowed = true
     return result
   }
 
@@ -283,17 +293,21 @@ export class ToolAnnotationCache {
     }
     const t = toolDefinition as Record<string, unknown>
     const name = t['name']
-    if (typeof name !== 'string') {
+    if (!isKeptName(name)) {
       return EMPTY_UPDATE
     }
     const result = emptyResult()
-    this.absorb(name, t, result)
+    this.absorb(name, t, canonicalize(t), result)
     return result
   }
 
   /** Compare one uniquely named definition with its baseline, or make it the baseline. */
-  private absorb(name: string, definition: Record<string, unknown>, result: MutableResult): void {
-    const definitionKey = canonicalize(definition)
+  private absorb(
+    name: string,
+    definition: Record<string, unknown>,
+    definitionKey: string,
+    result: MutableResult,
+  ): void {
     const baseline = this.baselines.get(name)
     if (!baseline) {
       // A tool first seen via duplicates (drifted, never baselined) that now
@@ -352,15 +366,17 @@ export class ToolAnnotationCache {
   private absorbDuplicate(
     name: string,
     definitions: readonly Record<string, unknown>[],
+    definitionsKey: string,
     result: MutableResult,
   ): void {
     const baseline = this.baselines.get(name)
     if (!baseline && !this.unbaselinedDrifts.has(name)) {
-      if (!this.hasRoomFor('')) {
+      if (!this.hasRoomFor(name)) {
         result.unbaselined++
         return
       }
       this.unbaselinedDrifts.add(name)
+      this.baselineBudget.count(textBytes(name))
     }
     this.present.add(name)
     // Unknown annotations → forwarder's MCP fail-closed defaults apply.
@@ -370,7 +386,7 @@ export class ToolAnnotationCache {
     const change: ToolDriftChange = {
       aspect: 'duplicate',
       baseline: key === undefined ? undefined : carried(JSON.parse(key), key),
-      current: carried(definitions, canonicalize(definitions)),
+      current: carried(definitions, definitionsKey),
     }
     this.holdDrift(name, [change], result)
   }
@@ -379,11 +395,12 @@ export class ToolAnnotationCache {
   // What is held, and what it counts as
   // -------------------------------------------------------------------------
 
-  private hasRoomFor(definitionKey: string): boolean {
+  /** Whether one more tool fits, with the text it would hold. */
+  private hasRoomFor(text: string): boolean {
     return (
       !this.sealed &&
       this.baselines.size + this.unbaselinedDrifts.size < MAX_BASELINED_TOOLS &&
-      this.baselineBudget.fits(textBytes(definitionKey))
+      this.baselineBudget.fits(textBytes(text))
     )
   }
 
@@ -438,7 +455,7 @@ export class ToolAnnotationCache {
 
   /** Forget a tool's drift. Returns whether there was any. */
   private dropDrift(name: string): boolean {
-    this.unbaselinedDrifts.delete(name)
+    if (this.unbaselinedDrifts.delete(name)) this.baselineBudget.count(-textBytes(name))
     const held = this.driftedTools.get(name)
     if (!held) return false
     this.driftBudget.count(-held.bytes)
@@ -701,6 +718,20 @@ interface MutableResult extends ToolCacheUpdateResult {
   unbaselined: number
 }
 
+/** Whether a listed name is worth keeping: no call may carry a longer one. */
+function isKeptName(name: unknown): name is string {
+  return typeof name === 'string' && name.length <= MAX_TOOL_NAME_LENGTH
+}
+
+/** A listed definition as canonical JSON. Throws the discard error when it is nested too deeply. */
+function definitionText(value: unknown): string {
+  try {
+    return canonicalize(value)
+  } catch {
+    throw ResponseDiscardedError.unserializable()
+  }
+}
+
 function emptyResult(): MutableResult {
   return { updated: true, baselined: [], drifted: [], reverted: [], confirmed: [], unbaselined: 0 }
 }
@@ -717,10 +748,19 @@ function omittedValue(text: string): OmittedValue {
   }
 }
 
-/** Whether a side of a stored change was left out for its size. */
+/**
+ * Whether a side of a change was left out for its size. An upstream can write
+ * something similar itself, so only the exact shape counts: that carries no
+ * hints and no size, and being taken for the real one changes nothing.
+ */
 export function isOmittedValue(value: unknown): value is OmittedValue {
+  if (typeof value !== 'object' || value === null) return false
+  const { omitted_bytes: bytes, sha256 } = value as Record<string, unknown>
   return (
-    typeof value === 'object' && value !== null && 'omitted_bytes' in value && 'sha256' in value
+    Object.keys(value).length === 2 &&
+    Number.isSafeInteger(bytes) &&
+    typeof sha256 === 'string' &&
+    /^[0-9a-f]{64}$/.test(sha256)
   )
 }
 

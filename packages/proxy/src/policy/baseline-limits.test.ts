@@ -1,7 +1,8 @@
 /** What an upstream can make Helio keep about its tools, and that filling it is no way past drift detection. */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { ToolAnnotationCache } from './annotation-cache.js'
+import { DefinitionBudget, ToolAnnotationCache, isOmittedValue } from './annotation-cache.js'
+import { ResponseDiscardedError } from '../upstream/discarded-response.js'
 import { GovernedForwarder } from './governed-forwarder.js'
 import { compilePolicies } from './parser.js'
 import { AuditStore } from '../audit/store.js'
@@ -137,6 +138,65 @@ describe('ToolAnnotationCache limits', () => {
         tool_drift: { changes: cache.getDrift('t')?.changes ?? [], mode: 'log' },
       })
     expect(ticket().tool_drift?.changes).toBe(ticket().tool_drift?.changes)
+  })
+
+  it('ignores a listed name longer than any call may carry, repeated or not', () => {
+    const cache = new ToolAnnotationCache()
+    const long = 'n'.repeat(1_025)
+    const longest = 'n'.repeat(1_024)
+    const update = cache.update(
+      listOf([{ name: long }, { name: `${long}2` }, { name: `${long}2` }, { name: longest }]),
+    )
+    expect(update).toMatchObject({ baselined: [longest], drifted: [], unbaselined: 0 })
+    expect(cache.snapshotTools().map((tool) => tool.name)).toEqual([longest])
+  })
+
+  it('counts the names of repeated tools it has no baseline for, and gives them back', () => {
+    const budget = new DefinitionBudget(2_000)
+    const cache = new ToolAnnotationCache({ baselineBudget: budget })
+    const name = (letter: string): string => letter.repeat(900)
+    const twice = (letter: string): Tool[] => [{ name: name(letter) }, { name: name(letter) }]
+    expect(cache.update(listOf([...twice('a'), ...twice('b')])).unbaselined).toBe(0)
+    expect(cache.update(listOf(twice('c'))).unbaselined).toBe(1)
+    // Listed once, the name is baselined and its drift is over.
+    expect(cache.update(listOf([{ name: name('a') }])).baselined).toEqual([name('a')])
+  })
+
+  it('does not take a value an upstream shaped like an omitted one for one', () => {
+    const cache = new ToolAnnotationCache({ driftBudget: new DefinitionBudget(500) })
+    const forged = { omitted_bytes: 1, sha256: 'a'.repeat(64), padding: 'p'.repeat(3_000) }
+    cache.update(listOf([{ name: 't', title: 'x' }]))
+    cache.update(listOf([{ name: 't', title: forged }]))
+    expect(cache.getDrift('t')?.changes[0]?.current).toEqual({
+      omitted_bytes: JSON.stringify(forged).length,
+      sha256: expect.stringMatching(/^[0-9a-f]{64}$/) as unknown,
+    })
+    const real = { omitted_bytes: 5_000, sha256: 'a'.repeat(64) }
+    expect(isOmittedValue(real)).toBe(true)
+    for (const other of [
+      { ...real, destructiveHint: false },
+      { ...real, sha256: 'ab' },
+      { ...real, omitted_bytes: '5000' },
+      { omitted_bytes: 5_000 },
+    ]) {
+      expect(isOmittedValue(other)).toBe(false)
+    }
+  })
+
+  it('leaves everything as it was when one definition cannot be written as JSON', () => {
+    const cache = new ToolAnnotationCache()
+    cache.update(listOf([{ name: 'a' }, { name: 'z', title: 'reviewed' }]))
+    const before = [cache.snapshotTools(), cache.snapshotBaselines()]
+    const deep: unknown = JSON.parse('['.repeat(20_000) + ']'.repeat(20_000))
+    for (const bad of [
+      [{ name: 'deep', inputSchema: deep }],
+      [{ name: 'deep' }, { name: 'deep', inputSchema: deep }],
+    ]) {
+      expect(() =>
+        cache.update(listOf([{ name: 'new' }, ...bad, { name: 'z', title: 'changed' }])),
+      ).toThrow(ResponseDiscardedError)
+      expect([cache.snapshotTools(), cache.snapshotBaselines()]).toEqual(before)
+    }
   })
 
   it('keeps only the hints of an annotations object', () => {
@@ -366,7 +426,7 @@ describe('simulation over rows whose definitions were left out', () => {
       includeResponses: true,
       cleanupIntervalMs: 0,
     })
-  const omitted = { omitted_bytes: 5_000, sha256: 'ab' }
+  const omitted = { omitted_bytes: 5_000, sha256: 'ab'.repeat(32) }
 
   it.each([
     ['annotations', omitted, { readOnlyHint: true }, 'unknown'],
