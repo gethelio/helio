@@ -58,6 +58,11 @@ Maintainer notes:
   still gets the answer whole.
 - A drift record stores a changed value over 4 KiB as its size and digest.
 
+### Fixed
+
+- The heap warning at startup no longer reads too small a heap in a container with
+  2 GiB of memory or less, where it asked for a size that was already set.
+
 ## [0.17.0] - 2026-12-25
 
 ### Security
