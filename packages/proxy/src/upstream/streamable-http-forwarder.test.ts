@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
 import { StreamableHttpForwarder } from './streamable-http-forwarder.js'
 import { MCP_NAME_MAX_BYTES } from './standard-headers.js'
 import { ERA_PROBE_BACKOFF_MS } from './upstream-session-manager.js'
+import { ResponseBudget } from './response-budget.js'
 import type { McpRequest } from '../mcp/types.js'
 
 const originalFetch = globalThis.fetch
@@ -1797,5 +1798,127 @@ describe('StreamableHttpForwarder upstream name threading (issue #295)', () => {
     expect(logged).toContain(
       '[helio][payments] Upstream MCP era detected: modern (2026-07-28, via server/discover)',
     )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The response limit
+// ---------------------------------------------------------------------------
+
+describe('StreamableHttpForwarder response limit', () => {
+  const LIMIT = 100_000
+
+  /** A JSON-RPC answer to request 1 that is `bytes` long. */
+  function answer(bytes: number): string {
+    const empty = '{"jsonrpc":"2.0","id":1,"result":""}'
+    return `{"jsonrpc":"2.0","id":1,"result":"${'a'.repeat(bytes - empty.length)}"}`
+  }
+
+  function limited(
+    respond: () => Response,
+    budget = ResponseBudget.forMaxResponse(LIMIT),
+  ): StreamableHttpForwarder {
+    globalThis.fetch = () => Promise.resolve(respond())
+    return new StreamableHttpForwarder({
+      url: 'http://up/mcp',
+      protocolVersion: '2025-06-18',
+      maxResponseBytes: LIMIT,
+      responseBudget: budget,
+    })
+  }
+
+  const json = (body: string, status = 200): Response =>
+    new Response(body, { status, headers: { 'content-type': 'application/json' } })
+  const sse = (body: string): Response =>
+    new Response(`event: message\ndata: ${body}\n\n`, {
+      headers: { 'content-type': 'text/event-stream' },
+    })
+
+  it.each([
+    ['JSON', json],
+    ['SSE', sse],
+    ['an HTTP error body', (body: string) => json(body, 500)],
+    ['plain text', (body: string) => new Response(body)],
+  ])('passes %s of exactly the limit and discards one byte more', async (_name, respond) => {
+    const at = await limited(() => respond(answer(LIMIT))).forward(req())
+    expect(at.response.body).toBeDefined()
+    await expect(limited(() => respond(answer(LIMIT + 1))).forward(req())).rejects.toMatchObject({
+      name: 'ResponseDiscardedError',
+      limitBytes: LIMIT,
+    })
+  })
+
+  it('leaves the caller holding the answer it was given a lease for', async () => {
+    const budget = ResponseBudget.forMaxResponse(LIMIT)
+    const lease = budget.lease()
+    await limited(() => json(answer(90_000)), budget).forward(req({ responseLease: lease }))
+    expect(budget.inFlight).toBe(90_000)
+    lease.release()
+  })
+
+  it('holds nothing afterwards for a request that brought no lease, failed or not', async () => {
+    const budget = ResponseBudget.forMaxResponse(LIMIT)
+    await limited(() => json(answer(90_000)), budget).forward(req())
+    await limited(() => json(answer(LIMIT + 1)), budget)
+      .forward(req())
+      .catch(() => undefined)
+    await limited(() => sse(answer(LIMIT + 1)), budget)
+      .forward(req())
+      .catch(() => undefined)
+    expect(budget.inFlight).toBe(0)
+  })
+
+  it('counts a wait for room against the request timeout', async () => {
+    const budget = new ResponseBudget({ largeShareBytes: LIMIT })
+    const other = budget.lease()
+    await other.hold(LIMIT, LIMIT)
+    globalThis.fetch = () => Promise.resolve(json(answer(90_000)))
+    const fwd = new StreamableHttpForwarder({
+      url: 'http://up/mcp',
+      protocolVersion: '2025-06-18',
+      requestTimeoutMs: 50,
+      maxResponseBytes: LIMIT,
+      responseBudget: budget,
+    })
+    await expect(fwd.forward(req())).rejects.toThrow('upstream request timed out after 50ms')
+    expect(budget.waiting).toBe(0)
+  })
+
+  it('stops waiting for room when the client leaves', async () => {
+    const budget = new ResponseBudget({ largeShareBytes: LIMIT })
+    const other = budget.lease()
+    await other.hold(LIMIT, LIMIT)
+    const client = new AbortController()
+    const forwarding = limited(() => json(answer(90_000)), budget).forward(
+      req({ signal: client.signal }),
+    )
+    setTimeout(() => {
+      client.abort()
+    }, 20)
+    await expect(forwarding).rejects.toThrow('request aborted by downstream client')
+    expect(budget.waiting).toBe(0)
+  })
+
+  it.each([
+    ['the era probe', 'server/discover'],
+    ['initialize', 'initialize'],
+    ['notifications/initialized', 'notifications/initialized'],
+    ['tools/list', 'tools/list'],
+  ])('limits the answer to its own %s', async (_name, method) => {
+    const budget = ResponseBudget.forMaxResponse(LIMIT)
+    globalThis.fetch = (_url, init) => {
+      const raw = typeof init?.body === 'string' ? init.body : '{}'
+      const body = JSON.parse(raw) as { method: string; id?: unknown }
+      if (body.method === method) return Promise.resolve(json(answer(LIMIT + 1)))
+      if (body.method === 'server/discover') return Promise.resolve(new Response(null))
+      return Promise.resolve(json(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: {} })))
+    }
+    const fwd = new StreamableHttpForwarder({
+      url: 'http://up/mcp',
+      maxResponseBytes: LIMIT,
+      responseBudget: budget,
+    })
+    await expect(fwd.forwardInternal(req())).rejects.toThrow('upstream response discarded')
+    expect(budget.inFlight).toBe(0)
   })
 })

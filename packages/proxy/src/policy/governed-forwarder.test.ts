@@ -8074,7 +8074,7 @@ describe('drift context on approval tickets (issue #60)', () => {
     queue.close()
   })
 
-  it('the ticket holds a snapshot: mutating it leaves the next decision unchanged', async () => {
+  it('nothing written to a ticket reaches the next decision', async () => {
     const inner = driftedInner('send_email')
     const { queue, approvalRouter } = realApproval()
     const governed = new GovernedForwarder(
@@ -8088,7 +8088,10 @@ describe('drift context on approval tickets (issue #60)', () => {
     const first = governed.forward(toolsCallRequest('send_email'))
     const ticket = await nextPending(queue)
     const change = ticket.tool_drift?.changes[0] as { current: Record<string, unknown> }
-    change.current['destructiveHint'] = 'rewritten'
+    // Every ticket for one drift shares its changes, so they are frozen.
+    expect(() => {
+      change.current['destructiveHint'] = 'rewritten'
+    }).toThrow(TypeError)
     approvalRouter.approve(ticket.id, 'alice')
     await first
 

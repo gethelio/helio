@@ -491,7 +491,7 @@ describe('GovernanceService.evaluate', () => {
       })
     })
 
-    it('mutating the ticket changes leaves the cache and the next evaluate unchanged (issue #60)', () => {
+    it('nothing written to a ticket reaches the cache or the next evaluate (issue #60)', () => {
       const policy = compile({ default: 'allow', on_tool_drift: 'require_approval', rules: [] })
       const harness = makeService({ policy, withApprovals: true })
       harness.service.evaluate(evalInput({ tool: { name: 'send', description: 'v1' } }))
@@ -501,7 +501,10 @@ describe('GovernanceService.evaluate', () => {
       const approval = second.body['approval'] as { id: string }
       const ticket = harness.approvalRouter?.getTicket(approval.id)
       const change = ticket?.tool_drift?.changes[0] as { current: unknown }
-      change.current = 'rewritten'
+      // Every ticket for one drift shares its changes, so they are frozen.
+      expect(() => {
+        change.current = 'rewritten'
+      }).toThrow(TypeError)
 
       const third = harness.service.evaluate(
         evalInput({ tool: { name: 'send', description: 'v2' } }),

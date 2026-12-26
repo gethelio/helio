@@ -3,8 +3,11 @@ import {
   HELIO_MCP_LEGACY_PROTOCOL_VERSION,
   HELIO_MCP_MODERN_PROTOCOL_VERSION,
 } from '../mcp/protocol-version.js'
+import type { BoundedReadOptions } from './bounded-reader.js'
 import { parseUpstreamResponse } from './response.js'
 import { readSseJsonRpcResponse } from './sse-parse.js'
+import { DEFAULT_MAX_RESPONSE_BYTES, ResponseBudget } from './response-budget.js'
+import type { ResponseLease } from './response-budget.js'
 import { mergeUpstreamHeaders, UPSTREAM_POST_ACCEPT } from './merge-headers.js'
 import {
   buildStandardRequestHeaders,
@@ -44,6 +47,10 @@ export interface StreamableHttpForwarderOptions {
   headers?: Record<string, string>
   /** Maximum time to wait for an upstream request before aborting. */
   requestTimeoutMs?: number
+  /** Largest accepted answer, in bytes after decompression. Default: 8 MiB. */
+  maxResponseBytes?: number
+  /** Answer bytes in flight, shared with every other upstream and door. Default: its own. */
+  responseBudget?: ResponseBudget
   /** `upstream.protocol_version`: `auto` (default) probes; a dated pin skips it. */
   protocolVersion?: UpstreamProtocolVersionPin
   /**
@@ -65,16 +72,23 @@ export class StreamableHttpForwarder implements McpForwarder {
   private readonly url: string
   private readonly staticHeaders: Record<string, string>
   private readonly requestTimeoutMs: number
+  private readonly maxResponseBytes: number
+  private readonly responseBudget: ResponseBudget
   private readonly sessions: UpstreamSessionManager
 
   constructor(options: StreamableHttpForwarderOptions) {
     this.url = options.url
     this.staticHeaders = options.headers ?? {}
     this.requestTimeoutMs = options.requestTimeoutMs ?? 30_000
+    this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
+    this.responseBudget =
+      options.responseBudget ?? ResponseBudget.forMaxResponse(this.maxResponseBytes)
     this.sessions = new UpstreamSessionManager({
       url: this.url,
       staticHeaders: this.staticHeaders,
       requestTimeoutMs: this.requestTimeoutMs,
+      maxResponseBytes: this.maxResponseBytes,
+      responseBudget: this.responseBudget,
       protocolVersion: options.protocolVersion,
       upstreamName: options.upstreamName,
     })
@@ -403,7 +417,7 @@ export class StreamableHttpForwarder implements McpForwarder {
     // (sessionless server): with no session to re-establish, a retry cannot
     // change the outcome, so the raw 404 flows to the prime classifier.
     if (internalManaged && res.status === 404 && session.sessionId) {
-      await res.text().catch(() => undefined)
+      await res.body?.cancel().catch(() => undefined)
       throw new UpstreamSessionExpiredError()
     }
 
@@ -432,16 +446,44 @@ export class StreamableHttpForwarder implements McpForwarder {
         }
         return { response, durationMs: performance.now() - start }
       }
-      const jsonRpc = await readSseJsonRpcResponse(res, request.id)
+      const requestId = request.id
+      const jsonRpc = await this.readAnswer(request, signal, (options) =>
+        readSseJsonRpcResponse(res, requestId, options),
+      )
       const response: McpResponse = { status: res.status, headers: responseHeaders, body: jsonRpc }
       return { response, durationMs: performance.now() - start }
     }
 
-    const response = await parseUpstreamResponse(res)
+    const response = await this.readAnswer(request, signal, (options) =>
+      parseUpstreamResponse(res, options),
+    )
     // The JSON-branch half of the modern response strip (see the SSE branch
     // above for the rationale).
     if (modern) delete response.headers['mcp-session-id']
     return { response, durationMs: performance.now() - start }
+  }
+
+  /**
+   * Read an answer under the size limit. It is held on the request's lease,
+   * which the route releases, or on one that ends here when there is none.
+   */
+  private async readAnswer<T>(
+    request: McpRequest,
+    signal: AbortSignal,
+    read: (options: BoundedReadOptions) => Promise<T>,
+  ): Promise<T> {
+    const lease: ResponseLease = request.responseLease ?? this.responseBudget.lease()
+    try {
+      return await read({ maxBytes: this.maxResponseBytes, lease, signal })
+    } catch (error) {
+      // The signal ends the read as well as the wait for room, and either
+      // must name what happened as a failure to connect does.
+      if (error !== signal.reason) throw error
+      if (request.signal?.aborted) throw new Error('request aborted by downstream client')
+      throw new Error(`upstream request timed out after ${String(this.requestTimeoutMs)}ms`)
+    } finally {
+      if (!request.responseLease) lease.release()
+    }
   }
 }
 

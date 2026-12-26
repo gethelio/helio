@@ -12,6 +12,8 @@ import {
 } from '../upstream/response-summary.js'
 import { clamp } from '../util/clamp.js'
 import { boundStoredInput, withTruncationMarker } from './stored-input.js'
+import { boundStoredResponse, withResponseMarker } from './stored-response.js'
+import type { StoredResponse } from './stored-response.js'
 import type {
   ActivationTimeline,
   ActivationWindow,
@@ -892,17 +894,39 @@ export class AuditStore {
   }
 
   /**
+   * The form a record's response is stored in: bounded, or summarized under
+   * `include_responses: false`. `serialized` is the response as JSON where
+   * the caller has it already.
+   */
+  prepareResponse(record: AuditRecordInput, serialized?: Buffer): StoredResponse {
+    if (record.upstream_response == null) return { json: null }
+    if (!this.includeResponses) return { json: JSON.stringify(summarizeResponse(record)) }
+    return boundStoredResponse(record.upstream_response, serialized)
+  }
+
+  /**
    * Insert a single audit record. Returns the generated record ID.
    *
    * @param record - The record to insert (id and created_at are auto-generated).
    * @param createdAt - Optional override for the created_at timestamp (for testing).
    * @param id - Optional pre-generated ID (used by AuditWriter to share ID with SSE event bus).
+   * @param prepared - The result of {@link prepareResponse} when it was made
+   *   earlier; `record.upstream_response` is then not read.
    */
-  insert(record: AuditRecordInput, createdAt?: string, id?: string): string {
+  insert(
+    record: AuditRecordInput,
+    createdAt?: string,
+    id?: string,
+    prepared?: StoredResponse,
+  ): string {
     const resolvedId = id ?? randomUUID()
     const now = createdAt ?? new Date().toISOString()
     const input = boundStoredInput(record.tool_input)
-    const evidenceChain = withTruncationMarker(record.evidence_chain, input.truncation)
+    const response = prepared ?? this.prepareResponse(record)
+    const evidenceChain = withResponseMarker(
+      withTruncationMarker(record.evidence_chain, input.truncation),
+      response.truncation,
+    )
 
     this.insertStmt.run({
       id: resolvedId,
@@ -920,12 +944,7 @@ export class AuditStore {
       evidence_chain: evidenceChain ? JSON.stringify(evidenceChain) : null,
       approval_status: record.approval_status,
       approved_by: record.approved_by,
-      upstream_response:
-        record.upstream_response != null
-          ? this.includeResponses
-            ? JSON.stringify(record.upstream_response)
-            : JSON.stringify(summarizeResponse(record))
-          : null,
+      upstream_response: response.json,
       upstream_error: record.upstream_error,
       upstream_http_status: record.upstream_http_status,
       upstream_latency_ms: record.upstream_latency_ms,
@@ -959,6 +978,7 @@ export class AuditStore {
    * @param ids - Optional pre-generated IDs (one per record). When provided,
    *   each ID is passed to `insert()` so the same UUID can be shared with
    *   the SSE event bus before the record is persisted.
+   * @param prepared - Optional stored responses (one per record), see `insert()`.
    * @returns The number of records successfully inserted.
    */
   insertBatch(
@@ -966,12 +986,13 @@ export class AuditStore {
     onError?: (record: AuditRecordInput, err: unknown) => void,
     ids?: ReadonlyArray<string>,
     onPersist?: (record: AuditRecordInput, id: string) => void,
+    prepared?: ReadonlyArray<StoredResponse>,
   ): number {
     let inserted = 0
     this.db.transaction(() => {
       for (const [i, record] of records.entries()) {
         try {
-          const insertedId = this.insert(record, undefined, ids?.[i])
+          const insertedId = this.insert(record, undefined, ids?.[i], prepared?.[i])
           onPersist?.(record, insertedId)
           inserted++
         } catch (err) {

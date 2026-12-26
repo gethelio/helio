@@ -29,6 +29,7 @@ upstream:
   protocol_version: auto # auto | 2025-06-18 | 2026-07-28 (a dated pin skips era probing)
   connect_timeout: '10s' # SSE connect timeout
   request_timeout: '30s' # Upstream request timeout
+  max_response: '8mb' # Largest answer accepted from the upstream (64kb to 64mb)
   forward_headers: [] # Caller x-* headers allowed upstream (default: none)
   # headers:
   #   Authorization: 'Bearer ${UPSTREAM_TOKEN}' # Static upstream auth (HTTP transports)
@@ -149,6 +150,7 @@ the path percent-encoded, and any username and password removed (see
 | `env`              | object   | No          | (none)            | Variables set in the spawned server's environment on top of the proxy's own (stdio only; an entry overrides the proxy's value). Values support `${VAR}` interpolation. Refused when `transport` is not `stdio`.                                                                                                                                                                                                                                                                             |
 | `connect_timeout`  | duration | No          | `10s`             | Timeout for establishing SSE upstream connections.                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `request_timeout`  | duration | No          | `30s`             | Timeout for upstream HTTP/SSE POST requests.                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `max_response`     | size     | No          | `8mb`             | Largest answer accepted from this upstream, counted after decompression. A whole number followed by `kb` or `mb` (1,024-based), from `64kb` to `64mb`. See [Response size and memory](#response-size-and-memory).                                                                                                                                                                                                                                                                           |
 | `forward_headers`  | string[] | No          | `[]`              | Explicit allowlist of caller `x-*` headers to forward upstream.                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `headers`          | object   | No          | `{}`              | Static headers sent on every upstream request (HTTP transports). Values support `${VAR}` interpolation. Reserved transport headers are rejected.                                                                                                                                                                                                                                                                                                                                            |
 
@@ -297,6 +299,7 @@ singular schema and its refinements verbatim — plus `name`:
 | `env`              | object   | No          | (none)            | Variables set in this entry's spawned server on top of the proxy's own environment, as [`upstream.env`](#upstream) (stdio only; refused on other transports).                                                                                  |
 | `connect_timeout`  | duration | No          | `10s`             | Timeout for establishing SSE upstream connections.                                                                                                                                                                                             |
 | `request_timeout`  | duration | No          | `30s`             | Timeout for upstream HTTP/SSE POST requests.                                                                                                                                                                                                   |
+| `max_response`     | size     | No          | `8mb`             | Largest answer accepted from this upstream, counted after decompression. A whole number followed by `kb` or `mb` (1,024-based), from `64kb` to `64mb`. See [Response size and memory](#response-size-and-memory).                              |
 | `forward_headers`  | string[] | No          | `[]`              | Explicit allowlist of caller `x-*` headers to forward to this entry's upstream.                                                                                                                                                                |
 | `headers`          | object   | No          | `{}`              | Static headers sent on every request to this entry's upstream — same `${VAR}` interpolation and reserved-header rejections as [`upstream.headers`](#static-request-headers).                                                                   |
 
@@ -515,21 +518,64 @@ On the MCP doors both refusals carry a JSON-RPC error with code `-32600` and no
 `id`. They are logged, at most one line per route every 10 seconds with running
 counts, and they are not audited: no session is known before the body is read.
 
-Helio supports a heap of 512 MiB or more at the default `max_body`. Raising
-`max_body` raises the heap it needs by about 96 times the increase, because
-JSON made of many small values takes far more memory once parsed than it does on
-the wire. At startup Helio warns when the heap is too small for the setting and
-names the size to use. Node picks its own heap limit from the memory it sees,
-so a small container can fall below the floor; set it explicitly there, for
-example `NODE_OPTIONS=--max-old-space-size=512`.
-
-The heap is not the whole process. Under a flood of refused uploads a proxy with
-a 512 MiB heap reached about 1.1 GiB of resident memory before it leveled off,
-so give a container at least 1.5 GiB.
-
 A client has 30 seconds to send a whole request, on every port Helio listens
 on, and is answered `408` after that. This times only the sending: a call held
 on an approval and an open event stream are not affected.
+
+A waiting call counts as 1 KiB at least, however short its body is, so about
+2,000 calls can wait at once.
+
+#### Response size and memory
+
+An upstream answer over `upstream.max_response` is discarded. By then the tool
+has run, so the client is told that the call was made and must not simply be
+repeated: a JSON-RPC error with `failure_class: upstream_response_too_large` and
+`forwarded: true` (see [A discarded answer](./availability.md#a-discarded-answer)).
+The limit covers every way an answer arrives, Helio's own requests to the
+upstream included. On `stdio` and `sse` upstreams, where calls share one stream,
+only the message that was too long is skipped.
+
+Helio also bounds how many answer bytes it holds at once, from the first byte
+until the client has taken the last. An answer that does not fit **waits**, and
+the wait counts against `request_timeout`.
+
+| Answers        | Share                                                                       |
+| -------------- | --------------------------------------------------------------------------- |
+| Over 64 KiB    | 64 MiB, or two answers of the largest `max_response` when that is more      |
+| 64 KiB or less | 16 MiB, separate from the large share, which they use once this one is full |
+
+A client that stops reading its answer keeps its room for as long as nobody
+needs it. While other answers wait, its connection is closed after about 10
+seconds without progress, or about 60 seconds in all. Helio logs that at most
+once every 10 seconds, with a count.
+
+#### Heap and container size
+
+Helio supports a heap of 640 MiB or more at the default limits. Raising a limit
+raises the heap it needs, because JSON made of many small values takes far more
+memory once parsed than it does on the wire:
+
+| Setting              | Heap needed |
+| -------------------- | ----------- |
+| defaults             | 640 MiB     |
+| `max_response: 16mb` | 800 MiB     |
+| `max_response: 32mb` | 1,120 MiB   |
+| `max_body: 8mb`      | 1,024 MiB   |
+
+In general that is 96 times `max_body`, plus 20 times the largest
+`max_response`, plus 96 MiB. At startup Helio warns when the heap is smaller and
+names the size to use. It starts either way. Node picks its own heap limit from
+the memory it sees, so a small container can fall below the floor; set it
+explicitly there, for example `NODE_OPTIONS=--max-old-space-size=640`.
+
+The heap is not the whole process. Parsing large answers took a proxy with a
+640 MiB heap to about 1.3 GiB of resident memory before it leveled off, so give
+a container at least 2 GiB. Give it more when `max_response` is raised (at `32mb`
+and a 1,120 MiB heap it reached 2.1 GiB), or when many people keep the dashboard
+open: pages a browser has not read yet are held outside the heap.
+
+The heap also decides how many sessions the limits can track. See
+[When a limit cannot track another key](./policies.md#when-a-limit-cannot-track-another-key).
 
 ### environment
 

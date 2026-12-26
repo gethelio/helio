@@ -43,6 +43,7 @@ function makeConfig(upstreamUrl: string): HelioConfig {
       protocol_version: 'auto',
       connect_timeout: '10s',
       request_timeout: '30s',
+      max_response: '8mb',
       forward_headers: [],
       headers: {},
     },

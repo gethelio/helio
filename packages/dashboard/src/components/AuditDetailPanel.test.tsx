@@ -89,6 +89,33 @@ describe('AuditDetailPanel', () => {
     expect(screen.getByText(/srv\/a\.txt/)).toBeTruthy()
   })
 
+  it.each([
+    [
+      { bytes: 3 * 1_024 * 1_024, sha256: 'ab' },
+      'The response was 3.0 MiB. Only its envelope and small fields are stored.',
+    ],
+    [
+      { unserializable: true },
+      'The response could not be written as JSON, so none of it is stored.',
+    ],
+  ])('says when the response was not stored whole (%j)', (marker, note) => {
+    render(
+      <AuditDetailPanel
+        selectedRecord={makeRecord({
+          evidence_chain: {
+            tool_input_truncated: { bytes: 100_034, sha256: 'ab', omitted_fields: 2 },
+            upstream_response_truncated: marker,
+          },
+        })}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(screen.getByText(note)).toBeTruthy()
+    expect(screen.getByText(/^Stored without 2 large fields/)).toBeTruthy()
+  })
+
   it('says when a body was too large to load, instead of an empty input', () => {
     const { tool_input: _input, evidence_chain: _chain, ...rest } = makeRecord()
     render(

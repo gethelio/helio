@@ -62,6 +62,7 @@ describe('inbound header/body agreement through production wiring (issue #226)',
         url: `http://127.0.0.1:${String(upstream.port)}/mcp`,
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
       },
       environment: 'integration',
     })
@@ -487,6 +488,7 @@ describe('chained proxies keep the era cache stable (issue #226, R1 F1 regressio
         url: `http://127.0.0.1:${String(fixture.port)}/mcp`,
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
       },
     })
     const builtB = await createForwarderFromConfig(configB)
@@ -503,6 +505,7 @@ describe('chained proxies keep the era cache stable (issue #226, R1 F1 regressio
         url: `http://127.0.0.1:${String(proxyB.port)}/mcp`,
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
       },
     })
     const builtA = await createForwarderFromConfig(configA)

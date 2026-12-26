@@ -11,6 +11,7 @@ import {
   upstreamsListSchema,
   isSingularConfig,
   isNamedConfig,
+  largestMaxResponse,
 } from './schema.js'
 import type { HelioConfig } from './schema.js'
 
@@ -237,6 +238,7 @@ describe('helioConfigSchema', () => {
           protocol_version: 'auto',
           connect_timeout: '10s',
           request_timeout: '30s',
+          max_response: '8mb',
           forward_headers: [],
           headers: {},
         },
@@ -407,6 +409,7 @@ describe('helioConfigSchema', () => {
         'protocol_version',
         'connect_timeout',
         'request_timeout',
+        'max_response',
         'forward_headers',
         'headers',
       ])
@@ -414,6 +417,7 @@ describe('helioConfigSchema', () => {
       expect(result.data.protocol_version).toBe('auto')
       expect(result.data.connect_timeout).toBe('10s')
       expect(result.data.request_timeout).toBe('30s')
+      expect(result.data.max_response).toBe('8mb')
       expect(result.data.forward_headers).toEqual([])
       expect(result.data.headers).toEqual({})
     })
@@ -1900,6 +1904,47 @@ describe('helioConfigSchema', () => {
       if (result.success) return
       expect(result.error.issues[0]?.message).toContain('between 64kb and 64mb')
     })
+  })
+
+  // -------------------------------------------------------------------------
+  // upstream.max_response
+  // -------------------------------------------------------------------------
+
+  describe('upstream.max_response', () => {
+    const upstream = (max_response?: unknown) => ({
+      url: 'http://localhost:8080/mcp',
+      ...(max_response !== undefined && { max_response }),
+    })
+
+    it('defaults to 8mb, on a named upstream too', () => {
+      const one = helioConfigSchema.parse(minimalConfig({ upstream: upstream() }))
+      expect(largestMaxResponse(one)).toBe(8 * 1_024 * 1_024)
+      const { upstream: _single, ...rest } = minimalConfig()
+      const named = helioConfigSchema.parse({
+        ...rest,
+        upstreams: [
+          { name: 'a', ...upstream('64kb') },
+          { name: 'b', ...upstream() },
+        ],
+      })
+      expect(largestMaxResponse(named)).toBe(8 * 1_024 * 1_024)
+    })
+
+    it.each(['64kb', '512kb', '8mb', '64mb'])('accepts %s', (size) => {
+      const config = helioConfigSchema.parse(minimalConfig({ upstream: upstream(size) }))
+      expect(largestMaxResponse(config)).toBe(parseByteSize(size))
+    })
+
+    it.each(['63kb', '65mb', '0mb', '8MB', '8', '1.5mb', '', 8, null])(
+      'refuses %j with one issue at its own path',
+      (size) => {
+        const result = helioConfigSchema.safeParse(minimalConfig({ upstream: upstream(size) }))
+        expect(result.success).toBe(false)
+        if (result.success) return
+        const paths = result.error.issues.map((issue) => issue.path.join('.'))
+        expect(paths).toEqual(['upstream.max_response'])
+      },
+    )
   })
 
   // -------------------------------------------------------------------------

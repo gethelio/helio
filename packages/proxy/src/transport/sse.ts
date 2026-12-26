@@ -26,9 +26,15 @@ import {
 } from './body-gate.js'
 import { createOriginGuard } from './origin-guard.js'
 import { normalizeUpstreamOutcome } from './response-normalizer.js'
+import { slicesOf } from './send-answer.js'
+import {
+  DEFAULT_MAX_RESPONSE_BYTES,
+  ResponseBudget,
+  SMALL_RESPONSE_BYTES,
+} from '../upstream/response-budget.js'
+import type { ResponseLease } from '../upstream/response-budget.js'
+import { serializeAnswer } from '../upstream/discarded-response.js'
 import { displayCap } from '../util/display-cap.js'
-
-const encoder = new TextEncoder()
 
 const MCP_SESSION_HEADER = 'mcp-session-id'
 
@@ -72,8 +78,10 @@ const MAX_CONCURRENT_SESSIONS = 1024
 const REFUSAL_LOG_WINDOW_MS = 10_000
 
 interface SseSession {
-  writer: WritableStreamDefaultWriter<Uint8Array>
+  readonly writer: WritableStreamDefaultWriter<Uint8Array>
   lastActivity: number
+  /** Settles when every event handed over so far has been written or has failed. */
+  written: Promise<void>
 }
 
 /** Options for SSE route request-forwarding behavior. */
@@ -86,6 +94,8 @@ export interface SseRouteOptions {
   readonly maxBodyBytes?: number
   /** Bytes in flight, shared with the port's other routes. Default: this route's own. */
   readonly bodyBudget?: BodyBudget
+  /** Answer bytes in flight, shared with every door and upstream. Default: this route's own. */
+  readonly responseBudget?: ResponseBudget
   /** Compiled session identity chain (issue #218). Default: the schema default chain. */
   readonly session?: CompiledSessionIdentity
   /**
@@ -106,9 +116,13 @@ const ssePostQuerySchema = z.object({
   sessionId: z.string().min(1),
 })
 
-/** Format an SSE event string. */
-function sseEvent(event: string, data: string): string {
-  return `event: ${event}\ndata: ${data}\n\n`
+/** The writes that make up one SSE event: a single one when it is small. */
+function sseEvent(event: string, data: Buffer): readonly Buffer[] {
+  const head = Buffer.from(`event: ${event}\ndata: `)
+  const end = Buffer.from('\n\n')
+  return data.length <= SMALL_RESPONSE_BYTES
+    ? [Buffer.concat([head, data, end])]
+    : [head, ...slicesOf(data), end]
 }
 
 /**
@@ -124,6 +138,8 @@ export function createSseRoute(forwarder: McpForwarder, options: SseRouteOptions
   const sessionIdentity = options.session ?? DEFAULT_SESSION_IDENTITY
   const maxConcurrentSessions = options.maxConcurrentSessions ?? MAX_CONCURRENT_SESSIONS
   const routeLabel = options.routeLabel ?? '/sse'
+  const responseBudget =
+    options.responseBudget ?? ResponseBudget.forMaxResponse(DEFAULT_MAX_RESPONSE_BYTES)
 
   // Time-based cap-refusal throttle: the first refusal logs immediately,
   // then at most one summary per window carrying the cumulative count.
@@ -156,17 +172,49 @@ export function createSseRoute(forwarder: McpForwarder, options: SseRouteOptions
     }),
   )
 
-  const writeSessionEvent = (sessionId: string, eventPayload: string): void => {
-    const session = sessions.get(sessionId)
-    if (!session) return
-    session.lastActivity = Date.now()
-
-    void session.writer.write(encoder.encode(eventPayload)).catch(() => {
-      sessions.delete(sessionId)
-      void session.writer.close().catch(() => {
-        // Expected if the writer is already closed.
-      })
+  /** Drop a session and fail whatever was still being written to it. */
+  const endSession = (sessionId: string, writer: WritableStreamDefaultWriter<Uint8Array>): void => {
+    sessions.delete(sessionId)
+    void writer.abort(new Error('SSE session ended')).catch(() => {
+      // Expected if the writer is already closed.
     })
+  }
+
+  /**
+   * Queue an event behind the ones already being written, so the slices of
+   * two answers never mix. The answer stays counted on `lease` until the
+   * client has taken it, and this releases it in every case.
+   */
+  const writeSessionEvent = (
+    sessionId: string,
+    event: string,
+    data: Buffer,
+    lease: ResponseLease,
+  ): void => {
+    const session = sessions.get(sessionId)
+    if (!session) {
+      lease.release()
+      return
+    }
+    session.lastActivity = Date.now()
+    const end = (): void => {
+      endSession(sessionId, session.writer)
+    }
+
+    const write = async (): Promise<void> => {
+      await lease.send(data.length, end)
+      for (const slice of sseEvent(event, data)) {
+        await session.writer.write(slice)
+        lease.progress()
+        session.lastActivity = Date.now()
+      }
+    }
+    session.written = session.written
+      .then(write)
+      .catch(end)
+      .finally(() => {
+        lease.release()
+      })
   }
 
   const sweepInterval = setInterval(() => {
@@ -199,18 +247,19 @@ export function createSseRoute(forwarder: McpForwarder, options: SseRouteOptions
     const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
     const writer = writable.getWriter()
 
-    sessions.set(sessionId, { writer, lastActivity: Date.now() })
+    sessions.set(sessionId, { writer, lastActivity: Date.now(), written: Promise.resolve() })
 
     // Send the endpoint event so the client knows where to POST
-    const endpointData = sseEvent('endpoint', `?sessionId=${sessionId}`)
-    writeSessionEvent(sessionId, endpointData)
+    writeSessionEvent(
+      sessionId,
+      'endpoint',
+      Buffer.from(`?sessionId=${sessionId}`),
+      responseBudget.lease(),
+    )
 
     // Clean up on disconnect
     c.req.raw.signal.addEventListener('abort', () => {
-      sessions.delete(sessionId)
-      void writer.close().catch(() => {
-        // Expected on client disconnect — writer already closed
-      })
+      endSession(sessionId, writer)
     })
 
     return new Response(readable, {
@@ -290,7 +339,9 @@ export function createSseRoute(forwarder: McpForwarder, options: SseRouteOptions
       sessionIdentity,
     )
 
-    // Build MCP request
+    // Build MCP request. What its answer holds is given back when the event
+    // stream has taken it, or below when there is nothing to write.
+    const lease = responseBudget.lease()
     const mcpRequest: McpRequest = {
       jsonrpc: '2.0',
       id,
@@ -300,6 +351,7 @@ export function createSseRoute(forwarder: McpForwarder, options: SseRouteOptions
       transportSessionId,
       headers: forwardHeaders,
       signal: c.req.raw.signal,
+      responseLease: lease,
     }
 
     // JSON-RPC notifications (no id) are fire-and-forget.
@@ -307,39 +359,36 @@ export function createSseRoute(forwarder: McpForwarder, options: SseRouteOptions
     // return 202 Accepted with an empty body.
     if (id === undefined) {
       const notificationRequest: McpRequest = { ...mcpRequest, signal: undefined }
-      const work = forwarder.forward(notificationRequest).catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : String(err)
-        // eslint-disable-next-line no-console -- operational error logging
-        console.error(
-          `[helio] Upstream notification forward failed (${displayCap(method)}): ${message}`,
-        )
-      })
+      const work = forwarder
+        .forward(notificationRequest)
+        .catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err)
+          // eslint-disable-next-line no-console -- operational error logging
+          console.error(
+            `[helio] Upstream notification forward failed (${displayCap(method)}): ${message}`,
+          )
+        })
+        .finally(() => {
+          lease.release()
+        })
       holdBodyUntil(c, work)
       return c.body(null, 202)
     }
 
-    // Forward to upstream
-    let result
+    let bytes: Buffer
     try {
-      result = await forwarder.forward(mcpRequest)
+      const { response, serialized } = await forwarder.forward(mcpRequest)
+      const outcome = normalizeUpstreamOutcome({ requestId: id, upstreamResponse: response })
+      bytes = serialized && !outcome.wrapped ? serialized : serializeAnswer(outcome.body)
     } catch (err) {
       const forwardingError = err instanceof Error ? err : new Error(String(err))
       // eslint-disable-next-line no-console -- operational error logging
       console.error('[helio] Upstream forwarding failed:', forwardingError.message)
-      const normalized = normalizeUpstreamOutcome({ requestId: id, forwardingError })
-      const errorEvent = sseEvent('message', JSON.stringify(normalized.body))
-      writeSessionEvent(sessionId, errorEvent)
-      return c.body(null, 202)
+      bytes = serializeAnswer(normalizeUpstreamOutcome({ requestId: id, forwardingError }).body)
     }
 
     // Write response to SSE stream
-    const normalized = normalizeUpstreamOutcome({
-      requestId: id,
-      upstreamResponse: result.response,
-    })
-    const messageEvent = sseEvent('message', JSON.stringify(normalized.body))
-    writeSessionEvent(sessionId, messageEvent)
-
+    writeSessionEvent(sessionId, 'message', bytes, lease)
     return c.body(null, 202)
   })
 

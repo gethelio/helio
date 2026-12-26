@@ -1,3 +1,4 @@
+import type { ResponseLease } from '../upstream/response-budget.js'
 import type { JsonRpcResponse } from './types.js'
 
 const DEFAULT_TIMEOUT_MS = 30_000
@@ -6,6 +7,7 @@ interface PendingEntry {
   resolve: (response: JsonRpcResponse) => void
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
+  lease: ResponseLease | undefined
 }
 
 /**
@@ -24,9 +26,10 @@ export class PendingRequests {
 
   /**
    * Register a pending request. Returns a Promise that resolves when
-   * `resolve()` is called with a matching id, or rejects on timeout.
+   * `resolve()` is called with a matching id, or rejects on timeout. `lease`
+   * is where the response stays counted once it has come.
    */
-  add(id: string | number | null): Promise<JsonRpcResponse> {
+  add(id: string | number | null, lease?: ResponseLease): Promise<JsonRpcResponse> {
     const key = String(id)
     return new Promise<JsonRpcResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -34,18 +37,21 @@ export class PendingRequests {
         reject(new Error(`request ${key} timed out after ${String(this.timeoutMs)}ms`))
       }, this.timeoutMs)
 
-      this.pending.set(key, { resolve, reject, timer })
+      this.pending.set(key, { resolve, reject, timer, lease })
     })
   }
 
   /**
    * Resolve a pending request with the given response.
-   * Returns `true` if the id was found and resolved, `false` otherwise.
+   * Returns `true` if the id was found and resolved, `false` otherwise. The
+   * bytes `held` for the response move to the request's own lease.
    */
-  resolve(id: string | number | null, response: JsonRpcResponse): boolean {
+  resolve(id: string | number | null, response: JsonRpcResponse, held?: ResponseLease): boolean {
     const key = String(id)
     const entry = this.pending.get(key)
     if (!entry) return false
+    // First, while the timer still runs: whatever happens, the call ends.
+    if (held) entry.lease?.adopt(held)
     clearTimeout(entry.timer)
     this.pending.delete(key)
     entry.resolve(response)

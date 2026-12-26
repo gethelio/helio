@@ -175,9 +175,11 @@ export function decide(input: DecideInput): PipelineDecision {
     decision = {
       action: driftMode === 'block' ? 'deny' : 'require_approval',
       matchedRule: undefined,
-      reason: `Tool "${toolName}" definition drifted from baseline (${driftEvent.changes
-        .map((change) => change.aspect)
-        .join(', ')})`,
+      reason: driftEvent.changes.some((change) => change.aspect === 'no_baseline')
+        ? `Tool "${toolName}" has no baseline: the upstream lists more than Helio keeps`
+        : `Tool "${toolName}" definition drifted from baseline (${driftEvent.changes
+            .map((change) => change.aspect)
+            .join(', ')})`,
     }
   }
 

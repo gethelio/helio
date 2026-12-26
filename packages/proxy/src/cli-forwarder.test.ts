@@ -58,6 +58,7 @@ describe('createForwarderFromConfig', () => {
           transport: 'sse',
           connect_timeout: '10s',
           request_timeout: '30s',
+          max_response: '8mb',
         },
       }),
       undefined,
@@ -67,7 +68,13 @@ describe('createForwarderFromConfig', () => {
 
     await createForwarderFromConfig(
       makeConfig({
-        upstream: { transport: 'stdio', command: 'node', args: [], request_timeout: '30s' },
+        upstream: {
+          transport: 'stdio',
+          command: 'node',
+          args: [],
+          request_timeout: '30s',
+          max_response: '8mb',
+        },
       }),
       undefined,
       { signal },
@@ -81,6 +88,7 @@ describe('createForwarderFromConfig', () => {
         url: 'http://upstream/mcp',
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
         headers: { Authorization: 'Bearer t' },
       },
     })
@@ -100,6 +108,7 @@ describe('createForwarderFromConfig', () => {
         url,
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
         headers,
       },
     })
@@ -129,6 +138,7 @@ describe('createForwarderFromConfig', () => {
         transport: 'sse',
         connect_timeout: '10s',
         request_timeout: '30s',
+        max_response: '8mb',
         headers: { Authorization: 'Bearer t' },
       },
     })
@@ -151,6 +161,7 @@ describe('createForwarderFromConfig', () => {
           url: 'http://upstream/mcp',
           transport: 'streamable-http',
           request_timeout: '30s',
+          max_response: '8mb',
           protocol_version: '2025-06-18',
         },
       })
@@ -176,6 +187,7 @@ describe('createForwarderFromConfig', () => {
           url: 'http://upstream/mcp',
           transport: 'streamable-http',
           request_timeout: '30s',
+          max_response: '8mb',
           protocol_version: '2025-06-18',
         },
       })
@@ -196,6 +208,7 @@ describe('createForwarderFromConfig', () => {
         url: 'http://upstream/mcp',
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
       },
     })
     await createForwarderFromConfig(streamable, 'files')
@@ -206,6 +219,7 @@ describe('createForwarderFromConfig', () => {
         transport: 'stdio',
         command: 'node',
         request_timeout: '30s',
+        max_response: '8mb',
       },
     })
     await createForwarderFromConfig(stdio, 'github')
@@ -218,6 +232,7 @@ describe('createForwarderFromConfig', () => {
         transport: 'stdio',
         command: 'node',
         request_timeout: '30s',
+        max_response: '8mb',
         env: { FILES_ROOT: '/tmp' },
       },
     })

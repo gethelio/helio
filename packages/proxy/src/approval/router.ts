@@ -1,3 +1,4 @@
+import type { HeldValue } from '../util/held-value.js'
 import type {
   ApprovalChannel,
   ApprovalOutcome,
@@ -113,7 +114,11 @@ export type NativeResolution = 'approved' | 'denied' | 'timeout' | 'cancelled'
 /** Parameters for creating a native (adapter-owned) approval ticket. */
 export interface NativeTicketParams {
   readonly tool_name: string
-  readonly tool_input: Record<string, unknown>
+  /**
+   * The call's arguments. A {@link HeldValue} is parsed on each read instead
+   * of being kept parsed for as long as the ticket waits.
+   */
+  readonly tool_input: Record<string, unknown> | HeldValue
   readonly matched_rule: CompiledPolicyRule | undefined
   readonly session_id: string | null
   /** Adapter origin (e.g. "openclaw"); stored as channel_name `native:<origin>`. */

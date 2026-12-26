@@ -1,6 +1,7 @@
 /**
- * Requests that used to end the proxy, against the built CLI at the smallest
- * supported heap (512 MiB).
+ * Requests, answers and leftover state that used to end the proxy, against
+ * the built CLI. The request cases run at a 512 MiB heap, below the supported
+ * floor of 640 MiB, and the others at that floor.
  *
  * A heap that runs out aborts the whole process, so each case starts its own
  * proxy as a child and asks two things after the load: is it still running,
@@ -12,20 +13,25 @@
 import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest'
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer, request as httpRequest } from 'node:http'
-import type { Server } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { Agent, createServer, request as httpRequest } from 'node:http'
+import type { Server, ServerResponse } from 'node:http'
+import { connect } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { gzipSync } from 'node:zlib'
 import { AuditStore } from '../audit/store.js'
 
 const CLI = fileURLToPath(new URL('../../dist/cli.js', import.meta.url))
-const HEAP_MIB = 512
+const REQUEST_HEAP_MIB = 512
+const SUPPORTED_HEAP_MIB = 640
 const MIB = 1_024 * 1_024
 const SECRET = 'memory-test-secret'
+const SDK_TOKEN = 'memory-test-sdk-token'
+const ADAPTER_TOKEN = 'memory-test-adapter-token'
 const CASE_TIMEOUT_MS = 90_000
 
 // ---------------------------------------------------------------------------
@@ -44,6 +50,16 @@ beforeAll(async () => {
     })
     req.on('end', () => {
       const id = /"id":(\d+|"[^"]*")/.exec(head)?.[1] ?? 'null'
+      if (head.includes('"tools/list"') && listTools) {
+        res.setHeader('content-type', 'application/json')
+        res.end(`{"jsonrpc":"2.0","id":${id},"result":{"tools":[${listTools()}]}}`)
+        return
+      }
+      const size = /"name":"(json|gzip|sse|text)_(\d+)"/.exec(head)
+      if (size) {
+        answerLarge(res, id, size[1] ?? '', Number(size[2]) * MIB)
+        return
+      }
       const result = head.includes('"tools/list"') ? '{"tools":[]}' : '{"content":[]}'
       res.setHeader('content-type', 'application/json')
       res.end(`{"jsonrpc":"2.0","id":${id},"result":${result}}`)
@@ -51,6 +67,36 @@ beforeAll(async () => {
   })
   upstreamPort = await listen(upstream)
 })
+
+/** Tools for the next `tools/list`, for the cases about them. */
+let listTools: (() => string) | null = null
+
+const bodies = new Map<string, Buffer>()
+
+/** Answer a call with `bytes` of result, framed as `kind` says. */
+function answerLarge(res: ServerResponse, id: string, kind: string, bytes: number): void {
+  const key = `${kind}:${String(bytes)}`
+  let value = bodies.get(key)
+  if (!value) {
+    value = Buffer.from(kind === 'text' ? `"${'a'.repeat(bytes - 200)}"` : dense(bytes - 200))
+    bodies.set(key, value)
+  }
+  const whole = Buffer.concat([
+    Buffer.from(`{"jsonrpc":"2.0","id":${id},"result":{"content":[],"x":`),
+    value,
+    Buffer.from('}}'),
+  ])
+  if (kind === 'sse') {
+    res.setHeader('content-type', 'text/event-stream')
+    res.end(Buffer.concat([Buffer.from('event: message\ndata: '), whole, Buffer.from('\n\n')]))
+    return
+  }
+  res.setHeader('content-type', 'application/json')
+  if (kind === 'gzip') res.setHeader('content-encoding', 'gzip')
+  // No declared length: what it is must be learned by reading it.
+  res.flushHeaders()
+  res.end(kind === 'gzip' ? gzipSync(whole) : whole)
+}
 
 afterAll(() => {
   upstream.closeAllConnections()
@@ -76,6 +122,9 @@ async function freePort(): Promise<number> {
 interface Proxy {
   readonly port: number
   readonly dashboardPort: number
+  readonly sidebandPort: number
+  readonly directory: string
+  readonly signal: (name: NodeJS.Signals) => void
   readonly stderr: () => string
   /** `running`, or how the process ended. */
   readonly state: () => string
@@ -83,8 +132,12 @@ interface Proxy {
 
 const running: ChildProcess[] = []
 const directories: string[] = []
+const unread: Socket[] = []
 
 afterEach(async () => {
+  listTools = null
+  bodies.clear()
+  for (const socket of unread.splice(0)) socket.destroy()
   for (const child of running.splice(0)) {
     if (child.exitCode !== null || child.signalCode !== null) continue
     const closed = new Promise((resolve) => child.once('close', resolve))
@@ -98,30 +151,58 @@ const HOLD_RULES = `
     - { name: brief, match: { tool: brief }, action: require_approval, approval: { channel: dashboard, timeout: 1s } }
     - { name: hold, match: { tool: held }, action: require_approval, approval: { channel: dashboard, timeout: 300s } }`
 
-async function startProxy(prepare?: (auditPath: string) => void): Promise<Proxy> {
-  const directory = mkdtempSync(join(tmpdir(), 'helio-memory-'))
-  directories.push(directory)
+interface StartOptions {
+  readonly heapMib?: number
+  readonly prepare?: (auditPath: string) => void
+  /** Start on the files an earlier proxy left behind. */
+  readonly directory?: string
+  /** YAML for `upstream`. Default: the shared HTTP upstream. */
+  readonly upstream?: string
+  /** Lines added to `policies`, and to `rules` after the hold rules. */
+  readonly policies?: string
+  readonly rules?: string
+  /** Top-level YAML added at the end. */
+  readonly extra?: string
+  /** Extra Node arguments, given the proxy's directory. */
+  readonly nodeArgs?: (directory: string) => readonly string[]
+}
+
+async function startProxy(options: StartOptions = {}): Promise<Proxy> {
+  const directory = options.directory ?? mkdtempSync(join(tmpdir(), 'helio-memory-'))
+  if (!directories.includes(directory)) directories.push(directory)
   const auditPath = join(directory, 'audit.db')
-  prepare?.(auditPath)
+  options.prepare?.(auditPath)
   const port = await freePort()
   const dashboardPort = await freePort()
+  const sidebandPort = await freePort()
   const configPath = join(directory, 'helio.yaml')
   writeFileSync(
     configPath,
     `version: '1'
-upstream: { url: 'http://127.0.0.1:${String(upstreamPort)}/mcp' }
+upstream: ${options.upstream ?? `{ url: 'http://127.0.0.1:${String(upstreamPort)}/mcp' }`}
 listen: { port: ${String(port)} }
 policies:
   default: allow
-  rules:${HOLD_RULES}
+${options.policies ?? ''}  rules:${HOLD_RULES}${options.rules ?? ''}
 audit: { path: '${auditPath}' }
 dashboard: { enabled: true, port: ${String(dashboardPort)}, api_secret: '${SECRET}' }
-`,
+sdk: { enabled: true, port: ${String(sidebandPort)} }
+${options.extra ?? ''}`,
   )
   const child = spawn(
     process.execPath,
-    [`--max-old-space-size=${String(HEAP_MIB)}`, CLI, 'start', '-c', configPath],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
+    [
+      `--max-old-space-size=${String(options.heapMib ?? REQUEST_HEAP_MIB)}`,
+      ...(options.nodeArgs?.(directory) ?? []),
+      CLI,
+      'start',
+      '-c',
+      configPath,
+    ],
+    {
+      stdio: ['ignore', 'ignore', 'pipe'],
+      env: { ...process.env, HELIO_SDK_TOKEN: SDK_TOKEN, HELIO_ADAPTER_TOKEN: ADAPTER_TOKEN },
+    },
   )
   running.push(child)
   let stderr = ''
@@ -129,6 +210,11 @@ dashboard: { enabled: true, port: ${String(dashboardPort)}, api_secret: '${SECRE
   const proxy: Proxy = {
     port,
     dashboardPort,
+    sidebandPort,
+    directory,
+    signal: (name) => {
+      child.kill(name)
+    },
     stderr: () => stderr,
     state: () =>
       child.exitCode === null && child.signalCode === null
@@ -255,7 +341,7 @@ function fillDatabase(rows: number, rowBytes: number): (auditPath: string) => vo
 describe('the built proxy at a 512 MiB heap', { timeout: CASE_TIMEOUT_MS }, () => {
   it('survives one 20 MiB body on /mcp', async () => {
     const proxy = await startProxy()
-    expect(proxy.stderr()).not.toContain('listen.max_body')
+    expect(proxy.stderr()).toContain('need a heap of about 640 MiB, and this process has 512 MiB')
 
     await send(proxy.port, '/mcp', call('write_file', 20 * MIB, 1))
 
@@ -299,7 +385,7 @@ describe('the built proxy at a 512 MiB heap', { timeout: CASE_TIMEOUT_MS }, () =
   it.each(['/api/feed?limit=200', '/api/audit/export', '/api/audit/export?format=csv'])(
     'survives %s over a database already full of large records',
     async (path) => {
-      const proxy = await startProxy(fillDatabase(60, MIB))
+      const proxy = await startProxy({ prepare: fillDatabase(60, MIB) })
 
       const status = await send(proxy.dashboardPort, path, undefined, {
         authorization: `Bearer ${SECRET}`,
@@ -338,5 +424,382 @@ describe('the built proxy at a 512 MiB heap', { timeout: CASE_TIMEOUT_MS }, () =
     ])
 
     await expectSurvived(proxy)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Answers and state
+// ---------------------------------------------------------------------------
+
+const JSON_HEADERS = { 'content-type': 'application/json' }
+
+/** Send one request and return its status and body, `''` when the connection failed. */
+function ask(
+  port: number,
+  path: string,
+  body: string,
+  headers: Record<string, string> = {},
+  agent: Agent | false = false,
+): Promise<{ readonly status: number; readonly body: string }> {
+  return new Promise((resolve) => {
+    const fail = (): void => {
+      resolve({ status: 0, body: '' })
+    }
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port,
+        path,
+        method: 'POST',
+        agent,
+        headers: { ...JSON_HEADERS, ...headers, 'content-length': String(Buffer.byteLength(body)) },
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (chunk: Buffer) => chunks.push(chunk))
+        res.on('end', () => {
+          resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() })
+        })
+        res.on('error', fail)
+      },
+    )
+    req.on('error', fail)
+    req.end(body)
+  })
+}
+
+const toolCall = (tool: string, id: number | undefined, args = '{}'): string =>
+  `{"jsonrpc":"2.0",${id === undefined ? '' : `"id":${String(id)},`}"method":"tools/call",` +
+  `"params":{"name":"${tool}","arguments":${args}}}`
+
+/** Send `count` requests over 24 kept connections, stopping when the proxy ends. */
+async function sendMany(
+  proxy: Proxy,
+  count: number,
+  one: (i: number, agent: Agent) => Promise<{ readonly status: number; readonly body: string }>,
+): Promise<Map<string, number>> {
+  const agent = new Agent({ keepAlive: true, maxSockets: 24 })
+  const seen = new Map<string, number>()
+  let next = 0
+  await Promise.all(
+    Array.from({ length: 24 }, async () => {
+      while (next < count && proxy.state() === 'running') {
+        const { status, body } = await one(next++, agent)
+        const reason = /"(?:reason|error)":"([a-z_]+)"/.exec(body)?.[1]
+        const key = reason === undefined ? String(status) : `${String(status)} ${reason}`
+        seen.set(key, (seen.get(key) ?? 0) + 1)
+      }
+    }),
+  )
+  agent.destroy()
+  return seen
+}
+
+/** What a call was answered with: `result`, or the class of its failure. */
+function outcome(body: string): string {
+  return (
+    /"failure_class":"([a-z_]+)"/.exec(body)?.[1] ?? (body.includes('"result"') ? 'result' : body)
+  )
+}
+
+const callTool = async (proxy: Proxy, tool: string, id = 1): Promise<string> =>
+  outcome((await ask(proxy.port, '/mcp', toolCall(tool, id))).body)
+
+const STDIO_CHILD = `
+require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line)
+  if (id === undefined) return
+  const size = /_(\\d+)$/.exec((params && params.name) || '')
+  const x = size ? '[' + '[],'.repeat(size[1] * 349525) + '[]]' : '[]'
+  process.stdout.write('{"jsonrpc":"2.0","id":' + id + ',"result":{"tools":[],"content":[],"x":' + x + '}}\\n')
+})
+`
+
+describe('the built proxy at a 640 MiB heap', { timeout: CASE_TIMEOUT_MS }, () => {
+  const heapMib = SUPPORTED_HEAP_MIB
+
+  it('starts without a word about the heap', async () => {
+    const proxy = await startProxy({ heapMib })
+    expect(proxy.stderr()).not.toContain('need a heap')
+  })
+
+  it.each(['json', 'gzip', 'sse'])('survives one 48 MiB answer as %s', async (kind) => {
+    const proxy = await startProxy({ heapMib })
+
+    expect(await callTool(proxy, `${kind}_48`)).toBe('upstream_response_too_large')
+
+    await expectSurvived(proxy)
+    expect(await callTool(proxy, 'small')).toBe('result')
+  })
+
+  it('survives one 48 MiB line from a stdio upstream, which goes on answering', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'helio-memory-child-'))
+    directories.push(directory)
+    const child = join(directory, 'child.cjs')
+    writeFileSync(child, STDIO_CHILD)
+    const proxy = await startProxy({
+      heapMib,
+      upstream: `{ transport: stdio, command: '${process.execPath}', args: ['${child}'] }`,
+    })
+
+    expect(await callTool(proxy, 'large_48')).toBe('upstream_response_too_large')
+
+    await expectSurvived(proxy)
+    expect(await callTool(proxy, 'small', 2)).toBe('result')
+  })
+
+  it('survives eight 24 MiB answers at once', async () => {
+    const proxy = await startProxy({ heapMib })
+
+    const outcomes = await Promise.all(
+      Array.from({ length: 8 }, (_, i) => callTool(proxy, 'json_24', i)),
+    )
+
+    await expectSurvived(proxy)
+    expect(new Set(outcomes)).toEqual(new Set(['upstream_response_too_large']))
+  })
+
+  it('delivers twenty 7 MiB answers asked for at once', async () => {
+    const proxy = await startProxy({ heapMib })
+
+    const outcomes = await Promise.all(
+      Array.from({ length: 20 }, (_, i) => callTool(proxy, 'json_7', i)),
+    )
+
+    await expectSurvived(proxy)
+    expect(outcomes).toEqual(Array<string>(20).fill('result'))
+  })
+
+  it('survives 200 clients that never read a 4 MiB answer', async () => {
+    const proxy = await startProxy({ heapMib })
+    const body = toolCall('text_4', 1)
+
+    for (let i = 0; i < 200 && proxy.state() === 'running'; i += 1) {
+      const socket = connect(proxy.port, '127.0.0.1')
+      unread.push(socket)
+      socket.on('error', () => undefined)
+      socket.pause()
+      socket.write(
+        `POST /mcp HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n` +
+          `Content-Length: ${String(body.length)}\r\n\r\n${body}`,
+      )
+      if (i % 10 === 9) await sleep(400)
+    }
+    await sleep(3_000)
+
+    await expectSurvived(proxy)
+    expect(await callTool(proxy, 'small')).toBe('result')
+  })
+
+  it('survives nine tool lists of 8 MiB with new names each time, and the restart after', async () => {
+    let list = 0
+    listTools = () => {
+      list += 1
+      return Array.from(
+        { length: 125_000 },
+        (_, i) => `{"name":"t${String(list)}_${String(i)}","inputSchema":{"a":[],"b":[],"c":[]}}`,
+      ).join()
+    }
+    const proxy = await startProxy({ heapMib })
+    for (let i = 0; i < 9 && proxy.state() === 'running'; i += 1) {
+      await ask(proxy.port, '/mcp', '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+    }
+    await expectSurvived(proxy)
+
+    proxy.signal('SIGKILL')
+    await expect.poll(proxy.state).not.toBe('running')
+    const again = await startProxy({ heapMib, directory: proxy.directory })
+    await expectSurvived(again)
+  })
+
+  it('survives calls held on a tool whose large definition drifted', async () => {
+    let list = 0
+    listTools = () => {
+      list += 1
+      const field = (name: string): string =>
+        `"${name}":{"v":${String(list > 1)},"x":${dense(4_000)}}`
+      const fields = ['title', 'description', 'inputSchema', 'outputSchema', 'annotations']
+      return `{"name":"drifted",${fields.map(field).join()}}`
+    }
+    const proxy = await startProxy({ heapMib, policies: '  on_tool_drift: require_approval\n' })
+    await ask(proxy.port, '/mcp', '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+
+    const held = await sendMany(proxy, 1_900, (_, agent) =>
+      ask(proxy.port, '/mcp', toolCall('drifted', undefined), {}, agent),
+    )
+
+    await expectSurvived(proxy)
+    expect(held).toEqual(new Map([['202', 1_900]]))
+  })
+
+  it.each([
+    ['text', dense(1_000_000)],
+    ['values that have to stay parsed', `[1e999,${dense(1_000_000)}]`],
+  ])('survives 120 evidence and context writes of 1 MB of %s', async (_name, value) => {
+    const proxy = await startProxy({
+      heapMib,
+      rules: `
+    - { name: needs, match: { tool: gated }, action: allow, evidence: { requires: [k] } }`,
+    })
+    const headers = { authorization: `Bearer ${SDK_TOKEN}` }
+
+    const answers = await sendMany(proxy, 120, (i, agent) => {
+      const session = `"session_id":"s${String(i)}"`
+      return i % 2 === 0
+        ? ask(
+            proxy.sidebandPort,
+            '/evidence',
+            `{${session},"evidence_key":"k","tool_name":"t","evidence_data":${value}}`,
+            headers,
+            agent,
+          )
+        : ask(
+            proxy.sidebandPort,
+            '/context',
+            `{${session},"key":"k","value":${value}}`,
+            headers,
+            agent,
+          )
+    })
+
+    await expectSurvived(proxy)
+    for (const answer of answers.keys()) expect(['201', '507 session_state_full']).toContain(answer)
+  })
+
+  it.each([
+    ['allowed', '', '503 evaluation_backlog_full'],
+    [
+      'held for approval',
+      '\n    - { name: ask, match: { tool: t }, action: require_approval, approval: { channel: dashboard } }',
+      '503 evaluation_backlog_full',
+    ],
+  ])('survives 1,100 pending evaluations, %s', async (_name, rules, refusal) => {
+    const proxy = await startProxy({ heapMib, rules })
+    const body = `{"origin":"a","tool":{"name":"t"},"arguments":{"c":${dense(62_000)}}}`
+
+    const answers = await sendMany(proxy, 1_100, (_, agent) =>
+      ask(
+        proxy.sidebandPort,
+        '/evaluate',
+        body,
+        { authorization: `Bearer ${ADAPTER_TOKEN}` },
+        agent,
+      ),
+    )
+
+    await expectSurvived(proxy)
+    expect(answers.get('200')).toBeGreaterThan(100)
+    expect(answers.get(refusal)).toBeGreaterThan(0)
+  })
+
+  it('survives new tool definitions of 1 MB from an adapter', async () => {
+    const proxy = await startProxy({ heapMib })
+    const schema = `{"x":${dense(1_000_000)}}`
+
+    const answers = await sendMany(proxy, 120, (i, agent) =>
+      ask(
+        proxy.sidebandPort,
+        '/evaluate',
+        `{"origin":"o${String(i % 8)}","tool":{"name":"t${String(i)}","input_schema":${schema}}}`,
+        { authorization: `Bearer ${ADAPTER_TOKEN}` },
+        agent,
+      ),
+    )
+
+    await expectSurvived(proxy)
+    expect(answers.get('400 tool_baseline_limit')).toBeGreaterThan(100)
+  })
+
+  it('does not keep what 40,000 sessions leave behind', async () => {
+    const proxy = await startProxy({
+      heapMib,
+      nodeArgs: (directory) => {
+        const preload = join(directory, 'preload.cjs')
+        writeFileSync(
+          preload,
+          `process.on('SIGUSR2', () => {
+  gc()
+  require('node:fs').writeFileSync(${JSON.stringify(join(directory, 'heap'))}, String(process.memoryUsage().heapUsed))
+})`,
+        )
+        return ['--expose-gc', '--require', preload]
+      },
+    })
+    const pad = (i: number, length: number): string =>
+      String(i).padStart(8, '0').padEnd(length, 'n')
+
+    const answers = await sendMany(proxy, 40_000, (i, agent) =>
+      ask(
+        proxy.port,
+        '/mcp',
+        toolCall(pad(i, 1_024), 1),
+        { 'x-helio-session-id': pad(i, 256) },
+        agent,
+      ),
+    )
+
+    await expectSurvived(proxy)
+    expect(answers).toEqual(new Map([['200', 40_000]]))
+    proxy.signal('SIGUSR2')
+    const heapFile = join(proxy.directory, 'heap')
+    await expect
+      .poll(() => existsSync(heapFile) && readFileSync(heapFile, 'utf8') !== '')
+      .toBe(true)
+    // Without a bound this is about 140 MiB, and it goes on growing.
+    expect(Number(readFileSync(heapFile, 'utf8')) / MIB).toBeLessThan(100)
+  })
+
+  it('survives a load of large answers with every table full and calls waiting', async () => {
+    listTools = () =>
+      Array.from(
+        { length: 9_900 },
+        (_, i) => `{"name":"tool_${String(i)}","inputSchema":{"p":${dense(360)}}}`,
+      ).join()
+    const proxy = await startProxy({
+      heapMib,
+      rules: `
+    - { name: fill, match: { tool: fill }, action: rate_limit, limits: { max_calls: 1, window: 24h, key: session } }`,
+      extra: `budgets:
+  - { name: pot, limit: 100, currency: USD, window: session, key: session, on_exceed: deny, contributors: [{ match: { tool: fill }, field: '$.amount' }] }
+`,
+    })
+    const filled = await sendMany(proxy, 13_000, (i, agent) =>
+      ask(
+        proxy.port,
+        '/mcp',
+        toolCall('fill', 1, '{"amount":1}'),
+        { 'x-helio-session-id': String(i).padEnd(256, 's') },
+        agent,
+      ),
+    )
+    // 10,000 keys for every 512 MiB of heap, and not one more.
+    expect(filled).toEqual(
+      new Map([
+        ['200', 12_500],
+        ['200 rate_limited', 500],
+      ]),
+    )
+    await ask(proxy.port, '/mcp', '{"jsonrpc":"2.0","id":1,"method":"tools/list"}')
+
+    for (let i = 0; i < 2; i += 1) {
+      expect(await send(proxy.port, '/mcp', call('held', 4 * MIB - 100))).toBe(202)
+    }
+    const waiting = await sendMany(proxy, 1_900, (_, agent) =>
+      ask(proxy.port, '/mcp', toolCall('held', undefined), {}, agent),
+    )
+    expect(waiting).toEqual(new Map([['202', 1_900]]))
+
+    const until = Date.now() + 10_000
+    const outcomes = new Set<string>()
+    await Promise.all(
+      Array.from({ length: 20 }, async (_, i) => {
+        while (Date.now() < until && proxy.state() === 'running') {
+          outcomes.add(await callTool(proxy, 'json_7', i))
+        }
+      }),
+    )
+
+    await expectSurvived(proxy)
+    expect([...outcomes]).toContain('result')
   })
 })

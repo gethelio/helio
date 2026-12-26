@@ -135,9 +135,10 @@ describe('ToolBaselineStore', () => {
     const inserted = store.insertNew(undefined, [row(changed), row(DELETE_RECORD)], CONFIRMED_AT)
     expect(inserted).toBe(1)
     const rows = store.load(undefined)
+    // The first seen first, whatever their names.
     expect(rows.map((r) => [r.tool, r.first_seen])).toEqual([
-      ['delete_record', CONFIRMED_AT],
       ['get_status', SEEN_AT],
+      ['delete_record', CONFIRMED_AT],
     ])
     expect(rows.find((r) => r.tool === 'get_status')?.definition).toEqual(GET_STATUS)
   })
