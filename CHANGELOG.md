@@ -19,6 +19,39 @@ Maintainer notes:
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-27
+
+### Security
+
+- **Clients that share a `stdio` or `sse` upstream get their own answers**
+  (GHSA-5pqj-5hrx-2hgh). In every release up to 0.18.0 the answers of such an
+  upstream were matched to calls by the JSON-RPC `id` that the client chose. When
+  two clients used the same id at the same time, one could get the answer to the
+  other's call, and the audit trail recorded it that way. A client could do this
+  on purpose. `streamable-http` upstreams are not affected.
+  - Every call now goes upstream under a number of Helio's own that is not used
+    again, and the answer gets the client's id back. The numbers start at a random
+    value. The logs of a `stdio` or `sse` server show them in place of the ids that
+    clients sent.
+  - A late answer to a call that timed out is dropped. Before, a new call with the
+    same id could get it.
+  - A client that disconnects, or a message the upstream refuses, ends only its own
+    call.
+  - A `notifications/cancelled` is passed on only when it names exactly one waiting
+    call of the same session, also when it is sent with an `id`. Clients without a session identity count as one
+    session, and a session id is not a credential. See
+    [SECURITY.md](SECURITY.md#clients-that-share-an-upstream).
+
+### Changed
+
+- On `stdio` and `sse` upstreams, a cancellation that arrives after Helio's own
+  `request_timeout` no longer reaches the server, because the call is no longer
+  waiting. With `session.identity: meta`, neither does one without the
+  `clientInfo` of its call.
+- On `stdio` and `sse` upstreams, a message with a `method` member is a request or
+  notification of the server's own and is never taken for the answer to a call. If
+  a server puts a `method` on its real answers, those calls now time out.
+
 ## [0.18.0] - 2026-12-26
 
 ### Security
@@ -2204,7 +2237,8 @@ Helio's first public release.
 - Secret scanning is now part of the default quality gate (pre-commit + CI),
   designed to prevent accidental credential commits before merge.
 
-[Unreleased]: https://github.com/gethelio/helio/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/gethelio/helio/compare/v0.18.1...HEAD
+[0.18.1]: https://github.com/gethelio/helio/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/gethelio/helio/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/gethelio/helio/compare/v0.16.1...v0.17.0
 [0.16.1]: https://github.com/gethelio/helio/compare/v0.16.0...v0.16.1

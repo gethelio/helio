@@ -199,7 +199,7 @@ export function firstBytes(bytes: Buffer): Buffer {
 }
 
 // ---------------------------------------------------------------------------
-// The id of a message too long to parse
+// The id and kind of a message too long to parse
 // ---------------------------------------------------------------------------
 
 const ID_VALUE = String.raw`("(?:[^"\\]|\\.)*"|-?\d+)`
@@ -211,6 +211,10 @@ const ID_AT_START = new RegExp(
 // itself. Unescaped quotes cannot occur inside a JSON string, so text that
 // merely looks like this does not match.
 const ID_AT_END = new RegExp(String.raw`,\s*"id"\s*:\s*${ID_VALUE}\s*(?:,\s*${VERSION}\s*)?\}\s*$`)
+// The members a server writes ahead of the method, in either order.
+const METHOD_AT_START = new RegExp(
+  String.raw`^\s*\{\s*(?:(?:${VERSION}|"id"\s*:\s*${ID_VALUE})\s*,\s*){0,2}"method"\s*:`,
+)
 
 function readId(match: RegExpExecArray | null): string | undefined {
   if (match?.[1] === undefined) return undefined
@@ -231,4 +235,9 @@ export function idAtStart(head: Buffer): string | undefined {
 /** The top-level id in the last bytes of a JSON-RPC message, when it is there. */
 export function idAtEnd(tail: Buffer): string | undefined {
   return readId(ID_AT_END.exec(tail.toString()))
+}
+
+/** Whether the first bytes of a JSON-RPC message show a method: it is no answer. */
+export function methodAtStart(head: Buffer): boolean {
+  return METHOD_AT_START.test(head.toString())
 }

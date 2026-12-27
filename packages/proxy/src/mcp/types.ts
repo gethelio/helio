@@ -95,6 +95,8 @@ export interface McpRequest extends JsonRpcRequest {
    * Unset on internal requests, whose forwarder opens and releases its own.
    */
   responseLease?: ResponseLease
+  /** Set on requests Helio makes for itself, which no client may cancel. */
+  internal?: boolean
   /** Abort signal tied to the downstream client request lifecycle. */
   signal?: AbortSignal
 }

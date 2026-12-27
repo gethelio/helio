@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { StdioForwarder } from './stdio-wrapper.js'
 import { ResponseBudget, ResponseLease } from '../upstream/response-budget.js'
+import { listToolsInternal } from '../upstream/list-tools.js'
 import type { McpRequest } from '../mcp/types.js'
 
 // ---------------------------------------------------------------------------
@@ -487,20 +488,200 @@ describe('StdioForwarder.start(signal)', () => {
 })
 
 // ---------------------------------------------------------------------------
+// Many clients on one child
+// ---------------------------------------------------------------------------
+
+/**
+ * Answers `params.text` after `params.after` ms, and a cancelled call at once
+ * with 'cancelled'. `params.ping` makes it send a request of its own first,
+ * under the id it was called with. `received` answers with all it was sent.
+ */
+const SHARED_CHILD = `
+  const received = [];
+  const running = new Map();
+  const send = (message) =>
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
+  require('readline').createInterface({ input: process.stdin }).on('line', (line) => {
+    const req = JSON.parse(line);
+    received.push(req);
+    if (req.method === 'notifications/cancelled') {
+      const id = req.params.requestId;
+      if (!running.has(id)) return;
+      clearTimeout(running.get(id));
+      running.delete(id);
+      send({ id, result: 'cancelled' });
+      return;
+    }
+    if (req.id === undefined) return;
+    if (req.method === 'exit') process.exit(1);
+    if (req.method === 'received') return send({ id: req.id, result: received });
+    const { after = 0, text = req.method, ping } = req.params ?? {};
+    if (ping) send({ id: req.id, method: 'ping' });
+    running.set(req.id, setTimeout(() => {
+      running.delete(req.id);
+      send({ id: req.id, result: text });
+    }, after));
+  });
+`
+
+describe('StdioForwarder with clients that share a child', () => {
+  let forwarder: StdioForwarder
+  const budget = new ResponseBudget({ largeShareBytes: 1_000_000 })
+
+  beforeEach(async () => {
+    forwarder = new StdioForwarder({
+      command: process.execPath,
+      args: ['-e', SHARED_CHILD],
+      requestTimeoutMs: 1_000,
+      retryDelayMs: 20,
+    })
+    await forwarder.start()
+  })
+
+  afterEach(async () => {
+    await forwarder.close()
+  })
+
+  /** Forward the way a door does: with a session and a lease. */
+  async function send(session: string | undefined, message: Partial<McpRequest>): Promise<unknown> {
+    const { response } = await forwarder.forward({
+      jsonrpc: '2.0',
+      method: 'tools/call',
+      responseLease: budget.lease(),
+      ...(session !== undefined && { session: { id: session, source: 'header' } }),
+      ...message,
+    })
+    return response.body
+  }
+
+  const received = async (): Promise<McpRequest[]> =>
+    ((await send('probe', { id: 'probe', method: 'received' })) as { result: McpRequest[] }).result
+
+  it.each([
+    { first: 'a', afterA: 20, afterB: 200 },
+    { first: 'b', afterA: 200, afterB: 20 },
+  ])('gives two calls with one id their own answers, $first first', async ({ afterA, afterB }) => {
+    const [a, b] = await Promise.all([
+      send('a', { id: 1, params: { text: 'for a', after: afterA } }),
+      send('b', { id: 1, params: { text: 'for b', after: afterB } }),
+    ])
+    expect(a).toEqual({ jsonrpc: '2.0', id: 1, result: 'for a' })
+    expect(b).toEqual({ jsonrpc: '2.0', id: 1, result: 'for b' })
+  })
+
+  it('does not take a request of the server for an answer', async () => {
+    expect(await send('a', { id: 1, params: { text: 'for a', ping: true, after: 50 } })).toEqual({
+      jsonrpc: '2.0',
+      id: 1,
+      result: 'for a',
+    })
+  })
+
+  it('passes a cancellation on under the id the child knows, from its own session only', async () => {
+    const cancel = { method: 'notifications/cancelled', params: { requestId: 1, reason: 'r' } }
+    const running = send('a', { id: 1, params: { text: 'for a', after: 900 } })
+    await send('b', cancel)
+    const before = await received()
+    expect(before.map((message) => message.method)).toEqual(['tools/call', 'received'])
+
+    await send('a', cancel)
+    expect(await running).toEqual({ jsonrpc: '2.0', id: 1, result: 'cancelled' })
+    const passedOn = (await received()).find((message) => message.method === cancel.method)
+    expect(passedOn?.params).toEqual({ requestId: before[0]?.id, reason: 'r' })
+  })
+
+  it('treats a cancellation sent as a request no differently', async () => {
+    const cancel = { id: 2, method: 'notifications/cancelled' }
+    const running = send('a', { id: 1, params: { text: 'for a', after: 400 } })
+    const [call] = await received()
+    // Even a client that knows the id the child sees cannot name it.
+    await expect(send('b', { ...cancel, params: { requestId: call?.id } })).rejects.toThrow(
+      'names no waiting call',
+    )
+    await expect(send('b', { ...cancel, params: { requestId: 1 } })).rejects.toThrow(
+      'names no waiting call',
+    )
+    expect(await running).toEqual({ jsonrpc: '2.0', id: 1, result: 'for a' })
+
+    const own = send('a', { id: 1, params: { text: 'for a', after: 900 } })
+    // The child does not answer the cancellation itself.
+    const unanswered = expect(send('a', { ...cancel, params: { requestId: 1 } })).rejects.toThrow(
+      'timed out',
+    )
+    expect(await own).toEqual({ jsonrpc: '2.0', id: 1, result: 'cancelled' })
+    await unanswered
+  })
+
+  it('never uses an id again, also after the child restarted', async () => {
+    const [before] = await received()
+    await expect(send('a', { id: 'probe', method: 'exit' })).rejects.toThrow('timed out')
+    const after = await received()
+    expect(after).toHaveLength(1)
+    // The count goes on where it was: one for the call that ended the child, one for this.
+    expect(after[0]?.id).toBe(Number(before?.id) + 2)
+  })
+
+  it('sends a number whatever id the client chose', async () => {
+    const ids = [null, 0, '', 'x-1']
+    for (const id of ids) expect(await send('a', { id })).toMatchObject({ id })
+    const sent = (await received()).map((message) => message.id)
+    expect(sent).toHaveLength(ids.length + 1)
+    for (const id of sent) expect(id).toEqual(expect.any(Number))
+  })
+
+  it('passes on the cancellation of a call made without a lease', async () => {
+    const running = forwarder.forward({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { after: 900 },
+    })
+    await send(undefined, { method: 'notifications/cancelled', params: { requestId: 1 } })
+    expect((await running).response.body).toEqual({ jsonrpc: '2.0', id: 1, result: 'cancelled' })
+  })
+
+  it("keeps Helio's own tools/list apart from a client's call and cancellation", async () => {
+    const id = 'helio-prime-annotations'
+    const own = listToolsInternal(forwarder)
+    const client = send(undefined, { id, params: { text: 'for the client', after: 50 } })
+    expect(await client).toEqual({ jsonrpc: '2.0', id, result: 'for the client' })
+    expect(await own).toMatchObject({ response: { body: { id, result: 'tools/list' } } })
+
+    const again = listToolsInternal(forwarder)
+    await send(undefined, { method: 'notifications/cancelled', params: { requestId: id } })
+    expect(await again).toMatchObject({ response: { body: { id, result: 'tools/list' } } })
+    expect((await received()).map((message) => message.method)).not.toContain(
+      'notifications/cancelled',
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
 // The response limit
 // ---------------------------------------------------------------------------
 
 /**
  * Writes `params.write` to stdout, a chunk at a time with a pause between
- * them. `$ID` stands for the request's id and `$PID` for the child's.
+ * them. `$ID` stands for the id the child received, `$FIRST` for the one of
+ * its first request and `$PID` for the child's pid. `['a', n]` is n times
+ * the text, and `{ line: n }` an answer padded to n bytes, id included.
  */
 const SCRIPTED_CHILD = `
   const rl = require('readline').createInterface({ input: process.stdin });
+  let first;
   rl.on('line', async (line) => {
     const req = JSON.parse(line);
+    first ??= req.id;
     for (const text of req.params.write) {
       const [piece, times] = Array.isArray(text) ? text : [text, 1];
-      const out = piece.replaceAll('$ID', JSON.stringify(req.id)).replaceAll('$PID', process.pid);
+      let out;
+      if (piece.line) {
+        const open = '{"jsonrpc":"2.0","id":' + JSON.stringify(req.id) + ',"result":"';
+        out = open + 'a'.repeat(piece.line - open.length - 2) + '"}';
+      } else {
+        out = piece.replaceAll('$ID', JSON.stringify(req.id)).replaceAll('$PID', process.pid);
+        out = out.replaceAll('$FIRST', JSON.stringify(first));
+      }
       await new Promise((resolve) => process.stdout.write(out.repeat(times), resolve));
       await new Promise((resolve) => setTimeout(resolve, 30));
     }
@@ -531,7 +712,7 @@ describe('StdioForwarder response limit', () => {
 
   const call = async (
     id: number | string,
-    write: ReadonlyArray<string | readonly [string, number]>,
+    write: ReadonlyArray<string | readonly [string, number] | { readonly line: number }>,
     lease?: ResponseLease,
   ): Promise<unknown> => {
     const request: McpRequest = { jsonrpc: '2.0', id, method: 'x', params: { write } }
@@ -554,16 +735,17 @@ describe('StdioForwarder response limit', () => {
 
   it('passes a line of exactly the limit', async () => {
     await start()
-    const frame = OPEN.replace('$ID', '1').length + '"}'.length
-    const result = await call(1, [OPEN, ['a', LIMIT - frame], '"}\r\n'])
-    expect(result).toHaveLength(LIMIT - frame)
+    const result = (await call(1, [{ line: LIMIT }, '\r\n'])) as string
+    // All of the line but the frame around the text, whose id has up to ten digits.
+    const frame = LIMIT - result.length - (OPEN.replace('$ID', '').length + '"}'.length)
+    expect(frame).toBeGreaterThanOrEqual(1)
+    expect(frame).toBeLessThanOrEqual(10)
   })
 
   it('fails the call whose line is one byte over, and the same child answers the next', async () => {
     await start()
     const pid = await call(1, [SMALL])
-    const frame = OPEN.replace('$ID', '2').length + '"}'.length
-    await expect(call(2, [OPEN, ['a', LIMIT - frame + 1], '"}\n'])).rejects.toMatchObject({
+    await expect(call(2, [{ line: LIMIT + 1 }, '\n'])).rejects.toMatchObject({
       failureClass: 'upstream_response_too_large',
       limitBytes: LIMIT,
     })
@@ -584,6 +766,33 @@ describe('StdioForwarder response limit', () => {
     await expect(
       call(1, ['{"jsonrpc":"2.0","result":"', ['a', LIMIT * 2], '","id":$ID}\n']),
     ).rejects.toMatchObject({ failureClass: 'upstream_response_too_large' })
+    expect(logged).toEqual([])
+  })
+
+  it.each([
+    ['first', OPEN + 'a'.repeat(LIMIT) + '"}\n'],
+    ['last', '{"jsonrpc":"2.0","result":"' + 'a'.repeat(LIMIT) + '","id":$ID}\n'],
+  ])('fails only the call it answers when another has the same id, id %s', async (_, tooLong) => {
+    await start({ requestTimeoutMs: 1_500 })
+    const failed = expect(call(1, [tooLong])).rejects.toMatchObject({
+      failureClass: 'upstream_response_too_large',
+    })
+    expect(await call(1, ['', '', '', '', SMALL])).toMatch(/^\d+$/)
+    await failed
+  })
+
+  it.each([
+    [
+      'id first',
+      '{"jsonrpc":"2.0","id":$ID,"method":"ping","params":"' + 'a'.repeat(LIMIT) + '"}\n',
+    ],
+    [
+      'id last',
+      '{"jsonrpc":"2.0","method":"ping","params":"' + 'a'.repeat(LIMIT) + '","id":$ID}\n',
+    ],
+  ])('skips a request of the server that is too long, %s, and ends no call', async (_, ping) => {
+    await start()
+    expect(await call(1, [ping, SMALL])).toMatch(/^\d+$/)
     expect(logged).toEqual([])
   })
 
@@ -660,7 +869,7 @@ describe('StdioForwarder response limit', () => {
     const first = call(1, [], new Broken(budget))
     const failed = expect(first).rejects.toThrow('timed out')
     // Both answers arrive in one chunk; handling the first one throws.
-    expect(await call(2, ['{"jsonrpc":"2.0","id":1,"result":"x"}\n' + SMALL])).toMatch(/^\d+$/)
+    expect(await call(2, ['{"jsonrpc":"2.0","id":$FIRST,"result":"x"}\n' + SMALL])).toMatch(/^\d+$/)
     await failed
     expect(logged.join('\n')).toContain('broken lease')
   })

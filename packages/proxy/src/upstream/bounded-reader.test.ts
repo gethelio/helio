@@ -4,7 +4,14 @@ import { createServer } from 'node:http'
 import type { RequestListener } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { connect } from 'node:net'
-import { ByteBuffer, LineReader, idAtStart, idAtEnd, readBounded } from './bounded-reader.js'
+import {
+  ByteBuffer,
+  LineReader,
+  idAtStart,
+  idAtEnd,
+  methodAtStart,
+  readBounded,
+} from './bounded-reader.js'
 import type { LinePart } from './bounded-reader.js'
 import { ResponseBudget } from './response-budget.js'
 import { ResponseDiscardedError } from './discarded-response.js'
@@ -301,6 +308,23 @@ describe('idAtStart and idAtEnd', () => {
     expect(start('{"jsonrpc":"2.0","id":007,"result":')).toBeUndefined()
     expect(start('{"jsonrpc":"2.0","id":"\\x",')).toBeUndefined()
     expect(end(',"id":"\\q"}')).toBeUndefined()
+  })
+})
+
+describe('methodAtStart', () => {
+  const start = (text: string): boolean => methodAtStart(Buffer.from(text))
+
+  it('sees a method behind nothing but the version and the id', () => {
+    expect(start('{"method":"ping","params":')).toBe(true)
+    expect(start('{"jsonrpc":"2.0","method":"ping",')).toBe(true)
+    expect(start(' { "jsonrpc" : "2.0" , "id" : "a\\"b" , "method" : "ping"')).toBe(true)
+    expect(start('{"id":7,"jsonrpc":"2.0","method":"ping"')).toBe(true)
+  })
+
+  it('does not take one that belongs to something nested, or to a string', () => {
+    expect(start('{"jsonrpc":"2.0","id":7,"result":{"method":"ping",')).toBe(false)
+    expect(start('{"jsonrpc":"2.0","id":"x,\\"method\\":","result":')).toBe(false)
+    expect(start('{"jsonrpc":"2.0","id":7,"result":"method":')).toBe(false)
   })
 })
 
