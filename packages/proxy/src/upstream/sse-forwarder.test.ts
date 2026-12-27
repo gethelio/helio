@@ -596,7 +596,11 @@ describe('SseUpstreamForwarder', () => {
       result: { method: 'tools/list' },
     })
     expect(mock.receivedBodies).toHaveLength(1)
-    expect(mock.receivedBodies[0]).toMatchObject({ id: null, method: 'tools/list' })
+    // Upstream it is a call like any other, under a number.
+    expect(mock.receivedBodies[0]).toMatchObject({
+      id: expect.any(Number) as number,
+      method: 'tools/list',
+    })
   })
 
   it('rejects a request when upstream POST fails and cleans pending state', async () => {
@@ -841,11 +845,15 @@ describe('SseUpstreamForwarder response limit', () => {
     await new Promise((resolve) => server.close(resolve))
   })
 
-  /** An upstream that writes `answer(id)` to the stream; POST bodies never end. */
+  /**
+   * An upstream that writes `answer(id, nth)` to the stream, with the id it
+   * was sent for its nth request; POST bodies never end.
+   */
   async function start(
-    answer: (id: number) => string,
+    answer: (id: number, nth: number) => string,
     options: { requestTimeoutMs?: number; largeShareBytes?: number } = {},
   ): Promise<void> {
+    let requests = 0
     server = createServer((req, res) => {
       if (req.method === 'GET') {
         res.writeHead(200, { 'content-type': 'text/event-stream' })
@@ -860,7 +868,7 @@ describe('SseUpstreamForwarder response limit', () => {
         res.on('close', () => postsClosed++)
         res.writeHead(202)
         res.write('unread')
-        if (id !== undefined) stream.write(answer(id))
+        if (id !== undefined) stream.write(answer(id, ++requests))
       })
     })
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -888,7 +896,7 @@ describe('SseUpstreamForwarder response limit', () => {
     })
 
   it('passes exactly the limit, fails one byte more, and the stream goes on', async () => {
-    await start((id) => event(answerOf(id, id === 2 ? LIMIT + 1 : LIMIT)))
+    await start((id, nth) => event(answerOf(id, nth === 2 ? LIMIT + 1 : LIMIT)))
     await call(1)
     await expect(call(2)).rejects.toMatchObject({
       failureClass: 'upstream_response_too_large',
@@ -900,8 +908,8 @@ describe('SseUpstreamForwarder response limit', () => {
 
   it('survives an over-long event whose id is not valid JSON', async () => {
     await start(
-      (id) =>
-        id === 1
+      (id, nth) =>
+        nth === 1
           ? event(`{"jsonrpc":"2.0","id":007,"result":"${'a'.repeat(LIMIT)}"}`)
           : event(answerOf(id, 100)),
       { requestTimeoutMs: 400 },
@@ -912,8 +920,34 @@ describe('SseUpstreamForwarder response limit', () => {
     expect(logged[0]).toContain(`over the ${String(LIMIT)}-byte limit`)
   })
 
+  it.each([
+    ['first', (id: number) => answerOf(id, LIMIT + 1)],
+    [
+      'last',
+      (id: number) => `{"jsonrpc":"2.0","result":"${'a'.repeat(LIMIT)}","id":${String(id)}}`,
+    ],
+  ])('fails only the call it answers when another has the same id, id %s', async (_, tooLong) => {
+    let small = ''
+    await start(
+      (id, nth) => {
+        if (nth === 2) return event(tooLong(id)) + small
+        small = event(answerOf(id, 100))
+        return ''
+      },
+      { requestTimeoutMs: 500 },
+    )
+    const answered = call(1)
+    await vi.waitFor(() => {
+      expect(small).not.toBe('')
+    })
+    await expect(call(1)).rejects.toMatchObject({ failureClass: 'upstream_response_too_large' })
+    await answered
+  })
+
   it('waits for room, then reads what arrived meanwhile, in order', async () => {
-    await start((id) => event(answerOf(id, id === 1 ? 90_000 : 100)), { largeShareBytes: LIMIT })
+    await start((id, nth) => event(answerOf(id, nth === 1 ? 90_000 : 100)), {
+      largeShareBytes: LIMIT,
+    })
     const other = budget.lease()
     await other.hold(LIMIT, LIMIT)
     const answered: number[] = []
@@ -944,6 +978,187 @@ describe('SseUpstreamForwarder response limit', () => {
     await forwarder.forward({ jsonrpc: '2.0', method: 'notifications/x' })
     await vi.waitFor(() => {
       expect(postsClosed).toBe(2)
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Many clients on one stream
+// ---------------------------------------------------------------------------
+
+describe('SseUpstreamForwarder with clients that share a stream', () => {
+  interface Received {
+    readonly id?: number
+    readonly method: string
+    readonly params?: {
+      readonly text?: string
+      readonly after?: number
+      readonly post?: 'refuse' | 'break'
+      readonly requestId?: number
+    }
+  }
+
+  let server: ReturnType<typeof createServer>
+  let received: Received[]
+  let forwarder: SseUpstreamForwarder
+  const budget = new ResponseBudget({ largeShareBytes: 1_000_000 })
+
+  // Answers `params.text` after `params.after` ms, and a cancelled call at
+  // once. `params.post` makes the POST itself fail.
+  beforeEach(async () => {
+    received = []
+    let stream: ServerResponse
+    const running = new Map<number, ReturnType<typeof setTimeout>>()
+    const send = (id: number, result: string): void => {
+      running.delete(id)
+      stream.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id, result })}\n\n`)
+    }
+    server = createServer((req, res) => {
+      if (req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        res.write('event: endpoint\ndata: /messages\n\n')
+        stream = res
+        return
+      }
+      let raw = ''
+      req.on('data', (chunk: Buffer) => (raw += chunk.toString()))
+      req.on('end', () => {
+        const message = JSON.parse(raw) as Received
+        received.push(message)
+        const { id, params } = message
+        if (params?.post === 'break') {
+          req.socket.destroy()
+          return
+        }
+        res.writeHead(params?.post === 'refuse' ? 500 : 202).end()
+        if (params?.post) return
+        const cancelled = params?.requestId
+        if (cancelled !== undefined && running.has(cancelled)) {
+          clearTimeout(running.get(cancelled))
+          send(cancelled, 'cancelled')
+        }
+        if (id === undefined) return
+        running.set(
+          id,
+          setTimeout(() => {
+            send(id, params?.text ?? '')
+          }, params?.after ?? 0),
+        )
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    forwarder = new SseUpstreamForwarder({
+      url: `http://127.0.0.1:${String((server.address() as AddressInfo).port)}/`,
+      requestTimeoutMs: 1_000,
+    })
+    await forwarder.connect()
+  })
+
+  afterEach(async () => {
+    await forwarder.close()
+    server.closeAllConnections()
+    await new Promise((resolve) => server.close(resolve))
+  })
+
+  /** Forward the way a door does: with a session and a lease. */
+  async function send(session: string, message: Partial<McpRequest>): Promise<unknown> {
+    const { response } = await forwarder.forward({
+      jsonrpc: '2.0',
+      method: 'tools/call',
+      responseLease: budget.lease(),
+      session: { id: session, source: 'header' },
+      ...message,
+    })
+    return response.body
+  }
+
+  it.each([
+    { first: 'a', afterA: 20, afterB: 200 },
+    { first: 'b', afterA: 200, afterB: 20 },
+  ])('gives two calls with one id their own answers, $first first', async ({ afterA, afterB }) => {
+    const [a, b] = await Promise.all([
+      send('a', { id: 1, params: { text: 'for a', after: afterA } }),
+      send('b', { id: 1, params: { text: 'for b', after: afterB } }),
+    ])
+    expect(a).toEqual({ jsonrpc: '2.0', id: 1, result: 'for a' })
+    expect(b).toEqual({ jsonrpc: '2.0', id: 1, result: 'for b' })
+  })
+
+  it('passes a cancellation on under the id the server knows, from its own session only', async () => {
+    const cancel = { method: 'notifications/cancelled', params: { requestId: 1, reason: 'r' } }
+    const running = send('a', { id: 1, params: { text: 'for a', after: 900 } })
+    await vi.waitFor(() => {
+      expect(received).toHaveLength(1)
+    })
+    expect(await send('b', cancel)).toEqual({ jsonrpc: '2.0' })
+    await send('a', cancel)
+    expect(await running).toEqual({ jsonrpc: '2.0', id: 1, result: 'cancelled' })
+    expect(received).toHaveLength(2)
+    expect(received[1]?.params).toEqual({ requestId: received[0]?.id, reason: 'r' })
+  })
+
+  it('passes on no cancellation of another call when it is sent as a request', async () => {
+    const running = send('a', { id: 1, params: { text: 'for a', after: 300 } })
+    await vi.waitFor(() => {
+      expect(received).toHaveLength(1)
+    })
+    // Even a client that knows the id the server sees cannot name it.
+    const params = { requestId: received[0]?.id }
+    await expect(send('b', { id: 2, method: 'notifications/cancelled', params })).rejects.toThrow(
+      'names no waiting call',
+    )
+    expect(await running).toEqual({ jsonrpc: '2.0', id: 1, result: 'for a' })
+    expect(received).toHaveLength(1)
+  })
+
+  describe('ends only the call that failed when another waits on the same id', () => {
+    /** B waits, then A's call with the same id fails in its own way. */
+    async function whileWaiting(failing: () => Promise<unknown>, reason: RegExp): Promise<void> {
+      const waiting = send('b', { id: 1, params: { text: 'for b', after: 300 } })
+      await vi.waitFor(() => {
+        expect(received).toHaveLength(1)
+      })
+      const outcome = expect(waiting).resolves.toEqual({ jsonrpc: '2.0', id: 1, result: 'for b' })
+      await expect(failing()).rejects.toThrow(reason)
+      await outcome
+    }
+
+    /** The same, with A's call first and B's sent on top of it. */
+    async function underneath(controller: AbortController): Promise<void> {
+      const params = { text: 'for a', after: 800 }
+      const aborted = expect(
+        send('a', { id: 1, params, signal: controller.signal }),
+      ).rejects.toThrow('aborted by downstream client')
+      await vi.waitFor(() => {
+        expect(received).toHaveLength(1)
+      })
+      const waiting = send('b', { id: 1, params: { text: 'for b', after: 300 } })
+      await vi.waitFor(() => {
+        expect(received).toHaveLength(2)
+      })
+      controller.abort()
+      await aborted
+      expect(await waiting).toEqual({ jsonrpc: '2.0', id: 1, result: 'for b' })
+    }
+
+    it('its client went away', async () => {
+      await underneath(new AbortController())
+    })
+
+    it('its client had gone before it was sent', async () => {
+      const signal = AbortSignal.abort()
+      await whileWaiting(() => send('a', { id: 1, signal }), /aborted by downstream client/)
+    })
+
+    it('its POST was refused', async () => {
+      await whileWaiting(() => send('a', { id: 1, params: { post: 'refuse' } }), /HTTP 500/)
+    })
+
+    it('its POST failed on the network', async () => {
+      await whileWaiting(
+        () => send('a', { id: 1, params: { post: 'break' } }),
+        /fetch failed|unreachable|socket|ECONN/,
+      )
     })
   })
 })

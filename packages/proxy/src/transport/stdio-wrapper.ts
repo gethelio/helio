@@ -155,20 +155,23 @@ export class StdioForwarder implements McpForwarder {
       throw new Error('stdio forwarder not started')
     }
 
-    // Build clean JSON-RPC body (strip MCP-level fields)
-    const body: Record<string, unknown> = {
-      jsonrpc: request.jsonrpc,
-      method: request.method,
+    const line = (message: McpRequest, id?: number): string => {
+      // Build clean JSON-RPC body (strip MCP-level fields)
+      const body: Record<string, unknown> = {
+        jsonrpc: message.jsonrpc,
+        method: message.method,
+      }
+      if (id !== undefined) body['id'] = id
+      if (message.params !== undefined) body['params'] = message.params
+      return JSON.stringify(body) + '\n'
     }
-    if (request.id !== undefined) body['id'] = request.id
-    if (request.params !== undefined) body['params'] = request.params
 
-    const line = JSON.stringify(body) + '\n'
+    const relayed = this.pending.toRelay(request)
 
     // Notifications (missing id) — fire and forget
-    if (request.id === undefined) {
+    if (request.id === undefined || !relayed) {
       const start = performance.now()
-      stdin.write(line)
+      if (relayed) stdin.write(line(relayed))
       const durationMs = performance.now() - start
       const response: McpResponse = {
         status: 200,
@@ -179,10 +182,13 @@ export class StdioForwarder implements McpForwarder {
     }
 
     const start = performance.now()
-    const responsePromise = this.pending.add(request.id, request.responseLease)
-    stdin.write(line)
+    const { wireId, response: answer } = this.pending.add({
+      ...request,
+      id: request.id,
+    })
+    stdin.write(line(relayed, wireId))
 
-    const jsonRpcResponse = await responsePromise
+    const jsonRpcResponse = await answer
     const durationMs = performance.now() - start
 
     const response: McpResponse = {

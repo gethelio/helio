@@ -45,7 +45,7 @@ export interface SseUpstreamForwarderOptions {
  * Forward MCP requests to an upstream server that speaks SSE transport.
  *
  * Connects via GET to establish an SSE stream, learns the POST endpoint
- * from the `endpoint` event, and correlates responses via JSON-RPC `id`.
+ * from the `endpoint` event, and matches answers to calls by an id of its own.
  */
 export class SseUpstreamForwarder implements McpForwarder {
   private readonly url: string
@@ -156,13 +156,16 @@ export class SseUpstreamForwarder implements McpForwarder {
       throw new Error('SSE forwarder not connected')
     }
 
-    // Build clean JSON-RPC body (strip MCP-level fields)
-    const body: Record<string, unknown> = {
-      jsonrpc: request.jsonrpc,
-      method: request.method,
+    const text = (message: McpRequest, id?: number): string => {
+      // Build clean JSON-RPC body (strip MCP-level fields)
+      const body: Record<string, unknown> = {
+        jsonrpc: message.jsonrpc,
+        method: message.method,
+      }
+      if (id !== undefined) body['id'] = id
+      if (message.params !== undefined) body['params'] = message.params
+      return JSON.stringify(body)
     }
-    if (request.id !== undefined) body['id'] = request.id
-    if (request.params !== undefined) body['params'] = request.params
 
     const headers = mergeUpstreamHeaders(
       { 'content-type': 'application/json' },
@@ -205,14 +208,26 @@ export class SseUpstreamForwarder implements McpForwarder {
 
     const signal = buildRequestSignal(request, this.requestTimeoutMs)
 
+    const relayed = this.pending.toRelay(request)
+
     // Notifications (missing id) — fire and forget
-    if (request.id === undefined) {
+    if (request.id === undefined || !relayed) {
+      if (!relayed) {
+        return {
+          response: {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: { jsonrpc: '2.0' },
+          },
+          durationMs: performance.now() - start,
+        }
+      }
       let res: Response
       try {
         res = await fetch(this.postUrl, {
           method: 'POST',
           headers,
-          body: JSON.stringify(body),
+          body: text(relayed),
           signal,
         })
       } catch (error) {
@@ -242,20 +257,22 @@ export class SseUpstreamForwarder implements McpForwarder {
     }
 
     // Request with id — POST and wait for SSE response
-    const requestId = request.id
-    const responsePromise = this.pending.add(requestId, request.responseLease)
+    const { wireId, response: responsePromise } = this.pending.add({
+      ...request,
+      id: request.id,
+    })
     let removeAbortListener = () => {}
     if (request.signal) {
       if (request.signal.aborted) {
         const abortError = new Error('request aborted by downstream client')
-        this.pending.reject(requestId, abortError)
+        this.pending.reject(wireId, abortError)
         await responsePromise.catch(() => {
           // Ensure the rejected pending promise is observed before rethrowing.
         })
         throw abortError
       }
       const onAbort = () => {
-        this.pending.reject(requestId, new Error('request aborted by downstream client'))
+        this.pending.reject(wireId, new Error('request aborted by downstream client'))
       }
       removeAbortListener = () => {
         request.signal?.removeEventListener('abort', onAbort)
@@ -267,7 +284,7 @@ export class SseUpstreamForwarder implements McpForwarder {
       const postRes = await fetch(this.postUrl, {
         method: 'POST',
         headers,
-        body: JSON.stringify(body),
+        body: text(relayed, wireId),
         signal,
       })
       if (!postRes.ok) {
@@ -284,7 +301,7 @@ export class SseUpstreamForwarder implements McpForwarder {
         ? new Error(`upstream request POST timed out after ${String(this.requestTimeoutMs)}ms`)
         : networkFailure
       this.pending.reject(
-        requestId,
+        wireId,
         isAborted ? new Error('request aborted by downstream client') : postFailure,
       )
       await responsePromise.catch(() => {

@@ -1,6 +1,6 @@
 import type { PendingRequests } from '../mcp/pending-requests.js'
 import type { JsonRpcResponse } from '../mcp/types.js'
-import { idAtEnd, idAtStart } from './bounded-reader.js'
+import { idAtEnd, idAtStart, methodAtStart } from './bounded-reader.js'
 import { ResponseDiscardedError } from './discarded-response.js'
 import type { ResponseBudget, ResponseLease } from './response-budget.js'
 import { windowedLog } from '../util/windowed-log.js'
@@ -20,8 +20,8 @@ export interface MessageInboxOptions {
  * stdout, a legacy SSE stream) to the calls that wait for them.
  */
 export class MessageInbox {
-  /** Whether the message being skipped has already failed its call. */
-  private reported = false
+  /** Whether the message being skipped needs nothing more: it failed its call, or is no answer. */
+  private settled = false
   private readonly logUnmatched = windowedLog()
 
   constructor(private readonly options: MessageInboxOptions) {}
@@ -41,18 +41,21 @@ export class MessageInbox {
     })
   }
 
-  /** A message went over the limit: fail its call now if its start names one. */
+  /**
+   * A message went over the limit: fail its call now if its start names one.
+   * A request or notification of the server ends no call.
+   */
   overflowed(head: Buffer): void {
-    this.reported = this.discard(idAtStart(head))
+    this.settled = methodAtStart(head) || this.discard(idAtStart(head))
   }
 
   /**
-   * A message that went over the limit has ended. One that already failed its
-   * call is done with: by now its id may belong to a later call.
+   * A message that went over the limit has ended. Unless its start settled
+   * it, its end may still name the call to fail.
    */
   dropped(tail: Buffer): void {
-    if (this.reported) {
-      this.reported = false
+    if (this.settled) {
+      this.settled = false
       return
     }
     if (this.discard(idAtEnd(tail))) return
@@ -75,7 +78,9 @@ export class MessageInbox {
     try {
       const message = parseObject(data)
       const id = message?.['id']
-      // A message without an id is a notification from the server.
+      // A message with a method is the server's own request or notification,
+      // whose id has nothing to do with the calls waiting here.
+      if (message?.['method'] !== undefined) return
       if (typeof id === 'string' || typeof id === 'number' || id === null) {
         this.options.pending.resolve(id, message as unknown as JsonRpcResponse, lease)
       }
