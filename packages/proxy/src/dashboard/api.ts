@@ -9,6 +9,7 @@ import { cors } from 'hono/cors'
 import { serveStatic } from '@hono/node-server/serve-static'
 import type { HttpBindings } from '@hono/node-server'
 import { streamSSE } from 'hono/streaming'
+import { MAX_TIMER_MS } from '../config/schema.js'
 import { VERSION } from '../version.js'
 import type { AuditStore } from '../audit/store.js'
 import { createBodyGate, plainRefusal } from '../transport/body-gate.js'
@@ -1084,7 +1085,8 @@ export function createDashboardAppWithLifecycle(
 
   const heartbeatMs = Math.max(options?.sseHeartbeatMs ?? 30_000, 1_000)
   const staleThresholdMs = heartbeatMs * 3
-  const sweepIntervalMs = options?.sweepIntervalMs ?? Math.max(heartbeatMs * 2, 10_000)
+  const sweepIntervalMs =
+    options?.sweepIntervalMs ?? Math.min(Math.max(heartbeatMs * 2, 10_000), MAX_TIMER_MS)
   const maxSseConnections = options?.maxSseConnections ?? MAX_SSE_CONNECTIONS
 
   let sweepInterval: NodeJS.Timeout | undefined

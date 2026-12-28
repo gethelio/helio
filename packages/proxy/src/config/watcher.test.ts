@@ -997,6 +997,32 @@ budgets:
     ])
   })
 
+  it('calls onError and keeps old policy when a reload sets a timeout too long for a timer', async () => {
+    await writeFile(configPath, configWithDenyRule())
+
+    const reloads: CompiledPolicy[] = []
+    const errors: Error[] = []
+
+    watcher = new ConfigWatcher({
+      configPath,
+      initial: await loadConfigWithMeta(configPath),
+      onReload: (policy) => reloads.push(policy),
+      onError: (err) => errors.push(err),
+      debounceMs: 50,
+    })
+    watcher.start()
+    await wait(100)
+
+    await writeFile(configPath, configWithDenyRule() + "approval:\n  timeout: '30d'\n")
+    await wait(500)
+
+    expect(reloads).toHaveLength(0)
+    expect(errors).toHaveLength(1)
+    expect((errors[0] as ConfigError).details).toEqual([
+      { path: 'approval.timeout', message: 'Duration must be at most 596h (about 24.8 days)' },
+    ])
+  })
+
   it('calls onError and keeps old policy when a reload introduces an unknown key inside a section', async () => {
     await writeFile(configPath, configWithDenyRule())
 

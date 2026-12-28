@@ -1013,7 +1013,9 @@ Several fields accept duration strings in the format `<number><unit>`:
 | `h`  | Hours   | `1h` = 1 hour      |
 | `d`  | Days    | `90d` = 90 days    |
 
-Duration strings are used for `approval.timeout`, `audit.retention`, `dashboard.sse_heartbeat_interval`, `upstream.connect_timeout`, `upstream.request_timeout`, rate limit `window`, spend limit `window`, budget `window` and `idle_ttl`, `sdk.evaluation_ttl`, and `escalation_after`.
+Duration strings are used for `approval.timeout`, `audit.retention`, `dashboard.sse_heartbeat_interval`, `upstream.connect_timeout`, `upstream.request_timeout`, rate limit `window`, spend limit `window`, budget `window` and `idle_ttl`, `sdk.evaluation_ttl`, `policies.tool_revalidation.interval` and `max_advertised_ttl`, and `escalation_after`.
+
+Six of these set a timer, and take at most `596h` (about 24.8 days), the longest delay a Node timer can hold: `upstream.connect_timeout`, `upstream.request_timeout`, `approval.timeout`, the `approval.timeout` of a rule or a budget, `policies.tool_revalidation.interval`, and `dashboard.sse_heartbeat_interval`. A longer value is refused when the config is validated. The others take any length.
 
 ## Environment Variable Interpolation
 

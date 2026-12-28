@@ -9,6 +9,8 @@ const DURATION_REGEX = /^\d+[smhd]$/
 /** Zod schema for duration strings (e.g. "300s", "5m", "1h", "90d"). */
 export const durationSchema = z.string().regex(DURATION_REGEX, {
   message: 'Duration must be a number followed by s, m, h, or d (e.g. "300s", "1h", "90d")',
+  // Later checks pass the value to parseDuration, which throws on a malformed one.
+  abort: true,
 })
 
 const DURATION_MULTIPLIERS: Record<string, number> = {
@@ -32,6 +34,14 @@ export function parseDuration(duration: string): number {
   }
   return value * multiplier
 }
+
+/** Longest delay a Node timer can hold, in milliseconds. A longer one fires after 1 ms. */
+export const MAX_TIMER_MS = 2 ** 31 - 1
+
+/** A duration that becomes the delay of a timer, as opposed to one compared with a clock. */
+const timerDurationSchema = durationSchema.refine((value) => parseDuration(value) <= MAX_TIMER_MS, {
+  message: 'Duration must be at most 596h (about 24.8 days)',
+})
 
 // ---------------------------------------------------------------------------
 // Byte sizes, e.g. "512kb", "4mb"
@@ -116,8 +126,8 @@ const upstreamObjectSchema = z
     protocol_version: protocolVersionSchema.default('auto'),
     command: z.string().optional(),
     args: z.array(z.string()).optional(),
-    connect_timeout: durationSchema.default('10s'),
-    request_timeout: durationSchema.default('30s'),
+    connect_timeout: timerDurationSchema.default('10s'),
+    request_timeout: timerDurationSchema.default('30s'),
     /**
      * Largest answer accepted from this upstream, after decompression. It also
      * sets how many answer bytes Helio holds at once (see
@@ -375,7 +385,7 @@ const dashboardSchema = z
     host: z.string().default('127.0.0.1'),
     api_secret: z.string().optional(),
     allow_open_mode: z.boolean().default(false),
-    sse_heartbeat_interval: durationSchema.default('30s'),
+    sse_heartbeat_interval: timerDurationSchema.default('30s'),
   })
   .strict()
 
@@ -550,8 +560,9 @@ const policyActionSchema = z.enum([
 const ruleApprovalSchema = z
   .object({
     channel: z.string().min(1),
-    timeout: durationSchema.optional(),
+    timeout: timerDurationSchema.optional(),
     delegates: z.array(z.string().min(1)).optional(),
+    /** Not limited to a timer's range: it is armed only when shorter than the timeout. */
     escalation_after: durationSchema.optional(),
   })
   .strict()
@@ -646,7 +657,7 @@ const installSchema = z
 const toolRevalidationSchema = z
   .object({
     enabled: z.boolean().default(true),
-    interval: durationSchema.default('5m'),
+    interval: timerDurationSchema.default('5m'),
     // Default: `interval`, applied at compile time (undefined here means
     // "same as interval" — see PoliciesConfig compilation).
     max_advertised_ttl: durationSchema.optional(),
@@ -779,7 +790,10 @@ const budgetSchema = z
     limit: z.number().positive(),
     currency: z.string().min(1),
     /** A sliding duration ("1h", "7d") or "session" (a depleting pot per session key). */
-    window: z.union([durationSchema, z.literal('session')]),
+    window: z.union([durationSchema, z.literal('session')], {
+      message:
+        'Window must be "session" or a number followed by s, m, h, or d (e.g. "300s", "1h", "90d")',
+    }),
     key: z.enum(['global', 'session', 'sender_id']).default('global'),
     /**
      * What a breach does: `deny` blocks the call outright; `require_approval`
@@ -873,7 +887,7 @@ const approvalChannelSchema = z.discriminatedUnion('type', [
 
 const approvalSchema = z
   .object({
-    timeout: durationSchema.default('300s'),
+    timeout: timerDurationSchema.default('300s'),
     default_on_timeout: z.enum(['deny', 'allow']).default('deny'),
     channels: z.array(approvalChannelSchema).default([]),
   })
