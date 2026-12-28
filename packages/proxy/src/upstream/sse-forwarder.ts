@@ -15,6 +15,8 @@ import type {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
+/** Well inside the 300 s after which Node's fetch ends a body that receives nothing. */
+const DEFAULT_PING_INTERVAL_MS = 60_000
 
 function buildRequestSignal(request: McpRequest, timeoutMs: number): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(timeoutMs)
@@ -31,6 +33,8 @@ export interface SseUpstreamForwarderOptions {
   requestTimeoutMs?: number
   /** Timeout in milliseconds while establishing the SSE connection. */
   connectTimeoutMs?: number
+  /** Time between pings that keep a quiet stream open, in milliseconds. Default: 60 s. */
+  pingIntervalMs?: number
   /** Largest accepted message, in bytes. Default: 8 MiB. */
   maxResponseBytes?: number
   /** Answer bytes in flight, shared with every other upstream and door. Default: its own. */
@@ -53,18 +57,21 @@ export class SseUpstreamForwarder implements McpForwarder {
   private readonly pending: PendingRequests
   private readonly requestTimeoutMs: number
   private readonly connectTimeoutMs: number
+  private readonly pingIntervalMs: number
   private readonly maxResponseBytes: number
   private readonly inbox: MessageInbox
 
   private postUrl: string | null = null
   private abortController: AbortController | null = null
   private connected = false
+  private pingTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(options: SseUpstreamForwarderOptions) {
     this.url = options.url
     this.staticHeaders = options.headers ?? {}
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
+    this.pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS
     this.pending = new PendingRequests(this.requestTimeoutMs)
     this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
     this.inbox = new MessageInbox({
@@ -149,6 +156,7 @@ export class SseUpstreamForwarder implements McpForwarder {
               this.postUrl = this.resolveEndpointUrl(data)
               this.connected = true
               settle()
+              this.schedulePing(controller)
               resolve()
             },
             () => {
@@ -168,6 +176,31 @@ export class SseUpstreamForwarder implements McpForwarder {
           fail(describeUnreachableUpstream(err, this.url) ?? toError(err))
         })
     })
+  }
+
+  /**
+   * Ping the upstream after one interval, and again after each answer. Any
+   * answer arrives on the stream, and that is all it is for: a failed ping is
+   * ignored, and the stream's own end says whether the upstream is gone.
+   */
+  private schedulePing(controller: AbortController): void {
+    this.pingTimer = setTimeout(() => {
+      // A limit of its own: under a long request timeout, one lost answer
+      // would hold up every later ping until the stream had been cut.
+      const signal = AbortSignal.timeout(Math.ceil(this.pingIntervalMs / 2))
+      void this.forward({
+        jsonrpc: '2.0',
+        id: 'helio-ping',
+        method: 'ping',
+        internal: true,
+        signal,
+      })
+        .catch(() => undefined)
+        .then(() => {
+          if (this.abortController === controller) this.schedulePing(controller)
+        })
+    }, this.pingIntervalMs)
+    this.pingTimer.unref()
   }
 
   async forward(request: McpRequest): Promise<ForwardResult> {
@@ -353,6 +386,7 @@ export class SseUpstreamForwarder implements McpForwarder {
     this.abortController?.abort()
     this.abortController = null
     this.connected = false
+    clearTimeout(this.pingTimer)
     this.pending.rejectAll(new Error('SSE forwarder closing'))
     return Promise.resolve()
   }
@@ -416,6 +450,7 @@ export class SseUpstreamForwarder implements McpForwarder {
     if (this.abortController !== controller) return
     this.abortController = null
     this.connected = false
+    clearTimeout(this.pingTimer)
     this.pending.rejectAll(error)
   }
 

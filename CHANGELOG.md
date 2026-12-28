@@ -26,6 +26,11 @@ Maintainer notes:
   (10 seconds by default), and every later call failed with
   `SSE forwarder not connected` until the proxy was restarted. The timeout now ends
   with the upstream's `endpoint` event. The `'24d'` workaround is no longer needed.
+- **A quiet `sse` upstream stays connected** (#555). Node ends a stream that
+  receives nothing for 300 seconds, which cut off an upstream that sends no
+  keepalives of its own. Helio now sends an `sse` upstream an MCP `ping` every 60
+  seconds. The upstream's logs show it; the audit trail does not, and it uses no
+  limit or budget.
 - **A stream that ends during a call no longer stops the proxy.** When an `sse`
   upstream closed its event stream before it had answered the message POST of a
   call, the proxy exited with
