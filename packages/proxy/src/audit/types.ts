@@ -139,6 +139,28 @@ export interface AuditRecord {
   readonly created_at: string
 }
 
+/**
+ * A record as a list read returns it when its bodies are too large to carry:
+ * everything but the three body fields, and how many bytes they hold. The
+ * stored record is unchanged; the export still returns it whole. DTO:
+ * snake_case, it is a REST response body.
+ */
+export interface ReducedAuditRecord extends Omit<
+  AuditRecord,
+  'tool_input' | 'evidence_chain' | 'upstream_response'
+> {
+  readonly tool_input?: undefined
+  readonly evidence_chain?: undefined
+  readonly upstream_response?: undefined
+  /** Stored size of the omitted `tool_input`, `evidence_chain` and `upstream_response`. */
+  readonly body_omitted_bytes: number
+}
+
+/** One record of a bounded read: whole, or reduced. */
+export type ListedAuditRecord =
+  | (AuditRecord & { readonly body_omitted_bytes?: undefined })
+  | ReducedAuditRecord
+
 /** What a record builder produces: the stored shape without the ids and with the writer-stamped hash optional. */
 export type AuditRecordInput = Omit<AuditRecord, 'id' | 'created_at' | 'config_sha256'> & {
   readonly config_sha256?: string | null
@@ -207,8 +229,8 @@ export interface AuditPaginationOptions {
 }
 
 /** Paginated result set from a list query. */
-export interface AuditListResult {
-  readonly records: readonly AuditRecord[]
+export interface AuditListResult<Row = ListedAuditRecord> {
+  readonly records: readonly Row[]
   readonly total: number
   readonly limit: number
   readonly offset: number

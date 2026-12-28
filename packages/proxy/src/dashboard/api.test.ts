@@ -18,6 +18,7 @@ import { tmpdir } from 'node:os'
 import { createDashboardApp, createDashboardAppWithLifecycle } from './api.js'
 import type { DashboardAppDeps, BaselineAcceptOutcome, BaselineListOutcome } from './api.js'
 import { DashboardEventBus, dashboardEventCallbacks } from './event-bus.js'
+import { recordsToCsv } from '../audit/csv.js'
 import { AuditStore } from '../audit/store.js'
 import type { AuditRecord, AuditRecordInput } from '../audit/types.js'
 import { ApprovalQueue } from '../approval/queue.js'
@@ -562,7 +563,85 @@ describe('GET /api/audit/:id', () => {
 // Audit export
 // ---------------------------------------------------------------------------
 
+describe('records with oversized bodies', () => {
+  function insertHuge(store: AuditStore, bytes: number): string {
+    const id = insertAuditRecord(store, { tool_name: 'huge' })
+    store.database
+      .prepare(
+        `UPDATE audit_records SET tool_input = '{"c":"' || hex(zeroblob(?)) || '"}' WHERE id = ?`,
+      )
+      .run(bytes / 2, id)
+    return id
+  }
+
+  it.each(['/api/feed', '/api/audit'])('%s omits the body and says how much', async (path) => {
+    const { auditStore, get } = setup()
+    const id = insertHuge(auditStore, 2 * 1_024 * 1_024)
+
+    const { data, total } = (await (await get(path)).json()) as {
+      data: Array<Record<string, unknown>>
+      total: number
+    }
+
+    expect(total).toBe(1)
+    expect(data[0]).toMatchObject({ id, tool_name: 'huge' })
+    expect(data[0]?.['body_omitted_bytes']).toBeGreaterThan(2 * 1_024 * 1_024)
+    expect(data[0]).not.toHaveProperty('tool_input')
+
+    const whole = (await (await get(`/api/audit/${id}`)).json()) as { data: object }
+    expect(whole.data).toHaveProperty('tool_input')
+  })
+
+  it('/api/audit/:id omits a body over 8 MiB', async () => {
+    const { auditStore, get } = setup()
+    const id = insertHuge(auditStore, 9 * 1_024 * 1_024)
+
+    const res = await get(`/api/audit/${id}`)
+
+    expect(res.status).toBe(200)
+    const { data } = (await res.json()) as { data: object }
+    expect(data).toHaveProperty('body_omitted_bytes')
+    expect(data).not.toHaveProperty('tool_input')
+  })
+})
+
 describe('GET /api/audit/export', () => {
+  it.each([0, 1, 60])('streams %i records exactly as they serialize together', async (count) => {
+    const { auditStore, get } = setup()
+    for (let i = 0; i < count; i += 1) {
+      insertAuditRecord(auditStore, {
+        tool_name: `tool_${String(i)}`,
+        tool_input: { text: 'line one\nline "two", caf\u00e9', nested: { list: [1, [], {}] }, i },
+        evidence_chain: i % 2 === 0 ? { budgets: [] } : null,
+      })
+    }
+    const { records } = auditStore.listForExport()
+    expect(records).toHaveLength(count)
+
+    const json = await get('/api/audit/export')
+    expect(await json.text()).toBe(JSON.stringify(records, null, 2))
+    expect(json.headers.get('content-type')).toBe('application/json')
+    expect(json.headers.get('content-disposition')).toContain('helio-audit-export.json')
+
+    const csv = await get('/api/audit/export?format=csv')
+    expect(await csv.text()).toBe(recordsToCsv(records))
+    expect(csv.headers.get('content-type')).toBe('text/csv; charset=utf-8')
+  })
+
+  it('leaves the store usable when the client cancels', async () => {
+    const { auditStore, get } = setup()
+    for (let i = 0; i < 200; i += 1) {
+      insertAuditRecord(auditStore, { tool_input: { text: 'x'.repeat(4_000) } })
+    }
+    const res = await get('/api/audit/export')
+    const reader = (res.body as ReadableStream<Uint8Array>).getReader()
+    await reader.read()
+    await reader.cancel()
+
+    insertAuditRecord(auditStore)
+    expect(auditStore.list().total).toBe(201)
+  })
+
   it('exports as JSON by default', async () => {
     const { get, auditStore } = setup()
     cleanup.push(auditStore)
@@ -1908,6 +1987,48 @@ describe('GET /api/events — concurrent connection cap (issue #285)', () => {
     errorSpy.mockRestore()
   })
 
+  // The first two rows cancel before the handler is past its initial write,
+  // which is where a cleanup registered late never runs (issue #542).
+  it.each([
+    { method: 'HEAD', apiSecret: undefined },
+    { method: 'GET', apiSecret: undefined },
+    { method: 'HEAD', apiSecret: 'test-secret' },
+    { method: 'GET', apiSecret: 'test-secret' },
+  ])(
+    'a $method nobody reads gives its slot back (api_secret: $apiSecret)',
+    async ({ method, apiSecret }) => {
+      const { app } = makeCappedApp({ maxSseConnections: 1, apiSecret })
+      const headers: Record<string, string> = apiSecret
+        ? { authorization: `Bearer ${apiSecret}` }
+        : {}
+
+      const unread = await app.request('/api/events', { method, headers })
+      expect(unread.status).toBe(200)
+      await unread.body?.cancel()
+
+      const next = await app.request('/api/events', { headers })
+      expect(next.status).toBe(200)
+      await next.body?.cancel()
+    },
+  )
+
+  it('a stream canceled before its first write never subscribes to events (issue #542)', async () => {
+    const { app, eventBus } = makeCappedApp({ maxSseConnections: 1 })
+    const onAny = vi.spyOn(eventBus, 'onAny')
+
+    const unread = await app.request('/api/events')
+    await unread.body?.cancel()
+    // Longer than the microtasks the handler needs to resume past the write.
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(onAny).not.toHaveBeenCalled()
+
+    const reader = await openEventStream(app)
+    await vi.waitFor(() => {
+      expect(onAny).toHaveBeenCalledTimes(1)
+    })
+    await reader.cancel()
+  })
+
   it('bounds refusal logging to one line per window with a cumulative count', async () => {
     vi.useFakeTimers()
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
@@ -2035,7 +2156,7 @@ describe('GET /api/events — write liveness and sweep-time sever (issue #327)',
   }
 
   // Open a stream, read the initial heartbeat (so the handler is past its
-  // abort-cleanup registration), then hand the reader back — the caller
+  // initial write), then hand the reader back — the caller
   // stops reading from there, which is the stalled-consumer premise.
   async function openStalledStream(app: Hono): Promise<ReadableStreamDefaultReader<Uint8Array>> {
     const res = await app.request('/api/events')
@@ -2062,11 +2183,11 @@ describe('GET /api/events — write liveness and sweep-time sever (issue #327)',
   }
 
   it('swallow canary: writeSSE on an aborted stream resolves, never rejects', async () => {
-    // Dependency pin, not a behavior test: hono@4.12.34's StreamingApi.write
-    // wraps the writer in a bare try/catch and resolves regardless
-    // (utils/stream.js), so a write to a dead stream cannot reject. The
-    // handler's cleanup-on-reject belts, the resolution-driven lastWrite
-    // refresh, and the documented sweeper story all rest on that swallow.
+    // Dependency pin, not a behavior test: hono's StreamingApi.write wraps
+    // the writer in a bare try/catch and resolves regardless, so a write to
+    // a dead stream cannot reject. The handler's cleanup-on-reject belts,
+    // the resolution-driven lastWrite refresh, and the documented sweeper
+    // story all rest on that swallow.
     // A hono upgrade that surfaces writer failures fails this canary and
     // forces re-examining all three.
     const ts = new TransformStream<Uint8Array, Uint8Array>()
@@ -2126,6 +2247,23 @@ describe('GET /api/events — write liveness and sweep-time sever (issue #327)',
     }
     expect(resumedBytes).toBeLessThan(500)
   }, 20_000)
+
+  it('keeps the sweep inside what a timer can hold when the heartbeat is very long', async () => {
+    // The sweep runs at twice the heartbeat. Node replaces a longer delay
+    // with 1 ms, and says so in a warning (issue #558).
+    const overflows: string[] = []
+    const onWarning = (warning: Error): void => {
+      if (warning.name === 'TimeoutOverflowWarning') overflows.push(warning.message)
+    }
+    process.on('warning', onWarning)
+    try {
+      makeLivenessApp({ sseHeartbeatMs: 20 * 86_400_000, maxSseConnections: 1 })
+      await sleep(20)
+      expect(overflows).toEqual([])
+    } finally {
+      process.off('warning', onWarning)
+    }
+  })
 
   it('default sweep interval keeps the 10 s production floor and still reclaims', async () => {
     // Two-sided pin on the DEFAULT sweep cadence (no sweepIntervalMs

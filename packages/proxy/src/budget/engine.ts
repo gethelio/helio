@@ -15,6 +15,7 @@
 import { matchInput, resolvePath } from '../policy/matchers.js'
 import type { GatedCharges, GatedSession } from '../policy/session-gate.js'
 import type { CompiledBudget } from './types.js'
+import { KeyCapacity } from '../util/key-capacity.js'
 
 /** Everything the engine needs about one tool call to resolve its charges. */
 export interface BudgetChargeContext {
@@ -95,6 +96,12 @@ export interface BudgetPeekEntry {
    * generation, but the reset pot was not touched.
    */
   readonly stale?: true
+  /**
+   * Set when the charge is refused because it needs a new pot and no further
+   * one can be tracked. It is no breach: nothing was spent, and approving it
+   * could not make room.
+   */
+  readonly reason?: 'capacity'
 }
 
 /** Metadata recorded with every committed charge of one call. */
@@ -327,6 +334,14 @@ export interface BudgetEngineOptions {
   readonly budgets?: readonly CompiledBudget[]
   /** Clock function for testable time. Defaults to `Date.now`. */
   readonly now?: () => number
+  /**
+   * Most pots tracked at once, over every budget. Past it a charge that needs
+   * a new pot is refused and none is evicted. Pots loaded from the ledger are
+   * always kept. Default: 10,000 per 512 MiB of heap.
+   */
+  readonly maxKeys?: number
+  /** Operator log for refusals at that bound. Defaults to stderr. */
+  readonly log?: (line: string) => void
   /** Interval (ms) between GC sweeps. 0 disables the timer. Default: 60000. */
   readonly cleanupIntervalMs?: number
   /** Durable sink; defaults to a no-op (state resets on restart). */
@@ -354,6 +369,7 @@ export class BudgetEngine {
   /** budget name → config generation; bumped whenever the pot resets. */
   private readonly generations = new Map<string, number>()
   private readonly now: () => number
+  private readonly capacity: KeyCapacity
   private readonly ledger: BudgetLedgerSink
   /** The sink again, when it carries the full persistence contract. */
   private readonly persistence: BudgetPersistence | null
@@ -365,6 +381,20 @@ export class BudgetEngine {
 
   constructor(options: BudgetEngineOptions = {}) {
     this.now = options.now ?? Date.now
+    this.capacity = new KeyCapacity({
+      label: 'budgets',
+      ...(options.maxKeys !== undefined && { maxKeys: options.maxKeys }),
+      ...(options.log && { log: options.log }),
+      now: this.now,
+      size: () => {
+        let pots = 0
+        for (const buckets of this.state.values()) pots += buckets.size
+        return pots
+      },
+      sweep: () => {
+        this.gc()
+      },
+    })
     this.ledger = options.ledger ?? NOOP_LEDGER
     this.persistence = isBudgetPersistence(this.ledger) ? this.ledger : null
     this.onCommit = options.onCommit
@@ -476,7 +506,13 @@ export class BudgetEngine {
    * cannot peek budget state without having run the session engagement check.
    */
   peekAll(charges: GatedCharges): { allowed: boolean; entries: BudgetPeekEntry[] } {
-    const entries = charges.map((charge) => this.snapshot(charge))
+    const entries = charges.map((charge): BudgetPeekEntry => {
+      const entry = this.snapshot(charge)
+      const tracked = this.state.get(charge.budget.name)?.has(charge.bucketKey) === true
+      return tracked || !this.capacity.isFull()
+        ? entry
+        : { ...entry, allowed: false, reason: 'capacity' }
+    })
     return { allowed: entries.every((entry) => entry.allowed), entries }
   }
 

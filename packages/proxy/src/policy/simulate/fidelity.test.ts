@@ -96,7 +96,7 @@ function spendBlock(currentSpend: number, limit = 100) {
 }
 
 // ---------------------------------------------------------------------------
-// T4.1 The three sentences and the six dimensions
+// T4.1 The three sentences and the seven dimensions
 // ---------------------------------------------------------------------------
 
 describe('the frozen sentences', () => {
@@ -104,10 +104,10 @@ describe('the frozen sentences', () => {
     for (const template of Object.values(FIDELITY_SENTENCES)) expect(PAGE).toContain(template)
   })
 
-  it('name exactly the six dimensions the page lists', () => {
-    expect(FIDELITY_DIMENSIONS).toHaveLength(6)
+  it('name exactly the seven dimensions the page lists', () => {
+    expect(FIDELITY_DIMENSIONS).toHaveLength(7)
     for (const dimension of FIDELITY_DIMENSIONS) expect(PAGE).toContain(`| \`${dimension}\` `)
-    expect(new Set(FIDELITY_DIMENSIONS).size).toBe(6)
+    expect(new Set(FIDELITY_DIMENSIONS).size).toBe(7)
   })
 
   it('render one line per warning, then the skip class, then the unreported class', () => {

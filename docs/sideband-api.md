@@ -38,6 +38,8 @@ For pagination and boolean query fields, the sideband uses tolerant parsing at t
 
 Endpoints in this category: `GET /api/feed`, `GET /api/audit`, `GET /api/approvals`, `GET /api/budgets/:name/events`.
 
+**Large audit records.** `GET /api/feed` and `GET /api/audit` send at most 4 MiB of bodies per page and 1 MiB per record. Every record of the page is still returned, in order. One that does not fit comes without `tool_input`, `evidence_chain` and `upstream_response`, and with `body_omitted_bytes`, their stored size. Read it whole from `GET /api/audit/:id`, or from the export. Tool names over 4 KiB, which only records written by older releases can hold, are shortened in lists and aggregates.
+
 Clients that need a page number compute it as `Math.floor(offset / limit) + 1`.
 
 ### 3. RPC / aggregate endpoints → raw object, unwrapped
@@ -67,6 +69,8 @@ Every 4xx and 5xx response across every endpoint (with the three non-JSON except
 ```json
 { "error": "Human-readable error message" }
 ```
+
+A request refused before it reaches an endpoint, because its path holds a backslash or an encoded dot segment (`%2e%2e`) or its `Host` header is malformed, gets a `400` with an empty body instead.
 
 Some validation errors on POST endpoints additionally include a `details` array; see the individual endpoint sections for specifics.
 
@@ -655,7 +659,7 @@ Searchable, filtered, paginated audit log.
 
 #### GET /api/audit/:id
 
-Look up a single audit record by ID.
+Look up a single audit record by ID. A record whose bodies are over 8 MiB comes in the reduced form described under [Paginated lists](#2-paginated-lists---data--total-n-limit-n-offset-n-), with `body_omitted_bytes`; the export returns it whole.
 
 **Response (200):**
 
@@ -676,6 +680,8 @@ Look up a single audit record by ID.
 #### GET /api/audit/export
 
 Bulk export of audit records as a downloadable attachment. **Not a JSON envelope** — the body is a bare `AuditRecord[]` array (or a CSV document). Returned with `Content-Disposition: attachment; filename="helio-audit-export.<ext>"` so browsers trigger a download.
+
+The response is streamed one record at a time and has no `Content-Length`. Records are never reduced here, so one very large record can exhaust the proxy's heap; see [Very large records](./audit.md#very-large-records). A read failure partway ends the download early, so a JSON export that does not end in `]` is incomplete.
 
 Records are exported oldest-first (ascending `created_at`) — the opposite of the newest-first list endpoints. Combined with the `limit` cap, an export whose filters match more than 10k records returns the oldest 10k.
 
@@ -715,7 +721,7 @@ See [Approval Workflows](./approvals.md) for the full approval model, channel co
 
 #### GET /api/approvals
 
-List approval tickets. Tickets are sorted newest-first by `requested_at` before pagination, so `offset=0` always points at the most recent page regardless of queue depth.
+List approval tickets. Resolved tickets stay listed for up to an hour, within a shared 1 MiB of arguments (see [Approvals](./approvals.md)). Tickets are sorted newest-first by `requested_at` before pagination, so `offset=0` always points at the most recent page regardless of queue depth.
 
 **Query parameters:**
 
@@ -980,6 +986,7 @@ Accept a drifted tool's current definition as its baseline on one upstream door:
 - `409 door_not_primed`: the door has not applied a live `tools/list` yet.
 - `409 not_drifted`: the tool is not drifted; nothing to accept.
 - `409 ambiguous_definition`: the upstream lists the tool more than once; fix the upstream.
+- `409 baseline_limit`: the current definition does not fit the 4 MiB of definitions Helio baselines per upstream; shorten it on the upstream.
 
 ---
 
@@ -1016,7 +1023,7 @@ Get the full evidence + context + completed-tools state for a single resolved [s
 }
 ```
 
-Expired evidence entries are omitted from the `evidence` map in this response. Helio may still keep session-level "seen key" metadata internally so evidence checks can distinguish `evidence_missing` from `evidence_expired` within the same session.
+Expired evidence entries are omitted from the `evidence` map in this response. Helio may still keep session-level "seen key" metadata internally so evidence checks can distinguish `evidence_missing` from `evidence_expired` within the same session. Session state is bounded: a session that has not been used for a while can be dropped to make room, and then reads as empty (see [How much session state Helio keeps](./policies.md#how-much-session-state-helio-keeps)).
 
 **Resource-singleton envelope.**
 
@@ -1026,7 +1033,7 @@ Expired evidence entries are omitted from the `evidence` map in this response. H
 
 #### GET /api/events
 
-Server-Sent Events stream of dashboard events. The stream stays open indefinitely; the server sends a heartbeat every 30 seconds (configurable via `dashboard.sse_heartbeat_interval`) so network-level idle timers do not close the connection. A client that disconnects releases its connection slot immediately. A background sweeper additionally handles clients that stop reading without disconnecting: once such a connection's transport buffers fill, writes to it stop completing, and after three heartbeat intervals without a completed write the sweeper closes the connection — the socket is severed, not merely dropped from the connection count — and frees its slot. On proxy shutdown, active `/api/events` connections are drained and closed before process exit. At most 256 concurrent connections are served per proxy; a `GET` past the bound is refused with `503` and a JSON body (`{"error":"connection capacity reached"}`) and never displaces an established stream. The bound is not configurable. A browser `EventSource` treats the refusal as terminal and does not reconnect, so a refused dashboard tab keeps its last-loaded data until reloaded.
+Server-Sent Events stream of dashboard events. The stream stays open indefinitely; the server sends a heartbeat every 30 seconds (configurable via `dashboard.sse_heartbeat_interval`) so network-level idle timers do not close the connection. A client that disconnects releases its connection slot immediately, and a `HEAD` request holds none. A background sweeper additionally handles clients that stop reading without disconnecting: once such a connection's transport buffers fill, writes to it stop completing, and after three heartbeat intervals without a completed write the sweeper closes the connection — the socket is severed, not merely dropped from the connection count — and frees its slot. On proxy shutdown, active `/api/events` connections are drained and closed before process exit. At most 256 concurrent connections are served per proxy; a `GET` past the bound is refused with `503` and a JSON body (`{"error":"connection capacity reached"}`) and never displaces an established stream. The bound is not configurable. A browser `EventSource` treats the refusal as terminal and does not reconnect, so a refused dashboard tab keeps its last-loaded data until reloaded.
 
 **Authentication:** requires either a valid session cookie or `Authorization: Bearer <secret>`. Query-string token auth is intentionally not supported.
 
@@ -1061,6 +1068,8 @@ Every `4xx` and `5xx` JSON response follows this shape:
 ```
 
 Some POST validation errors include a `details` array of `{ path, message }` entries from Zod; some 409 responses include a `status` field with the current ticket status (the native-ticket 409 carries `resolve_in` instead). The `error` field is always present.
+
+**Request bodies over 64 KiB** are refused on every route with `413` and `{ "error": "request_body_too_large" }`, before authentication and before the body is read.
 
 **Unknown `/api/*` paths** are caught by a dedicated 404 guard and return `{ "error": "Not found" }` with `404`. Unknown paths never fall through to the SPA catch-all (which would otherwise return HTML), so an API client probing the sideband always gets a parseable JSON error.
 

@@ -18,6 +18,7 @@
 import Database from 'better-sqlite3'
 import type { Database as DatabaseType, Statement } from 'better-sqlite3'
 import { StartupError } from '../startup-error.js'
+import { MAX_BASELINED_TOOLS, MAX_DEFINITION_BYTES } from '../policy/annotation-cache.js'
 
 // ---------------------------------------------------------------------------
 // Schema DDL
@@ -75,10 +76,19 @@ ON CONFLICT (upstream, tool) DO UPDATE SET
   accepted_by = excluded.accepted_by
 `
 
+// Sizes first: SQLite answers them without reading the definitions, and an
+// older release may have stored more than fits in memory.
+const HEADS_SQL = `
+SELECT rowid AS rid, octet_length(definition_json) AS bytes
+FROM tool_baselines WHERE upstream = ? ORDER BY first_seen, tool
+`
+
 const LOAD_SQL = `
 SELECT upstream, tool, fingerprint, definition_json, first_seen, last_confirmed, accepted_at, accepted_by
-FROM tool_baselines WHERE upstream = ? ORDER BY tool
+FROM tool_baselines WHERE rowid = ?
 `
+
+const COUNT_SQL = 'SELECT COUNT(*) AS count FROM tool_baselines WHERE upstream = ?'
 
 const FINGERPRINT_SQL = 'SELECT fingerprint FROM tool_baselines WHERE upstream = ? AND tool = ?'
 
@@ -91,7 +101,7 @@ export interface ToolBaselineRow {
   /** The configured upstream name, or null on a singular door. */
   readonly upstream: string | null
   readonly tool: string
-  /** The parsed tool definition the fingerprint was computed from. */
+  /** The tool definition the fingerprint was computed from, parsed when it is read. */
   readonly definition: Record<string, unknown>
   readonly fingerprint: string
   readonly first_seen: string
@@ -121,8 +131,13 @@ export interface ToolBaselineReplacement {
  * undefined on a singular door. Every method is synchronous.
  */
 export interface BaselinePersistence {
-  /** The door's persisted baselines, ordered by tool name. */
+  /**
+   * The door's persisted baselines, the first seen first, up to the number
+   * and the definition text a door keeps. A row that does not fit is skipped.
+   */
   load(upstream: string | undefined): readonly ToolBaselineRow[]
+  /** How many baselines are stored for the door, loaded or not. */
+  count?(upstream: string | undefined): number
   /**
    * Insert baselines for tools seen for the first time, in ONE transaction
    * (all or nothing). An existing row is never overwritten. Returns the
@@ -170,7 +185,9 @@ function storageKey(upstream: string | undefined): string {
 /** Persists tool definition baselines in the audit database. */
 export class ToolBaselineStore implements BaselinePersistence {
   private readonly db: DatabaseType
+  private readonly headsStmt: Statement
   private readonly loadStmt: Statement
+  private readonly countStmt: Statement
   private readonly fingerprintStmt: Statement
   private readonly insertNewTxn: (
     upstream: string,
@@ -189,7 +206,9 @@ export class ToolBaselineStore implements BaselinePersistence {
     this.db.exec(CREATE_TABLE_DDL)
     this.assertRequiredSchema()
 
+    this.headsStmt = this.db.prepare(HEADS_SQL)
     this.loadStmt = this.db.prepare(LOAD_SQL)
+    this.countStmt = this.db.prepare(COUNT_SQL)
     this.fingerprintStmt = this.db.prepare(FINGERPRINT_SQL)
     const insertStmt = this.db.prepare(INSERT_NEW_SQL)
     const confirmStmt = this.db.prepare(CONFIRM_SQL)
@@ -286,17 +305,34 @@ export class ToolBaselineStore implements BaselinePersistence {
   // -------------------------------------------------------------------------
 
   load(upstream: string | undefined): readonly ToolBaselineRow[] {
-    const rows = this.loadStmt.all(storageKey(upstream)) as RawRow[]
-    return rows.map((row) => ({
-      upstream: row.upstream === '' ? null : row.upstream,
-      tool: row.tool,
-      definition: JSON.parse(row.definition_json) as Record<string, unknown>,
-      fingerprint: row.fingerprint,
-      first_seen: row.first_seen,
-      last_confirmed: row.last_confirmed,
-      accepted_at: row.accepted_at,
-      accepted_by: row.accepted_by,
-    }))
+    const rows: ToolBaselineRow[] = []
+    let total = 0
+    const heads = this.headsStmt.iterate(storageKey(upstream)) as Iterable<{
+      rid: number
+      bytes: number
+    }>
+    const chosen: number[] = []
+    for (const { rid, bytes } of heads) {
+      if (chosen.length === MAX_BASELINED_TOOLS) break
+      if (total + bytes > MAX_DEFINITION_BYTES) continue
+      total += bytes
+      chosen.push(rid)
+    }
+    for (const rid of chosen) {
+      const { definition_json: json, ...row } = this.loadStmt.get(rid) as RawRow
+      rows.push({
+        ...row,
+        upstream: row.upstream === '' ? null : row.upstream,
+        get definition() {
+          return JSON.parse(json) as Record<string, unknown>
+        },
+      })
+    }
+    return rows
+  }
+
+  count(upstream: string | undefined): number {
+    return (this.countStmt.get(storageKey(upstream)) as { count: number }).count
   }
 
   insertNew(upstream: string | undefined, rows: readonly NewToolBaseline[], at: string): number {

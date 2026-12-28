@@ -1,3 +1,4 @@
+import { capacitySuggestion } from '../util/key-capacity.js'
 import type { CompiledPolicyRule } from '../policy/types.js'
 import type { PolicyDecision } from '../policy/engine.js'
 import type { EvidenceCheckResult, DependencyCheckResult } from '../evidence/grounding.js'
@@ -144,8 +145,12 @@ export interface BudgetBreachBlock {
   readonly on_exceed: 'deny' | 'require_approval'
   /** ISO-8601 for duration windows; null for session pots (never replenish). */
   readonly reset_at: string | null
-  /** Set when the contributor amount was missing or invalid (fail closed). */
-  readonly reason?: 'invalid_amount'
+  /**
+   * `invalid_amount`: the contributor amount was missing or invalid (fail
+   * closed). `capacity`: the call needs a new pot and no further one can be
+   * tracked. Absent on an ordinary breach.
+   */
+  readonly reason?: 'invalid_amount' | 'capacity'
 }
 
 /** One or more named budgets denied the call (issue #14). */
@@ -453,7 +458,9 @@ export function buildRateLimitedFeedback(
   const windowSeconds = Math.round(result.windowMs / 1_000)
   const resetAt = new Date(result.resetAtMs).toISOString()
 
+  // The rule's own feedback describes its limit, which this call did not reach.
   const suggestion =
+    (result.reason === 'capacity' ? capacitySuggestion('rate limits') : undefined) ??
     decision.matchedRule?.feedback?.suggestion ??
     decision.matchedRule?.feedback?.message ??
     `Rate limit exceeded (${String(result.current)}/${String(result.limit)} calls in ${String(windowSeconds)}s window). Retry after ${resetAt} or reduce call frequency.`
@@ -484,11 +491,14 @@ export function buildToolDriftFeedback(
     ...ruleInfo(undefined),
     action,
     drifted_aspects: aspects,
-    suggestion:
-      `The definition of "${drift.toolName}" changed upstream (${aspects.join(', ')}) after ` +
-      'Helio baselined it. An operator must review the change and accept it with ' +
-      `"helio baseline accept ${drift.toolName}" (add --upstream <name> on a named upstream), ` +
-      'or the upstream can revert the change.',
+    suggestion: aspects.includes('no_baseline')
+      ? `Helio keeps baselines for 10,000 tools and 4 MiB of definitions per upstream, and ` +
+        `"${drift.toolName}" came after that limit, so changes to it cannot be detected. An ` +
+        'operator must reduce the tools the upstream lists, or set policies.on_tool_drift.'
+      : `The definition of "${drift.toolName}" changed upstream (${aspects.join(', ')}) after ` +
+        'Helio baselined it. An operator must review the change and accept it with ' +
+        `"helio baseline accept ${drift.toolName}" (add --upstream <name> on a named upstream), ` +
+        'or the upstream can revert the change.',
     retry_allowed: false,
   }
 }
@@ -576,6 +586,7 @@ export function buildSpendLimitedFeedback(
   const resetAt = new Date(result.resetAtMs).toISOString()
 
   const suggestion =
+    (result.reason === 'capacity' ? capacitySuggestion('spend limits') : undefined) ??
     decision.matchedRule?.feedback?.suggestion ??
     decision.matchedRule?.feedback?.message ??
     `Spend limit exceeded (${String(result.currentSpend)}/${String(result.limit)} ${currency} in ${String(windowSeconds)}s window). Retry after ${resetAt} or reduce spend.`
@@ -614,6 +625,7 @@ function breachBlock(entry: BudgetPeekEntry): BudgetBreachBlock {
     window: entry.budget.windowRaw,
     on_exceed: entry.budget.onExceed,
     reset_at: entry.resetAtMs === null ? null : new Date(entry.resetAtMs).toISOString(),
+    ...(entry.reason ? { reason: entry.reason } : {}),
   }
 }
 
@@ -641,16 +653,20 @@ export function buildBudgetExceededFeedback(
   ]
 
   // Budget-specific by design: a matched rule's feedback describes the RULE
-  // (which may have said allow), not the budget that denied the call.
-  const suggestion =
-    failures.length > 0
+  // (which may have said allow), not the budget that denied the call. What
+  // the agent can act on comes first: its amount, then a real breach.
+  const overspent = breaches.filter((entry) => entry.reason !== 'capacity')
+  const atCapacity = failures.length === 0 && overspent.length === 0 && breaches.length > 0
+  const suggestion = atCapacity
+    ? capacitySuggestion('budgets')
+    : failures.length > 0
       ? `Budget ${failures.map((f) => `"${f.budget.name}"`).join(', ')} could not read a valid spend amount from this call. Retry with a non-negative finite amount in the expected field.`
-      : `Budget ${breaches.map((b) => `"${b.budget.name}"`).join(', ')} would be exceeded by this call. Wait for the window to reset or reduce the amount.`
+      : `Budget ${overspent.map((b) => `"${b.budget.name}"`).join(', ')} would be exceeded by this call. Wait for the window to reset or reduce the amount.`
 
   // Retryability hinges on the actual breaches: duration windows replenish,
   // session pots never do. Invalid amounts are fixable, but only when no
   // session breach would deny the retry anyway.
-  const retryAllowed = breaches.every((entry) => entry.budget.window.kind === 'duration')
+  const retryAllowed = overspent.every((entry) => entry.budget.window.kind === 'duration')
 
   return {
     blocked: true,

@@ -1,5 +1,8 @@
 /* eslint-disable no-console -- audit writer reports errors to stderr */
 import { randomUUID } from 'node:crypto'
+import { boundStoredInput, withTruncationMarker } from './stored-input.js'
+import { withResponseMarker } from './stored-response.js'
+import type { StoredResponse } from './stored-response.js'
 import type { AuditRecordInput } from './types.js'
 import type { AuditStore } from './store.js'
 
@@ -22,16 +25,20 @@ export interface AuditWriterOptions {
   readonly flushIntervalMs?: number
   /** Optional callback invoked when a record enters the in-memory buffer. */
   readonly onPush?: (record: AuditRecordInput, id: string) => void
-  /** Optional callback invoked after a record is successfully persisted. */
+  /**
+   * Optional callback invoked after a record is successfully persisted. Its
+   * `upstream_response` reads as it was stored.
+   */
   readonly onPersist?: (record: AuditRecordInput, id: string) => void
   /** The hash of the config in force at construction; every record that leaves `config_sha256` nullish is stamped with the current value. */
   readonly configSha256?: string
 }
 
-/** A buffered entry: the pre-generated ID paired with the record. */
+/** A buffered entry: the pre-generated ID, the record, and its response as it will be stored. */
 interface BufferEntry {
   readonly id: string
   readonly record: AuditRecordInput
+  readonly response: StoredResponse
 }
 
 /**
@@ -87,12 +94,12 @@ export class AuditWriter {
    * If the buffer reaches the configured threshold, a near-term async flush
    * is scheduled. This keeps request-path latency bounded even under bursty
    * write load.
+   *
+   * `serialized` is `upstream_response` as JSON where the caller has it.
    */
-  push(input: AuditRecordInput, id: string = randomUUID()): void {
+  push(input: AuditRecordInput, id: string = randomUUID(), serialized?: Buffer): void {
     if (this.closed) return
-    const record = this.stamp(input)
-    this.buffer.push({ id, record })
-    this.onPush?.(record, id)
+    this.enqueue(input, id, serialized)
     if (this.buffer.length >= this.bufferSize) {
       this.scheduleFlushSoon()
     }
@@ -106,11 +113,9 @@ export class AuditWriter {
    * A fatal-process crash still invokes the crash-drain hook, which calls
    * `flush()` synchronously before exit.
    */
-  pushImmediate(input: AuditRecordInput, id: string = randomUUID()): void {
+  pushImmediate(input: AuditRecordInput, id: string = randomUUID(), serialized?: Buffer): void {
     if (this.closed) return
-    const record = this.stamp(input)
-    this.buffer.push({ id, record })
-    this.onPush?.(record, id)
+    this.enqueue(input, id, serialized)
     this.scheduleFlushSoon()
   }
 
@@ -125,12 +130,53 @@ export class AuditWriter {
   }
 
   /**
-   * Stamp the active config hash onto a record whose builder left the field
-   * nullish; a record that already carries a hash is passed through. The
-   * stamped record is what `onPush`, the store, and `onPersist` see.
+   * Buffer a record. Its response is turned into the stored text here and not
+   * at the flush: the answer stops being counted once the client has taken
+   * it, and a buffer of parsed answers would hold them past that.
    */
-  private stamp(record: AuditRecordInput): AuditRecordInput {
-    return record.config_sha256 == null ? { ...record, config_sha256: this.configSha256 } : record
+  private enqueue(input: AuditRecordInput, id: string, serialized?: Buffer): void {
+    const prepared = this.prepare(input)
+    const { json, truncation } = this.store.prepareResponse(prepared, serialized)
+    const record = {
+      ...prepared,
+      evidence_chain: withResponseMarker(prepared.evidence_chain, truncation),
+    }
+    this.buffer.push({ id, record: withStoredResponse(record, json), response: { json } })
+    this.onPush?.(record, id)
+  }
+
+  /**
+   * Ready a record for the buffer: bound its arguments, and stamp the active
+   * config hash when its builder left the field nullish (a record that already
+   * carries a hash is passed through). The result is what `onPush`, the store,
+   * and `onPersist` see.
+   *
+   * The bound is applied here and not only at insert, because the request's
+   * bytes stop being counted when the call ends: a buffer of full arguments
+   * would hold them past that. The store applies it again for the records that
+   * reach it without the writer, which changes nothing on these.
+   */
+  private prepare(record: AuditRecordInput): AuditRecordInput {
+    const bounded = this.boundInput(record)
+    return bounded.config_sha256 == null
+      ? { ...bounded, config_sha256: this.configSha256 }
+      : bounded
+  }
+
+  private boundInput(record: AuditRecordInput): AuditRecordInput {
+    try {
+      const { json, truncation } = boundStoredInput(record.tool_input)
+      if (truncation === undefined) return record
+      return {
+        ...record,
+        tool_input: JSON.parse(json) as Record<string, unknown>,
+        evidence_chain: withTruncationMarker(record.evidence_chain, truncation),
+      }
+    } catch {
+      // Arguments nested too deeply to serialize. A push runs on the request
+      // path and must not fail the call, so the insert reports it instead.
+      return record
+    }
   }
 
   /**
@@ -164,6 +210,7 @@ export class AuditWriter {
         (record, id) => {
           this.onPersist?.(record, id)
         },
+        entries.map((e) => e.response),
       )
     } catch (err) {
       // Transaction-level failure — log and continue
@@ -188,4 +235,12 @@ export class AuditWriter {
     this.flush()
     this.store.close()
   }
+}
+
+/** The record with its response behind a getter, so that only the stored text is held. */
+function withStoredResponse(record: AuditRecordInput, json: string | null): AuditRecordInput {
+  return Object.defineProperty({ ...record }, 'upstream_response', {
+    enumerable: true,
+    get: (): unknown => (json === null ? null : (JSON.parse(json) as unknown)),
+  })
 }

@@ -29,6 +29,7 @@ upstream:
   protocol_version: auto # auto | 2025-06-18 | 2026-07-28 (a dated pin skips era probing)
   connect_timeout: '10s' # SSE connect timeout
   request_timeout: '30s' # Upstream request timeout
+  max_response: '8mb' # Largest answer accepted from the upstream (64kb to 64mb)
   forward_headers: [] # Caller x-* headers allowed upstream (default: none)
   # headers:
   #   Authorization: 'Bearer ${UPSTREAM_TOKEN}' # Static upstream auth (HTTP transports)
@@ -37,6 +38,7 @@ listen:
   port: 3000 # Proxy listening port
   host: '127.0.0.1' # Bind address
   allowed_origins: [] # Origins allowed on /mcp and /sse (default: refuse every Origin)
+  max_body: '4mb' # Largest request body on /mcp and /sse (64kb to 64mb)
 
 environment: 'production' # Label for policy matching
 
@@ -146,17 +148,18 @@ the path percent-encoded, and any username and password removed (see
 | `command`          | string   | Conditional | —                 | Command to spawn the MCP server. **Required** when `transport` is `stdio`.                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `args`             | string[] | No          | —                 | Arguments passed to the `command` (stdio only).                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `env`              | object   | No          | (none)            | Variables set in the spawned server's environment on top of the proxy's own (stdio only; an entry overrides the proxy's value). Values support `${VAR}` interpolation. Refused when `transport` is not `stdio`.                                                                                                                                                                                                                                                                             |
-| `connect_timeout`  | duration | No          | `10s`             | Timeout for establishing SSE upstream connections.                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `connect_timeout`  | duration | No          | `10s`             | Longest wait, at start, for the `endpoint` event of an `sse` upstream. It does not limit how long the stream then stays open.                                                                                                                                                                                                                                                                                                                                                               |
 | `request_timeout`  | duration | No          | `30s`             | Timeout for upstream HTTP/SSE POST requests.                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `max_response`     | size     | No          | `8mb`             | Largest answer accepted from this upstream, counted after decompression. A whole number followed by `kb` or `mb` (1,024-based), from `64kb` to `64mb`. See [Response size and memory](#response-size-and-memory).                                                                                                                                                                                                                                                                           |
 | `forward_headers`  | string[] | No          | `[]`              | Explicit allowlist of caller `x-*` headers to forward upstream.                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `headers`          | object   | No          | `{}`              | Static headers sent on every upstream request (HTTP transports). Values support `${VAR}` interpolation. Reserved transport headers are rejected.                                                                                                                                                                                                                                                                                                                                            |
 
 **Transport options:**
 
 - **`streamable-http`** (default) — MCP Streamable HTTP: the server exposes an HTTP endpoint, and Helio acts as a full session-aware MCP client. Against a legacy upstream it forwards each downstream client's `initialize` handshake and wire `Mcp-Session-Id` transparently, in both directions, and sends `MCP-Protocol-Version` on upstream requests; against a modern (2026-07-28) upstream the relay leg takes the modern wire shape instead — see [era detection](#upstream-mcp-era-detection). Every upstream POST also carries `Mcp-Method` mirroring the request's JSON-RPC `method`, aside from Helio's own legacy `initialize` handshake (the internal `initialize`/`notifications/initialized` pair it performs against a legacy upstream, which is deliberately left unstamped), and `Mcp-Name` mirroring `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`), with values encoded per the spec when needed. The same headers are validated on the inbound boundary: a request claiming `MCP-Protocol-Version: 2026-07-28` must carry an agreeing `Mcp-Method` (plus `Mcp-Name` when the body has a name-bearing field) and the `params._meta` protocol-version mirror, and a present `Mcp-Method` or `Mcp-Name` must agree with the body under any version claim, with sentinel-encoded values decoded before comparison; a disagreement is rejected with HTTP 400 and JSON-RPC error `-32020` before any policy evaluation. The wire session id is a transport relay only — it is separate from Helio's [session identity](#session) resolution, and a proxy-resolved identity is never sent upstream as `Mcp-Session-Id` (a session-enforcing upstream would reject an id it did not mint). A caller-supplied `mcp-session-id` request header is never forwarded on either era — relayed legacy traffic carries only the transport relay field's value, and internal legacy traffic only the id the upstream minted for Helio's managed session (or none at all). The `Content-Type` on its request sends always describes the JSON body Helio serialized (a caller- or constructor-supplied value never overrides it), and a caller-supplied `Content-Length` is dropped so the computed length is truthful. The `Accept` on Helio's upstream POSTs (the request sends, the era probe, and the internal `initialize`/`notifications/initialized` pair) always advertises `application/json, text/event-stream`, the two response framings Helio parses; a caller- or constructor-supplied value never overrides it. Responses may be `application/json` or `text/event-stream` (SSE); Helio accepts both, tolerating SSE field lines with or without a space after `:`. For internal session traffic against a legacy upstream, the protocol version comes from the upstream-negotiated `initialize` result; against a modern upstream, internal requests skip the handshake entirely and are tagged `2026-07-28` directly. In direct forwarder or library usage on the legacy leg, Helio preserves an already-present `mcp-protocol-version` request header; on the modern leg the header is always Helio's own `2026-07-28`. Session-enforcing servers (e.g. FastMCP, the official MCP SDKs) work with no server-side configuration changes.
-- **`sse`** — the deprecated HTTP+SSE transport. Helio connects as an SSE client: a GET opens the upstream's event stream, the POST endpoint for messages is learned from the server's `endpoint` event, and JSON-RPC responses are correlated over that stream. The message POST never carries `Mcp-Method` or `Mcp-Name` (both postdate this transport) and never sends a caller-supplied `Mcp-Session-Id` — the wire `Mcp-Session-Id` comes only from the transport relay field. On the message POSTs the `Content-Type` always describes the JSON body Helio serialized (a caller- or constructor-supplied value never overrides it), and a caller-supplied `Content-Length` is dropped so the computed length is truthful. The GET connect always advertises `Accept: text/event-stream`; Helio sets no `Accept` on the message POSTs — a caller- or constructor-supplied value is dropped, and the runtime's own default (`*/*`) is what reaches the wire.
+- **`sse`** — the deprecated HTTP+SSE transport. Helio connects as an SSE client: a GET opens the upstream's event stream, the POST endpoint for messages is learned from the server's `endpoint` event, and the answers to all clients arrive on that one stream (see [Shared upstream connections](#shared-upstream-connections)). Helio opens the stream once, at start: when the upstream closes it, calls fail until the proxy is restarted. It sends the upstream an MCP `ping` every 60 seconds so that a quiet stream is not cut: Node ends one that receives nothing for 300 seconds. The pings appear in the upstream's own logs, and not in the audit trail. The message POST never carries `Mcp-Method` or `Mcp-Name` (both postdate this transport) and never sends a caller-supplied `Mcp-Session-Id` — the wire `Mcp-Session-Id` comes only from the transport relay field. On the message POSTs the `Content-Type` always describes the JSON body Helio serialized (a caller- or constructor-supplied value never overrides it), and a caller-supplied `Content-Length` is dropped so the computed length is truthful. The GET connect always advertises `Accept: text/event-stream`; Helio sets no `Accept` on the message POSTs — a caller- or constructor-supplied value is dropped, and the runtime's own default (`*/*`) is what reaches the wire.
 - **`stdio`** — Spawns the MCP server as a child process and communicates over stdin/stdout. Useful for local servers that don't expose an HTTP endpoint.
-  The child inherits the proxy's environment and working directory; `env` adds or overrides variables for that child only, and a `${VAR}` in one of its values is resolved from the proxy's environment at load time like every other string.
+  The child inherits the proxy's environment and working directory; `env` adds or overrides variables for that child only, and a `${VAR}` in one of its values is resolved from the proxy's environment at load time like every other string. All clients share the one process (see [Shared upstream connections](#shared-upstream-connections)).
 
 > **Note on `202 Accepted` empty-body responses.** Both HTTP transports reply with `HTTP 202 Accepted` and an empty body for fire-and-forget messages: `streamable-http` for JSON-RPC `notifications/*` requests (per JSON-RPC 2.0 §4.1), and `sse` (Helio's downstream `/sse` listener, not `upstream.transport: sse`) for every POSTed message (the actual response arrives on the separate event stream). Permissive HTTP/JSON-RPC clients, the common case, ignore it. If a specific MCP client refuses the empty-body shape, please file an issue.
 
@@ -173,6 +176,30 @@ upstream:
 ```
 [helio] Warning: upstream.url is ignored when transport is "stdio" (the stdio forwarder spawns "command"). Remove the field to silence this warning.
 ```
+
+#### Shared upstream connections
+
+A `stdio` process or an `sse` stream is shared by every client of the proxy, and
+clients choose their JSON-RPC ids without knowing about each other. Helio
+therefore sends each call upstream under a number of its own and puts the
+client's id back on the answer. The server, and its logs, see Helio's numbers.
+They start at a random value each time Helio starts. An answer that arrives after
+its call has ended is dropped.
+
+A `notifications/cancelled` is passed on with the id the server knows, but only
+when it names exactly one waiting call of the same [session](#session). Otherwise
+it is dropped, and the client still gets `202`. That includes:
+
+- a cancellation that arrives after `request_timeout`, when the call no longer waits;
+- with the `meta` identity source, one that does not carry the `clientInfo` of the
+  call in its own `_meta`.
+
+Clients that send no session identity count as one session here, so one of them
+can cancel another's call. With the `meta` identity source, clients with the same
+name and version count as one session too. A session id is not a credential: a
+client that sends another client's id can cancel its calls too. If clients do not
+trust each other, run one Helio process for each; see
+[Clients that share an upstream](../SECURITY.md#clients-that-share-an-upstream).
 
 #### Static request headers
 
@@ -294,8 +321,9 @@ singular schema and its refinements verbatim — plus `name`:
 | `command`          | string   | Conditional | —                 | Command to spawn the MCP server. **Required** when `transport` is `stdio`.                                                                                                                                                                     |
 | `args`             | string[] | No          | —                 | Arguments passed to the `command` (stdio only).                                                                                                                                                                                                |
 | `env`              | object   | No          | (none)            | Variables set in this entry's spawned server on top of the proxy's own environment, as [`upstream.env`](#upstream) (stdio only; refused on other transports).                                                                                  |
-| `connect_timeout`  | duration | No          | `10s`             | Timeout for establishing SSE upstream connections.                                                                                                                                                                                             |
+| `connect_timeout`  | duration | No          | `10s`             | Longest wait, at start, for the `endpoint` event of an `sse` upstream. It does not limit how long the stream then stays open.                                                                                                                  |
 | `request_timeout`  | duration | No          | `30s`             | Timeout for upstream HTTP/SSE POST requests.                                                                                                                                                                                                   |
+| `max_response`     | size     | No          | `8mb`             | Largest answer accepted from this upstream, counted after decompression. A whole number followed by `kb` or `mb` (1,024-based), from `64kb` to `64mb`. See [Response size and memory](#response-size-and-memory).                              |
 | `forward_headers`  | string[] | No          | `[]`              | Explicit allowlist of caller `x-*` headers to forward to this entry's upstream.                                                                                                                                                                |
 | `headers`          | object   | No          | `{}`              | Static headers sent on every request to this entry's upstream — same `${VAR}` interpolation and reserved-header rejections as [`upstream.headers`](#static-request-headers).                                                                   |
 
@@ -377,11 +405,12 @@ nothing about the upstream, the prime or the kill switch; the Docker image's
 HEALTHCHECK uses it. See
 [Availability and Failure Modes](./availability.md#running-under-a-supervisor).
 
-| Field             | Type     | Required | Default     | Description                                                      |
-| ----------------- | -------- | -------- | ----------- | ---------------------------------------------------------------- |
-| `port`            | integer  | No       | `3000`      | Port number (1–65535).                                           |
-| `host`            | string   | No       | `127.0.0.1` | Hostname or IP to bind.                                          |
-| `allowed_origins` | string[] | No       | `[]`        | Origins allowed to send an `Origin` header to `/mcp` and `/sse`. |
+| Field             | Type     | Required | Default     | Description                                                                                                                                                                                |
+| ----------------- | -------- | -------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `port`            | integer  | No       | `3000`      | Port number (1–65535).                                                                                                                                                                     |
+| `host`            | string   | No       | `127.0.0.1` | Hostname or IP to bind.                                                                                                                                                                    |
+| `allowed_origins` | string[] | No       | `[]`        | Origins allowed to send an `Origin` header to `/mcp` and `/sse`.                                                                                                                           |
+| `max_body`        | size     | No       | `4mb`       | Largest request body accepted on `/mcp` and `/sse`. A whole number followed by `kb` or `mb` (1,024-based), from `64kb` to `64mb`. See [Request size and memory](#request-size-and-memory). |
 
 The defaults are what Helio's entry in the official MCP registry
 (`so.helio/helio`) hands a client: it spawns `npx @gethelio/proxy start` and
@@ -485,6 +514,92 @@ version claim but cannot send the standard headers should send a legacy
 `MCP-Protocol-Version` value or a fully conformant modern request; Helio's
 governance evaluates the parsed body either way. The `/sse` transport
 predates the standard request headers and is not validated.
+
+#### Request size and memory
+
+A request body over `max_body` is refused with `413` before Helio parses it. The
+other routes have fixed limits: 1 MiB on `/slack/actions`, and 64 KiB on every
+dashboard route.
+
+Helio also bounds how many body bytes it works on at once, across every route
+on this port. A body counts from the moment it is accepted until its call is
+finished, so a call held on an approval counts for as long as it waits, and so
+does a notification that was already answered `202`.
+
+| Bodies         | Share                                |
+| -------------- | ------------------------------------ |
+| Over 64 KiB    | twice `max_body` (8 MiB by default)  |
+| 64 KiB or less | 2 MiB, separate from the large share |
+
+A request that does not fit its share is refused with `503` and
+`Retry-After: 1`. The shares are separate so that large calls waiting on an
+approver cannot block ordinary ones. At the defaults two calls of 4 MiB, or
+eight of 1 MiB, can be held at once; the next large one gets `503` until one of
+them is decided. Not every MCP client retries a `503`, so raise `max_body` if
+your agents hold several large calls at a time.
+
+On the MCP doors both refusals carry a JSON-RPC error with code `-32600` and no
+`id`. They are logged, at most one line per route every 10 seconds with running
+counts, and they are not audited: no session is known before the body is read.
+
+A client has 30 seconds to send a whole request, on every port Helio listens
+on, and is answered `408` after that. This times only the sending: a call held
+on an approval and an open event stream are not affected.
+
+A waiting call counts as 1 KiB at least, however short its body is, so about
+2,000 calls can wait at once.
+
+#### Response size and memory
+
+An upstream answer over `upstream.max_response` is discarded. By then the tool
+has run, so the client is told that the call was made and must not simply be
+repeated: a JSON-RPC error with `failure_class: upstream_response_too_large` and
+`forwarded: true` (see [A discarded answer](./availability.md#a-discarded-answer)).
+The limit covers every way an answer arrives, Helio's own requests to the
+upstream included. On `stdio` and `sse` upstreams, where calls share one stream,
+only the message that was too long is skipped.
+
+Helio also bounds how many answer bytes it holds at once, from the first byte
+until the client has taken the last. An answer that does not fit **waits**, and
+the wait counts against `request_timeout`.
+
+| Answers        | Share                                                                       |
+| -------------- | --------------------------------------------------------------------------- |
+| Over 64 KiB    | 64 MiB, or two answers of the largest `max_response` when that is more      |
+| 64 KiB or less | 16 MiB, separate from the large share, which they use once this one is full |
+
+A client that stops reading its answer keeps its room for as long as nobody
+needs it. While other answers wait, its connection is closed after about 10
+seconds without progress, or about 60 seconds in all. Helio logs that at most
+once every 10 seconds, with a count.
+
+#### Heap and container size
+
+Helio supports a heap of 640 MiB or more at the default limits. Raising a limit
+raises the heap it needs, because JSON made of many small values takes far more
+memory once parsed than it does on the wire:
+
+| Setting              | Heap needed |
+| -------------------- | ----------- |
+| defaults             | 640 MiB     |
+| `max_response: 16mb` | 800 MiB     |
+| `max_response: 32mb` | 1,120 MiB   |
+| `max_body: 8mb`      | 1,024 MiB   |
+
+In general that is 96 times `max_body`, plus 20 times the largest
+`max_response`, plus 96 MiB. At startup Helio warns when the heap is smaller and
+names the size to use. It starts either way. Node picks its own heap limit from
+the memory it sees, so a small container can fall below the floor; set it
+explicitly there, for example `NODE_OPTIONS=--max-old-space-size=640`.
+
+The heap is not the whole process. Parsing large answers took a proxy with a
+640 MiB heap to about 1.3 GiB of resident memory before it leveled off, so give
+a container at least 2 GiB. Give it more when `max_response` is raised (at `32mb`
+and a 1,120 MiB heap it reached 2.1 GiB), or when many people keep the dashboard
+open: pages a browser has not read yet are held outside the heap.
+
+The heap also decides how many sessions the limits can track. See
+[When a limit cannot track another key](./policies.md#when-a-limit-cannot-track-another-key).
 
 ### environment
 
@@ -898,7 +1013,9 @@ Several fields accept duration strings in the format `<number><unit>`:
 | `h`  | Hours   | `1h` = 1 hour      |
 | `d`  | Days    | `90d` = 90 days    |
 
-Duration strings are used for `approval.timeout`, `audit.retention`, `dashboard.sse_heartbeat_interval`, `upstream.connect_timeout`, `upstream.request_timeout`, rate limit `window`, spend limit `window`, budget `window` and `idle_ttl`, `sdk.evaluation_ttl`, and `escalation_after`.
+Duration strings are used for `approval.timeout`, `audit.retention`, `dashboard.sse_heartbeat_interval`, `upstream.connect_timeout`, `upstream.request_timeout`, rate limit `window`, spend limit `window`, budget `window` and `idle_ttl`, `sdk.evaluation_ttl`, `policies.tool_revalidation.interval` and `max_advertised_ttl`, and `escalation_after`.
+
+Six of these set a timer, and take at most `596h` (about 24.8 days), the longest delay a Node timer can hold: `upstream.connect_timeout`, `upstream.request_timeout`, `approval.timeout`, the `approval.timeout` of a rule or a budget, `policies.tool_revalidation.interval`, and `dashboard.sse_heartbeat_interval`. A longer value is refused when the config is validated. The others take any length.
 
 ## Environment Variable Interpolation
 

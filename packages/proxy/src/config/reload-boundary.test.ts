@@ -169,6 +169,14 @@ describe('diffReloadBoundary', () => {
     expect(diff.restartRequiredPaths).toEqual(['listen'])
   })
 
+  it('requires restart when listen.max_body changes', () => {
+    const previous = minimalConfig()
+    const next = minimalConfig({ listen: { max_body: '8mb' } })
+
+    const diff = diffReloadBoundary(previous, next)
+    expect(diff.restartRequiredPaths).toEqual(['listen'])
+  })
+
   describe('named upstreams (issue #293)', () => {
     const namedConfig = (upstreams: unknown[]): HelioConfig =>
       parseConfig({ version: '1', upstreams, dashboard: { enabled: false } })

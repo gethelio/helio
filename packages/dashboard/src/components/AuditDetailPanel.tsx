@@ -3,6 +3,7 @@ import { formatTimestamp, formatLatency, stringifyForDisplay, truncateForDisplay
 import { PolicyBadge } from './PolicyBadge'
 import { EvidenceChain } from './EvidenceChain'
 import { DetailSection } from './DetailSection'
+import { StoredBodyNote } from './StoredBodyNote'
 
 // ---------------------------------------------------------------------------
 // Props
@@ -25,7 +26,9 @@ export function AuditDetailPanel({
   detailError,
   onClose,
 }: AuditDetailPanelProps) {
-  const toolInputPreview = selectedRecord ? stringifyForDisplay(selectedRecord.tool_input) : null
+  const toolInputPreview = selectedRecord?.tool_input
+    ? stringifyForDisplay(selectedRecord.tool_input)
+    : null
   const upstreamResponsePreview =
     selectedRecord?.upstream_response != null
       ? stringifyForDisplay(selectedRecord.upstream_response)
@@ -143,14 +146,17 @@ export function AuditDetailPanel({
 
               {/* Input parameters */}
               <DetailSection label="Input Parameters">
-                <pre className="max-h-64 overflow-auto whitespace-pre-wrap wrap-break-word rounded bg-gray-50 p-2 text-xs">
-                  {toolInputPreview?.text}
-                </pre>
+                {toolInputPreview && (
+                  <pre className="max-h-64 overflow-auto whitespace-pre-wrap wrap-break-word rounded bg-gray-50 p-2 text-xs">
+                    {toolInputPreview.text}
+                  </pre>
+                )}
                 {toolInputPreview?.truncated && (
                   <p className="mt-1 text-[11px] text-amber-700">
                     Input payload preview is truncated for readability.
                   </p>
                 )}
+                <StoredBodyNote record={selectedRecord} />
               </DetailSection>
 
               {/* Evidence chain */}

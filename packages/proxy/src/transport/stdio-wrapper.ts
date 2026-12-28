@@ -1,14 +1,13 @@
 import { spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
+import type { Readable } from 'node:stream'
 import { PendingRequests } from '../mcp/pending-requests.js'
+import { LineReader } from '../upstream/bounded-reader.js'
+import type { LinePart } from '../upstream/bounded-reader.js'
+import { MessageInbox } from '../upstream/message-inbox.js'
+import { DEFAULT_MAX_RESPONSE_BYTES, ResponseBudget } from '../upstream/response-budget.js'
 import { helioLogTag } from '../util/log-label.js'
-import type {
-  McpForwarder,
-  McpRequest,
-  McpResponse,
-  ForwardResult,
-  JsonRpcResponse,
-} from '../mcp/types.js'
+import type { McpForwarder, McpRequest, McpResponse, ForwardResult } from '../mcp/types.js'
 
 const DEFAULT_MAX_RETRIES = 3
 const DEFAULT_RETRY_DELAY_MS = 1000
@@ -33,6 +32,10 @@ export interface StdioForwarderOptions {
   retryDelayMs?: number
   /** Timeout in milliseconds for individual requests. */
   requestTimeoutMs?: number
+  /** Largest accepted line of output, in bytes. Default: 8 MiB. */
+  maxResponseBytes?: number
+  /** Answer bytes in flight, shared with every other upstream and door. Default: its own. */
+  responseBudget?: ResponseBudget
   /**
    * The operator-chosen upstream entry name (multi-upstream mode). Unset in
    * singular mode — the death line then keeps its bare `[helio]` tag.
@@ -54,9 +57,10 @@ export class StdioForwarder implements McpForwarder {
   private readonly retryDelayMs: number
   private readonly pending: PendingRequests
   private readonly logTag: string
+  private readonly maxResponseBytes: number
+  private readonly responseBudget: ResponseBudget
 
   private child: ChildProcess | null = null
-  private buffer = ''
   private retryCount = 0
   private dead = false
   private closing = false
@@ -69,6 +73,9 @@ export class StdioForwarder implements McpForwarder {
     this.retryDelayMs = options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS
     this.pending = new PendingRequests(options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS)
     this.logTag = helioLogTag(options.upstreamName)
+    this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
+    this.responseBudget =
+      options.responseBudget ?? ResponseBudget.forMaxResponse(this.maxResponseBytes)
   }
 
   /**
@@ -80,7 +87,6 @@ export class StdioForwarder implements McpForwarder {
    * and `close()` owns the child from there.
    */
   start(signal?: AbortSignal): Promise<void> {
-    this.buffer = ''
     if (signal?.aborted) {
       this.closing = true
       return Promise.reject(new Error('stdio forwarder start aborted'))
@@ -114,9 +120,7 @@ export class StdioForwarder implements McpForwarder {
         signal?.removeEventListener('abort', onAbort)
       }
 
-      child.stdout.on('data', (chunk: Buffer) => {
-        this.onData(chunk.toString('utf-8'))
-      })
+      this.readMessages(child.stdout)
 
       child.on('spawn', () => {
         this.retryCount = 0
@@ -151,20 +155,23 @@ export class StdioForwarder implements McpForwarder {
       throw new Error('stdio forwarder not started')
     }
 
-    // Build clean JSON-RPC body (strip MCP-level fields)
-    const body: Record<string, unknown> = {
-      jsonrpc: request.jsonrpc,
-      method: request.method,
+    const line = (message: McpRequest, id?: number): string => {
+      // Build clean JSON-RPC body (strip MCP-level fields)
+      const body: Record<string, unknown> = {
+        jsonrpc: message.jsonrpc,
+        method: message.method,
+      }
+      if (id !== undefined) body['id'] = id
+      if (message.params !== undefined) body['params'] = message.params
+      return JSON.stringify(body) + '\n'
     }
-    if (request.id !== undefined) body['id'] = request.id
-    if (request.params !== undefined) body['params'] = request.params
 
-    const line = JSON.stringify(body) + '\n'
+    const relayed = this.pending.toRelay(request)
 
     // Notifications (missing id) — fire and forget
-    if (request.id === undefined) {
+    if (request.id === undefined || !relayed) {
       const start = performance.now()
-      stdin.write(line)
+      if (relayed) stdin.write(line(relayed))
       const durationMs = performance.now() - start
       const response: McpResponse = {
         status: 200,
@@ -175,10 +182,13 @@ export class StdioForwarder implements McpForwarder {
     }
 
     const start = performance.now()
-    const responsePromise = this.pending.add(request.id)
-    stdin.write(line)
+    const { wireId, response: answer } = this.pending.add({
+      ...request,
+      id: request.id,
+    })
+    stdin.write(line(relayed, wireId))
 
-    const jsonRpcResponse = await responsePromise
+    const jsonRpcResponse = await answer
     const durationMs = performance.now() - start
 
     const response: McpResponse = {
@@ -215,41 +225,57 @@ export class StdioForwarder implements McpForwarder {
     })
   }
 
-  /** Handle incoming data from child stdout, buffering partial lines. */
-  private onData(chunk: string): void {
-    this.buffer += chunk
-    const lines = this.buffer.split('\n')
-    // Keep the last element — it's either an incomplete line or an empty string
-    this.buffer = lines.pop() ?? ''
+  /**
+   * Read a child's stdout line by line. An answer that has to wait for room
+   * pauses the stream, and what already arrived is read after it, in order.
+   * Many calls share this stream, so nothing thrown over one line may leave
+   * here: it would end the process, or strand the lines behind it.
+   */
+  private readMessages(stdout: Readable): void {
+    const lines = new LineReader(this.maxResponseBytes)
+    const inbox = new MessageInbox({
+      pending: this.pending,
+      budget: this.responseBudget,
+      maxBytes: this.maxResponseBytes,
+      logTag: this.logTag,
+    })
+    const chunks: Buffer[] = []
+    let reading = false
 
-    for (const line of lines) {
-      if (line.trim().length === 0) continue
-      this.onLine(line)
+    const fail = (error: unknown): void => {
+      // eslint-disable-next-line no-console -- operational error logging
+      console.error(`${this.logTag} Could not handle a line of stdio output: ${String(error)}`)
     }
-  }
-
-  /** Process a complete line from stdout. */
-  private onLine(line: string): void {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(line)
-    } catch {
-      // Non-JSON output from child — ignore
-      return
+    const handle = async (part: LinePart): Promise<void> => {
+      try {
+        const waiting = receive(inbox, part)
+        if (!waiting) return
+        stdout.pause()
+        await waiting
+      } catch (error) {
+        fail(error)
+      } finally {
+        if (stdout.isPaused()) stdout.resume()
+      }
+    }
+    const read = async (): Promise<void> => {
+      if (reading) return
+      reading = true
+      for (let chunk = chunks.shift(); chunk; chunk = chunks.shift()) {
+        try {
+          for (const part of lines.push(chunk)) await handle(part)
+        } catch (error) {
+          // The splitter itself: it could not get the memory for a line.
+          fail(error)
+        }
+      }
+      reading = false
     }
 
-    if (parsed === null || typeof parsed !== 'object') return
-
-    const obj = parsed as Record<string, unknown>
-    const id = obj['id']
-    if (id === undefined) {
-      // Notification from server — discard
-      return
-    }
-
-    if (typeof id === 'string' || typeof id === 'number' || id === null) {
-      this.pending.resolve(id, parsed as JsonRpcResponse)
-    }
+    stdout.on('data', (chunk: Buffer) => {
+      chunks.push(chunk)
+      void read()
+    })
   }
 
   /** Handle unexpected child process exit (crash). */
@@ -272,5 +298,19 @@ export class StdioForwarder implements McpForwarder {
       )
       this.pending.rejectAll(new Error('stdio forwarder is dead (max retries exceeded)'))
     }
+  }
+}
+
+/** Hand one part of the output on. A returned promise means there is no room for it yet. */
+function receive(inbox: MessageInbox, part: LinePart): Promise<void> | undefined {
+  switch (part.kind) {
+    case 'line':
+      return part.bytes.length === 0 ? undefined : inbox.deliver(part.bytes)
+    case 'overflow':
+      inbox.overflowed(part.head)
+      return undefined
+    case 'dropped':
+      inbox.dropped(part.tail)
+      return undefined
   }
 }

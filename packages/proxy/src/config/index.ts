@@ -1,4 +1,10 @@
-export { parseDuration, isSingularConfig, isNamedConfig } from './schema.js'
+export {
+  parseByteSize,
+  parseDuration,
+  isSingularConfig,
+  isNamedConfig,
+  largestMaxResponse,
+} from './schema.js'
 export type {
   HelioConfig,
   SingularHelioConfig,

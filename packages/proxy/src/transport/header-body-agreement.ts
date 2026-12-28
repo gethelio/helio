@@ -38,6 +38,7 @@ import {
 } from '../mcp/protocol-version.js'
 import { decodeSentinelValue, nameBearingField } from '../upstream/standard-headers.js'
 import { MCP_META_PROTOCOL_VERSION_KEY } from '../upstream/upstream-session-manager.js'
+import { displayCap } from '../util/display-cap.js'
 
 /** Everything the agreement check reads, already extracted from the wire. */
 export interface HeaderBodyAgreementInput {
@@ -72,14 +73,6 @@ export interface HeaderMismatchEvidence {
 export type HeaderBodyAgreementResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly reason: string; readonly evidence: HeaderMismatchEvidence }
-
-/** Longest echoed value in a rejection reason; the audit record carries the full truth. */
-const DISPLAY_CAP_CHARS = 256
-
-function displayCap(value: string): string {
-  if (value.length <= DISPLAY_CAP_CHARS) return value
-  return `${value.slice(0, DISPLAY_CAP_CHARS)}… (truncated)`
-}
 
 /**
  * Read an own field off parsed-JSON data. Inbound params come from

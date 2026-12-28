@@ -19,6 +19,241 @@ Maintainer notes:
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-28
+
+### Fixed
+
+- **An `sse` upstream keeps working after `connect_timeout`** (#555). In every
+  release so far, the event stream was cut `upstream.connect_timeout` after start
+  (10 seconds by default), and every later call failed with
+  `SSE forwarder not connected` until the proxy was restarted. The timeout now ends
+  with the upstream's `endpoint` event. The `'24d'` workaround is no longer needed.
+- **A quiet `sse` upstream stays connected** (#555). Node ends a stream that
+  receives nothing for 300 seconds, which cut off an upstream that sends no
+  keepalives of its own. Helio now sends an `sse` upstream an MCP `ping` every 60
+  seconds. The upstream's logs show it; the audit trail does not, and it uses no
+  limit or budget.
+- **A stream that ends during a call no longer stops the proxy.** When an `sse`
+  upstream closed its event stream before it had answered the message POST of a
+  call, the proxy exited with
+  `Unhandled promise rejection: Error: SSE stream ended`, and the call had no audit
+  row. Now only the calls in flight fail. Helio still does not open the stream
+  again: an `sse` upstream that closes it needs a proxy restart.
+- **A very long approval timeout no longer ends at once** (#558). A duration over
+  about 24.8 days does not fit a Node timer, which then fires after 1 ms. With
+  `approval.timeout: '30d'` and `default_on_timeout: allow`, a tool that needed
+  approval ran without one; with `deny`, every approval was refused as timed out.
+  The same overflow made every call time out (`upstream.request_timeout`), and made
+  Helio send `tools/list` or dashboard heartbeats without a pause
+  (`policies.tool_revalidation.interval`, `dashboard.sse_heartbeat_interval`).
+  Such values are now refused, see below.
+- **A malformed duration is reported by name** (#543). In
+  `policies.tool_revalidation.interval`, and in the approval durations when the
+  dashboard is disabled, it ended validation with a bare `Invalid duration string`.
+  The message now names the setting and the format.
+
+### Changed
+
+- **Durations over `596h` are refused where they set a timer** (#558). Helio does
+  not start, and a hot reload keeps the running policy, when one of these is
+  longer: `upstream.connect_timeout`, `upstream.request_timeout`,
+  `approval.timeout` (also on a rule or a budget),
+  `policies.tool_revalidation.interval` and `dashboard.sse_heartbeat_interval`.
+  **Check these before you upgrade:** except for `connect_timeout` on an `sse`
+  upstream, such a config started before, but the setting did not do what it said.
+  Retention, limit and budget windows are not affected.
+
+## [0.18.1] - 2026-12-27
+
+### Security
+
+- **Clients that share a `stdio` or `sse` upstream get their own answers**
+  (GHSA-5pqj-5hrx-2hgh). In every release up to 0.18.0 the answers of such an
+  upstream were matched to calls by the JSON-RPC `id` that the client chose. When
+  two clients used the same id at the same time, one could get the answer to the
+  other's call, and the audit trail recorded it that way. A client could do this
+  on purpose. `streamable-http` upstreams are not affected.
+  - Every call now goes upstream under a number of Helio's own that is not used
+    again, and the answer gets the client's id back. The numbers start at a random
+    value. The logs of a `stdio` or `sse` server show them in place of the ids that
+    clients sent.
+  - A late answer to a call that timed out is dropped. Before, a new call with the
+    same id could get it.
+  - A client that disconnects, or a message the upstream refuses, ends only its own
+    call.
+  - A `notifications/cancelled` is passed on only when it names exactly one waiting
+    call of the same session, also when it is sent with an `id`. Clients without a session identity count as one
+    session, and a session id is not a credential. See
+    [SECURITY.md](SECURITY.md#clients-that-share-an-upstream).
+
+### Changed
+
+- On `stdio` and `sse` upstreams, a cancellation that arrives after Helio's own
+  `request_timeout` no longer reaches the server, because the call is no longer
+  waiting. With `session.identity: meta`, neither does one without the
+  `clientInfo` of its call.
+- On `stdio` and `sse` upstreams, a message with a `method` member is a request or
+  notification of the server's own and is never taken for the answer to a call. If
+  a server puts a `method` on its real answers, those calls now time out.
+
+## [0.18.0] - 2026-12-26
+
+### Security
+
+- **Upstream answers and the state that calls leave behind are limited**
+  (GHSA-2mfw-9vrc-9gwq). In every release up to 0.17.0 a large or compressed
+  answer, clients that do not read, many session ids, or a long list of tools
+  could exhaust the proxy's memory and end the process, which stops governance
+  on every port. A long enough list of tools ended it again at every restart.
+  The session ids needed no credentials.
+  - An answer over the new `upstream.max_response` is discarded (default `8mb`,
+    from `64kb` to `64mb`, per upstream, needs a restart). The agent is told that
+    the call was made: `failure_class: upstream_response_too_large`,
+    `forwarded: true`, `retry_allowed: false`. The call keeps its audit record,
+    and what it charged stays charged.
+  - The answer bytes held at once are bounded. An answer that does not fit waits.
+    A client that stops reading is disconnected, but only while others wait.
+  - Rate limits, spend limits and budgets each track 10,000 keys for every 512 MiB
+    of heap. Past that a call that needs a new key is refused and says why. No
+    tracked key is dropped, so no spent limit is given back.
+  - Session state is limited to 8 MiB in all and 2 MiB per session. A full session
+    gets `507` from `POST /evidence` and `POST /context`; when all are full the one
+    unused for longest is dropped, and rules that need what it held deny.
+  - Tool baselines are limited to 10,000 tools and 4 MiB of definitions per
+    upstream. Past that, calls to a tool without a baseline are handled as drift.
+  - On the adapter API, pending evaluations hold 8 MiB (was 64 MiB), tool
+    definitions 4 MiB over all origins, distinct senders follow the heap (was
+    50,000), and the latest 50,000 finished evaluations are remembered.
+- **An answer nested too deeply to relay leaves an audit record.** The tool had
+  run, the client got a bare `500`, and the trail had nothing.
+
+### Changed
+
+- **Helio needs a heap of 640 MiB or more** at the default limits (was 512 MiB),
+  and a container of at least 2 GiB (was 1.5 GiB). It warns at startup when the
+  heap is too small, and starts either way. In a small container, set
+  `NODE_OPTIONS=--max-old-space-size=640`.
+- The audit trail stores a response over 256 KiB without its large fields and
+  marks the record in `evidence_chain.upstream_response_truncated`. The client
+  still gets the answer whole.
+- A drift record stores a changed value over 4 KiB as its size and digest.
+
+### Fixed
+
+- The heap warning at startup no longer reads too small a heap in a container with
+  2 GiB of memory or less, where it asked for a size that was already set.
+
+## [0.17.0] - 2026-12-25
+
+### Security
+
+- **Request bodies are limited in size, and in how many are handled at once**
+  (GHSA-jmw6-fhp3-5m83). In every release up to 0.16.1 a request could exhaust
+  the proxy's memory and end the process, which stops governance on every port.
+  No credentials were needed, and a web page the operator visits could send one
+  to the dashboard login.
+  - `/mcp` and `/sse` refuse a body over the new `listen.max_body` with `413`
+    (default `4mb`, from `64kb` to `64mb`, needs a restart). `/slack/actions`
+    takes 1 MiB and every dashboard route 64 KiB.
+  - The main port also bounds the body bytes it works on at once and answers
+    `503` with `Retry-After: 1` past that. Calls held on an approval count.
+  - A client has 30 seconds to send a whole request, on every port.
+  - A `tools/call` whose tool name is longer than 1,024 characters is refused
+    and recorded as `tool_name_too_long`.
+  - The audit trail stores arguments over 64 KiB without their large fields and
+    marks the record in `evidence_chain.tool_input_truncated`. Policy, approvers
+    and the upstream still see the whole call.
+  - The feed and the audit list bound the bodies they send, so a database that
+    already holds very large records can be read. The dashboard export is
+    streamed and still returns every record whole, so read a record of tens of
+    MiB with `helio export`, outside the proxy's process.
+
+### Changed
+
+- **Helio needs a heap of 512 MiB or more** at the default `listen.max_body`.
+  It warns at startup when the heap is too small for the setting. In a small
+  container, set the heap with `NODE_OPTIONS=--max-old-space-size=512`.
+- **A list row can come without its bodies.** On `GET /api/feed`,
+  `GET /api/audit` and `GET /api/audit/:id`, a record too large to send has no
+  `tool_input`, `evidence_chain` or `upstream_response`, and carries
+  `body_omitted_bytes`.
+- **`helio policy simulate` has a seventh fidelity dimension,**
+  `call arguments`, for calls whose stored arguments were truncated and whose
+  candidate policy reads them. They count as unverified.
+- **Resolved approval tickets keep at most 1 MiB of arguments** between them, so
+  one can leave the approvals list before its hour is up.
+
+## [0.16.1] - 2026-12-24
+
+### Changed
+
+- **Two config errors say more than `Invalid input`.** An entry under
+  `session.identity` with a missing or unknown `source` now lists the accepted
+  values
+  (`Invalid discriminator value. Expected 'header' | 'meta' | 'legacy_header'`),
+  and an unknown key inside a `match.metadata` condition is named. Which
+  configs are accepted is unchanged.
+
+### Fixed
+
+- **An output path that cannot be written is refused in one line.**
+  `helio init -o` and `helio report activation --out` pointed at a path that
+  cannot be written (a missing directory, a directory in the file's place, a
+  read-only directory) now print one line naming the path and the error code,
+  the line `helio init --demo` already prints, for example
+  `Error: cannot write missing/helio.yaml (ENOENT).`
+  and exit 1, where they printed an unhandled-rejection stack before. Neither
+  command creates the directory. `helio report activation` refuses a missing
+  directory, or a file where the directory should be, before it opens the
+  audit database; `helio init` prints no dashboard secret when its write is
+  refused.
+
+### Security
+
+- **`hono` `4.13.7` → `4.13.28`, `@hono/node-server` `2.0.12` → `2.1.13`**, the
+  first versions no published advisory affects. The advisories that reach Helio:
+  - GHSA-mw99-gmf7-9h45 (high): a `HEAD` request to a streaming route left the
+    stream open. `HEAD` on `/sse` and `/api/events` no longer holds a slot.
+  - GHSA-39q9-qp46-w8xg: the request size limit did not bound the memory a
+    chunked body could take.
+  - GHSA-jpvv-r467-5p4w, GHSA-2qhq-466j-6xf6 and GHSA-9p9w-j23h-x3px: a request
+    could pass a path rule in a reverse proxy and reach another path behind it.
+
+  The proxy, dashboard and sideband ports now answer `400` when the path holds
+  a backslash or an encoded dot segment (`%2e%2e`), or when the `Host` header
+  would change the path. A backslash in the query string is still accepted. A `POST` to a
+  dashboard asset gets a `404` instead of the file.
+
+- **`zod` `4.3.6` → `4.6.6`** (GHSA-mrhx-c7xc-m3w5: validating an oversized
+  collection could exhaust memory). zod validates `helio.yaml` and the request
+  bodies of the sideband and dashboard APIs. zod 4.5 began running further
+  checks after an unknown key, so the config schema now holds its cross-field
+  checks back until the keys are clean: a typo is still reported once, as the
+  typo.
+- **`axios` lifted to `1.22.0`, `follow-redirects` to `1.16.2`** (eight high
+  advisories in axios: GHSA-6746-99mh-37fc, GHSA-96x6-9jq2-jqcp,
+  GHSA-wwgw-vggh-5g74, GHSA-g987-ghpm-49w8, GHSA-2m9r-3c99-8x45,
+  GHSA-hxh7-q3v4-r388, GHSA-r7r7-378m-mqq3 and GHSA-vwp8-gcp6-rrjw; three in
+  follow-redirects, which let credential headers follow a cross-origin
+  redirect: GHSA-q3jh-wrc6-jgq8, GHSA-8r9p-f939-6h3c and
+  GHSA-mrwp-f3q8-3g9p). The Slack SDK's HTTP transport is the one path, used
+  only under a configured Slack channel. GHSA-5gxj-9r28-x6r4 (medium) has no
+  patched axios version; it is in the fetch adapter, which that path does not
+  use.
+- **`react-router` `7.18.2` → `7.18.5`, `es-toolkit` refreshed to `1.54.0`**,
+  both in the dashboard bundle (GHSA-2rq8-3rm6-2w8f and GHSA-qhgm-jj2j-75wj:
+  faults of the router's framework mode, which the dashboard does not use;
+  GHSA-x8j4-g9rr-8j87: slow route matching on a path with many trailing
+  slashes; GHSA-mc5p-3gj7-h877: code injection through the options of
+  es-toolkit's `template`, which the dashboard does not use).
+- **Development-only packages lifted past two critical and eleven high
+  advisories:** `vite` `6.4.6`, `cross-spawn` `7.1.2`,
+  `@modelcontextprotocol/sdk` `1.32.0`, `undici` `7.30.4`, `body-parser`
+  `2.4.0` and `parse5` `8.1.1`. None reaches the shipped proxy or the
+  dashboard bundle.
+
+## [0.16.0] - 2026-10-19
+
 ### Added
 
 - **The policy generation model and its `policy_generation` audit record.**
@@ -2050,7 +2285,13 @@ Helio's first public release.
 - Secret scanning is now part of the default quality gate (pre-commit + CI),
   designed to prevent accidental credential commits before merge.
 
-[Unreleased]: https://github.com/gethelio/helio/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/gethelio/helio/compare/v0.18.2...HEAD
+[0.18.2]: https://github.com/gethelio/helio/compare/v0.18.1...v0.18.2
+[0.18.1]: https://github.com/gethelio/helio/compare/v0.18.0...v0.18.1
+[0.18.0]: https://github.com/gethelio/helio/compare/v0.17.0...v0.18.0
+[0.17.0]: https://github.com/gethelio/helio/compare/v0.16.1...v0.17.0
+[0.16.1]: https://github.com/gethelio/helio/compare/v0.16.0...v0.16.1
+[0.16.0]: https://github.com/gethelio/helio/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/gethelio/helio/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/gethelio/helio/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/gethelio/helio/compare/v0.13.0...v0.13.1

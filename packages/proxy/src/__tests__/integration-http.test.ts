@@ -668,6 +668,7 @@ describe('Static upstream headers', () => {
         url: `http://127.0.0.1:${String(upstreamServer.port)}/mcp`,
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
         headers: { Authorization: 'Bearer integration-token' },
       },
     })

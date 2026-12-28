@@ -140,7 +140,7 @@ A breach of an `on_exceed: deny` budget returns `decision: "budget_exceeded"` �
 }
 ```
 
-Counters are consumed here (not at `/evaluate`), and only when the call actually ran (`success`/`error`, not `not_executed`). `/audit` is **idempotent on `evaluation_id`**: an identical replay returns `200 { already_finalized: true }` with no double-consumption, so a network retry after a lost response is safe. Finalized ids are remembered for one `sdk.evaluation_ttl` after finalization; past that window a replay gets `404 evaluation_unknown`. A different payload under the same id is an adapter bug → `409 evaluation_conflict`.
+Counters are consumed here (not at `/evaluate`), and only when the call actually ran (`success`/`error`, not `not_executed`). `/audit` is **idempotent on `evaluation_id`**: an identical replay returns `200 { already_finalized: true }` with no double-consumption, so a network retry after a lost response is safe. Finalized ids are remembered for one `sdk.evaluation_ttl` after finalization, the latest 50,000 of them; after that a replay gets `404 evaluation_unknown`. Nothing is counted twice either way. A different payload under the same id is an adapter bug → `409 evaluation_conflict`.
 
 **Decision finalization.** `deny`, `rate_limited`, `spend_limited`, `budget_exceeded`, and `dry_run` are **terminal at `/evaluate`** — their audit record is written immediately, so completeness never depends on the adapter calling `/audit`. A later `/audit` for such an evaluation returns `200 { finalized_by: "evaluate" }` and accepts any payload, so adapters may audit unconditionally (within the same one-TTL window).
 
@@ -156,7 +156,7 @@ Rules:
 
 - **Success-only.** Evidence is written only when `status: "success"`. On `error`/`not_executed` it is ignored (a failed tool must not ground later calls).
 - **First-finalize-only.** Evidence is written once, on the first `/audit`; idempotent replays never re-write (no TTL reset).
-- **Every per-entry failure is soft — never request-fatal.** The audit always finalizes `201`; per-entry outcomes are reported in the response `evidence` array as `{ evidence_key, stored, reason? }`. Reasons: `key_not_in_policy_allowlist` (the key is not named by any `evidence.requires` rule), `too_large` (`evidence_data` over 64 KiB), `too_many` (more than 16 entries — the excess is dropped), `no_session` (the evaluation had no `session_id`), `evidence_unavailable` (this deployment runs governance without an evidence store), `closed` (the store is shutting down). **A rejected key still finalizes the audit with `201`** — the only signal is the per-entry outcome — and its evidence is not stored, so a later grounded `/evaluate` will fail closed. Make sure every key you populate is named by an `evidence.requires` rule.
+- **Every per-entry failure is soft — never request-fatal.** The audit always finalizes `201`; per-entry outcomes are reported in the response `evidence` array as `{ evidence_key, stored, reason? }`. Reasons: `key_not_in_policy_allowlist` (the key is not named by any `evidence.requires` rule), `too_large` (`evidence_data` over 64 KiB), `too_many` (more than 16 entries — the excess is dropped), `no_session` (the evaluation had no `session_id`), `evidence_unavailable` (this deployment runs governance without an evidence store), `session_full` (the session already holds 2 MiB of state), `closed` (the store is shutting down). **A rejected key still finalizes the audit with `201`** — the only signal is the per-entry outcome — and its evidence is not stored, so a later grounded `/evaluate` will fail closed. Make sure every key you populate is named by an `evidence.requires` rule.
 - **Idempotency.** Evidence is part of the `/audit` idempotency hash (order-independent): an identical retry replays cleanly, but the same `evaluation_id` with divergent evidence is `409 evaluation_conflict`.
 
 **Other responses:** `404 evaluation_unknown`, `404 evaluation_expired` (the decision aged out — see below), `409 approval_unresolved` (resolve the approval first; **retryable** with short backoff).
@@ -170,16 +170,18 @@ Rules:
 
 A token-bearing adapter is in the threat model, so several caller-controlled growth vectors are bounded. Breaches fail closed (the call is refused, never silently dropped):
 
-| Budget                          | Limit           | On breach                                                                 |
-| ------------------------------- | --------------- | ------------------------------------------------------------------------- |
-| Distinct origins                | 32              | `400 origin_limit_exceeded`                                               |
-| Baselined tools per origin      | 1,024           | `400 tool_baseline_limit` (first-seen only; existing tools keep updating) |
-| `tool_input` (serialized)       | 64 KiB          | `413`                                                                     |
-| `metadata` (serialized)         | 4 KiB           | `413`                                                                     |
-| Pending evaluations             | 10,000 / 64 MiB | `503 evaluation_backlog_full`                                             |
-| Distinct `sender_id` limit keys | 50,000          | `503 limit_capacity_exhausted`                                            |
+| Budget                          | Limit                                    | On breach                                                                       |
+| ------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------- |
+| Distinct origins                | 32                                       | `400 origin_limit_exceeded`                                                     |
+| Baselined tools per origin      | 1,024                                    | `400 tool_baseline_limit` (first-seen only; existing tools keep updating)       |
+| Tool definitions, all origins   | 4 MiB                                    | `400 tool_baseline_limit` (first-seen only)                                     |
+| `tool_input` (serialized)       | 64 KiB                                   | `413`                                                                           |
+| `metadata` (serialized)         | 4 KiB                                    | `413`                                                                           |
+| Pending evaluations             | 10,000 / 8 MiB of arguments and metadata | `503 evaluation_backlog_full`                                                   |
+| Finished evaluations remembered | 50,000                                   | none: the oldest is forgotten, and a replay of it gets `404 evaluation_unknown` |
+| Distinct `sender_id` limit keys | 10,000 per 512 MiB of heap               | `503 limit_capacity_exhausted`                                                  |
 
-The `sender_id` budget is a **reservation registry**: because `sender_id` is caller-minted, a new sender key is reserved at `/evaluate` (pre-execution, so it can fail closed) and released once its limiter or budget bucket empties. It is scoped to sender-derived keys only — `sender:*` rule-limit keys and `budget:<name>:sender:*` budget buckets — so a flood of sender ids can never starve the structural MCP path's `tool`/`session` limits. A sender that exercises several sender-keyed rules or budgets holds one slot per exercised bucket.
+The `sender_id` budget is a **reservation registry**: because `sender_id` is caller-minted, a new sender key is reserved at `/evaluate` (pre-execution, so it can fail closed) and released once its limiter or budget bucket empties. It is scoped to sender-derived keys only — `sender:*` rule-limit keys and `budget:<name>:sender:*` budget buckets — and the registry admits as many as one limiter can hold. Sender keys and session keys are tracked in the same tables, so senders that fill one also keep new sessions out of it until their windows pass; keys already tracked, `tool` keys included, are unaffected (see [When a limit cannot track another key](./policies.md#when-a-limit-cannot-track-another-key)). A sender that exercises several sender-keyed rules or budgets holds one slot per exercised bucket.
 
 ## `POST /install-scan`
 

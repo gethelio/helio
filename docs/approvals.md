@@ -21,7 +21,7 @@ approval, and the call the audit record preserves. Params that cannot be
 deep-copied are rejected outright with an invalid-params error whose
 message reads `tools/call params must be JSON-serializable`.
 
-The resolution is recorded in the [audit trail](./audit.md) on the tool call's audit record (`approval_status`, `approved_by`, `approval_wait_ms`, and — when there is a denial reason or an escalation — an `evidence_chain.approval` block with those details). The ticket itself is held in memory only — it stays queryable through the approvals REST API and dashboard for an hour after resolution, then it is cleaned up.
+The resolution is recorded in the [audit trail](./audit.md) on the tool call's audit record (`approval_status`, `approved_by`, `approval_wait_ms`, and — when there is a denial reason or an escalation — an `evidence_chain.approval` block with those details). The ticket itself is held in memory only — it stays queryable through the approvals REST API and dashboard for up to an hour after resolution, then it is cleaned up. Resolved tickets keep at most 1 MiB of arguments between them: past that the earliest resolved are dropped first, and one whose own arguments are larger is dropped as soon as it resolves. Pending tickets are never dropped, and the audit record is unaffected.
 
 ## Channels
 

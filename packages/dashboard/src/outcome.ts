@@ -85,7 +85,8 @@ export function deriveDisplayOutcome(record: DecisionLike): DisplayOutcome {
   // Decision-first fallback (issue #276): a rejected record must never render
   // as Allow, whatever its block_reason. Reason pins above exist only where a
   // distinct outcome needs its own rendering; structural rejections
-  // (missing_tool_name, header_mismatch, and every future class) land here.
+  // (missing_tool_name, tool_name_too_long, header_mismatch, and every future
+  // class) land here.
   if (record.policy_decision === 'rejected') return 'rejected'
   return 'allow'
 }

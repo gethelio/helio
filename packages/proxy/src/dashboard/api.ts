@@ -9,10 +9,12 @@ import { cors } from 'hono/cors'
 import { serveStatic } from '@hono/node-server/serve-static'
 import type { HttpBindings } from '@hono/node-server'
 import { streamSSE } from 'hono/streaming'
+import { MAX_TIMER_MS } from '../config/schema.js'
 import { VERSION } from '../version.js'
 import type { AuditStore } from '../audit/store.js'
+import { createBodyGate, plainRefusal } from '../transport/body-gate.js'
 import { EXPORT_MAX_RECORDS, LIST_MAX_PAGE_SIZE } from '../audit/store.js'
-import { recordsToCsv } from '../audit/csv.js'
+import { csvChunks, jsonChunks, textStream } from './export-stream.js'
 import type { ApprovalRouter } from '../approval/router.js'
 import type { ApprovalQueue } from '../approval/queue.js'
 import { createApprovalApp } from '../approval/api.js'
@@ -204,6 +206,11 @@ const BASELINE_ACCEPT_REFUSALS: Record<
     suggestion:
       'the upstream lists the tool more than once; Helio cannot accept an ambiguous definition, fix the upstream',
   },
+  baseline_limit: {
+    status: 409,
+    suggestion:
+      'the current definition does not fit the 4 MiB of definitions Helio baselines per upstream; shorten it on the upstream',
+  },
 }
 
 const optionalQueryString = z.preprocess(
@@ -316,6 +323,8 @@ const authSessionBodySchema = z.object({
 
 const SESSION_COOKIE = 'helio_session'
 const SESSION_TTL_MS = 8 * 60 * 60 * 1_000
+/** The largest body any dashboard route takes is a secret, a name or a reason. */
+const DASHBOARD_MAX_BODY_BYTES = 64 * 1_024
 
 function parseCookieValue(cookieHeader: string | undefined, key: string): string | undefined {
   if (!cookieHeader) return undefined
@@ -485,6 +494,18 @@ export function createDashboardAppWithLifecycle(
         }
         return null
       },
+    }),
+  )
+
+  // Ahead of auth: login reads a body before any credential is checked, and a
+  // web page the operator visits can post to it. In open mode the same is true
+  // of the approval routes.
+  app.use(
+    '*',
+    createBodyGate({
+      maxBytes: DASHBOARD_MAX_BODY_BYTES,
+      label: 'the dashboard',
+      refusalBody: plainRefusal,
     }),
   )
 
@@ -673,28 +694,24 @@ export function createDashboardAppWithLifecycle(
       session_source: query.session_source,
     }
 
-    const result = auditStore.listForExport(filters, limit)
-
-    if (format === 'csv') {
-      const csv = recordsToCsv(result.records)
-      return new Response(csv, {
-        headers: {
-          'content-type': 'text/csv; charset=utf-8',
-          'content-disposition': 'attachment; filename="helio-audit-export.csv"',
-        },
-      })
-    }
-
-    return new Response(JSON.stringify(result.records, null, 2), {
-      headers: {
-        'content-type': 'application/json',
-        'content-disposition': 'attachment; filename="helio-audit-export.json"',
-      },
-    })
+    const records = auditStore.iterateForExport(filters, limit)
+    return format === 'csv'
+      ? new Response(textStream(csvChunks(records)), {
+          headers: {
+            'content-type': 'text/csv; charset=utf-8',
+            'content-disposition': 'attachment; filename="helio-audit-export.csv"',
+          },
+        })
+      : new Response(textStream(jsonChunks(records)), {
+          headers: {
+            'content-type': 'application/json',
+            'content-disposition': 'attachment; filename="helio-audit-export.json"',
+          },
+        })
   })
 
   app.get('/api/audit/:id', (c) => {
-    const record = auditStore.get(c.req.param('id'))
+    const record = auditStore.getBounded(c.req.param('id'))
     if (!record) {
       return c.json({ error: 'Record not found' }, 404)
     }
@@ -1068,7 +1085,8 @@ export function createDashboardAppWithLifecycle(
 
   const heartbeatMs = Math.max(options?.sseHeartbeatMs ?? 30_000, 1_000)
   const staleThresholdMs = heartbeatMs * 3
-  const sweepIntervalMs = options?.sweepIntervalMs ?? Math.max(heartbeatMs * 2, 10_000)
+  const sweepIntervalMs =
+    options?.sweepIntervalMs ?? Math.min(Math.max(heartbeatMs * 2, 10_000), MAX_TIMER_MS)
   const maxSseConnections = options?.maxSseConnections ?? MAX_SSE_CONNECTIONS
 
   let sweepInterval: NodeJS.Timeout | undefined
@@ -1160,35 +1178,41 @@ export function createDashboardAppWithLifecycle(
         ;(c.env as Partial<HttpBindings> | undefined)?.outgoing?.destroy()
       }
 
-      // Belt for the cap check above: unreachable under hono@4.12.34,
-      // where streamSSE runs this callback synchronously up to its first
-      // await (helper/streaming/sse.js:29-31, :62) — the initial heartbeat
-      // write below, AFTER this set — so no interleaved request can be
-      // admitted between the outer check and this registration. It guards
-      // a future Hono that defers the callback, where two requests could
-      // pass the outer check before either registers. The loser already
-      // carries SSE headers (set before the callback runs, sse.js:58-62),
-      // so it cannot become a 503 — close it immediately by returning; do
-      // NOT hold the stream open, which would occupy the very resource
-      // being refused and invite a reconnect storm. Degrade chain: one
-      // immediately-closed empty 200 stream → one EventSource retry → the
-      // outer check's terminal 503.
+      // Belt for the cap check above: unreachable while hono's streamSSE
+      // runs this callback synchronously up to its first await — the
+      // initial heartbeat write below, AFTER this set — so no interleaved
+      // request can be admitted between the outer check and this
+      // registration. It guards a future Hono that defers the callback,
+      // where two requests could pass the outer check before either
+      // registers. The loser already carries SSE headers (streamSSE sets
+      // them before the callback runs), so it cannot become a 503 — close
+      // it immediately by returning; do NOT hold the stream open, which
+      // would occupy the very resource being refused and invite a reconnect
+      // storm. Degrade chain: one immediately-closed empty 200 stream → one
+      // EventSource retry → the outer check's terminal 503.
       if (activeConnections.size >= maxSseConnections) return
 
       activeConnections.set(connId, { cleanup, sever, lastWrite: Date.now() })
 
+      // Registered before the first await: a client that cancels ahead of the
+      // initial write aborts the stream while the handler is suspended there,
+      // and hono does not replay an abort to a listener added later.
+      stream.onAbort(cleanup)
+
       // Send initial heartbeat. The catch is a belt: unreachable for
-      // disconnects under hono@4.12.34, whose StreamingApi.write swallows
-      // writer failures (utils/stream.js:36-45 resolves regardless). Kept
-      // for a future hono that surfaces rejections: cleanup() must run
-      // BEFORE streamSSE's finally { stream.close() }, so the map entry
-      // cannot outlive the stream.
+      // disconnects while hono's StreamingApi.write swallows writer
+      // failures (it resolves regardless). Kept for a future hono that
+      // surfaces rejections: cleanup() must run BEFORE streamSSE's
+      // finally { stream.close() }, so the map entry cannot outlive the
+      // stream.
       try {
         await stream.writeSSE({ data: '', event: 'heartbeat' })
       } catch {
         cleanup()
         return
       }
+      // Cleaned up while the write was pending: subscribing now would leak.
+      if (!activeConnections.has(connId)) return
 
       // Subscribe to all dashboard events
       const unsubscribe = eventBus.onAny((eventType, data) => {
@@ -1203,14 +1227,13 @@ export function createDashboardAppWithLifecycle(
             if (conn) conn.lastWrite = Date.now()
           })
           .catch(() => {
-            // Belt: unreachable for disconnects under hono@4.12.34, whose
-            // StreamingApi.write swallows writer failures
-            // (utils/stream.js:36-45 resolves regardless); disconnects
-            // surface via onAbort, and dead-but-unaborted clients make
-            // writes pend for the sweeper. Kept so a future hono that
-            // surfaces rejections still cleans up — and so a surfaced
-            // rejection on this void chain can never become an unhandled
-            // rejection.
+            // Belt: unreachable for disconnects while hono's
+            // StreamingApi.write swallows writer failures (it resolves
+            // regardless); disconnects surface via onAbort, and
+            // dead-but-unaborted clients make writes pend for the sweeper.
+            // Kept so a future hono that surfaces rejections still cleans
+            // up — and so a surfaced rejection on this void chain can never
+            // become an unhandled rejection.
             cleanup()
           })
       })
@@ -1225,23 +1248,19 @@ export function createDashboardAppWithLifecycle(
             if (conn) conn.lastWrite = Date.now()
           })
           .catch(() => {
-            // Belt: unreachable for disconnects under hono@4.12.34, whose
-            // StreamingApi.write swallows writer failures
-            // (utils/stream.js:36-45 resolves regardless); disconnects
-            // surface via onAbort, and dead-but-unaborted clients make
-            // writes pend for the sweeper. Kept so a future hono that
-            // surfaces rejections still cleans up — and so a surfaced
-            // rejection on this void chain can never become an unhandled
-            // rejection.
+            // Belt: unreachable for disconnects while hono's
+            // StreamingApi.write swallows writer failures (it resolves
+            // regardless); disconnects surface via onAbort, and
+            // dead-but-unaborted clients make writes pend for the sweeper.
+            // Kept so a future hono that surfaces rejections still cleans
+            // up — and so a surfaced rejection on this void chain can never
+            // become an unhandled rejection.
             cleanup()
           })
       }, heartbeatMs)
       stopHeartbeat = () => {
         clearInterval(heartbeat)
       }
-
-      // Clean up on client disconnect
-      stream.onAbort(cleanup)
 
       // Hold the stream open indefinitely
       await holdOpen

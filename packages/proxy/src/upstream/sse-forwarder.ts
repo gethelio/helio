@@ -1,8 +1,10 @@
 import { PendingRequests } from '../mcp/pending-requests.js'
 import { describeUnreachableUpstream } from './connection-error.js'
 import { mergeUpstreamHeaders, UPSTREAM_SSE_CONNECT_ACCEPT } from './merge-headers.js'
-import { parseSseChunk } from './sse-parse.js'
-import type { SseParserState, SseEventHandler } from './sse-parse.js'
+import { MessageInbox } from './message-inbox.js'
+import { DEFAULT_MAX_RESPONSE_BYTES, ResponseBudget } from './response-budget.js'
+import { SseReader } from './sse-parse.js'
+import type { SsePart } from './sse-parse.js'
 import type {
   McpForwarder,
   McpRequest,
@@ -13,6 +15,8 @@ import type {
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
+/** Well inside the 300 s after which Node's fetch ends a body that receives nothing. */
+const DEFAULT_PING_INTERVAL_MS = 60_000
 
 function buildRequestSignal(request: McpRequest, timeoutMs: number): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(timeoutMs)
@@ -29,6 +33,12 @@ export interface SseUpstreamForwarderOptions {
   requestTimeoutMs?: number
   /** Timeout in milliseconds while establishing the SSE connection. */
   connectTimeoutMs?: number
+  /** Time between pings that keep a quiet stream open, in milliseconds. Default: 60 s. */
+  pingIntervalMs?: number
+  /** Largest accepted message, in bytes. Default: 8 MiB. */
+  maxResponseBytes?: number
+  /** Answer bytes in flight, shared with every other upstream and door. Default: its own. */
+  responseBudget?: ResponseBudget
 }
 
 // ---------------------------------------------------------------------------
@@ -39,7 +49,7 @@ export interface SseUpstreamForwarderOptions {
  * Forward MCP requests to an upstream server that speaks SSE transport.
  *
  * Connects via GET to establish an SSE stream, learns the POST endpoint
- * from the `endpoint` event, and correlates responses via JSON-RPC `id`.
+ * from the `endpoint` event, and matches answers to calls by an id of its own.
  */
 export class SseUpstreamForwarder implements McpForwarder {
   private readonly url: string
@@ -47,34 +57,45 @@ export class SseUpstreamForwarder implements McpForwarder {
   private readonly pending: PendingRequests
   private readonly requestTimeoutMs: number
   private readonly connectTimeoutMs: number
+  private readonly pingIntervalMs: number
+  private readonly maxResponseBytes: number
+  private readonly inbox: MessageInbox
 
   private postUrl: string | null = null
   private abortController: AbortController | null = null
   private connected = false
+  private pingTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(options: SseUpstreamForwarderOptions) {
     this.url = options.url
     this.staticHeaders = options.headers ?? {}
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
+    this.pingIntervalMs = options.pingIntervalMs ?? DEFAULT_PING_INTERVAL_MS
     this.pending = new PendingRequests(this.requestTimeoutMs)
+    this.maxResponseBytes = options.maxResponseBytes ?? DEFAULT_MAX_RESPONSE_BYTES
+    this.inbox = new MessageInbox({
+      pending: this.pending,
+      budget: options.responseBudget ?? ResponseBudget.forMaxResponse(this.maxResponseBytes),
+      maxBytes: this.maxResponseBytes,
+      logTag: '[helio]',
+    })
   }
 
   /**
-   * Connect to the upstream SSE server and learn the POST endpoint. An
-   * optional caller signal aborts the wait for the endpoint event alongside
-   * the connect timeout (issue #299).
+   * Connect to the upstream SSE server and learn the POST endpoint. The
+   * connect timeout and the optional caller signal (issue #299) end the wait
+   * for the `endpoint` event, and only that: the stream then stays open until
+   * `close()` or until the upstream ends it. Rejects while already connected;
+   * connecting again after either end, or after a failed connect, is allowed.
    */
   connect(signal?: AbortSignal): Promise<void> {
+    if (this.abortController) {
+      return Promise.reject(new Error('SSE forwarder is already connected or connecting'))
+    }
+    if (signal?.aborted) return Promise.reject(connectAborted())
     const controller = new AbortController()
     this.abortController = controller
-    const timeoutSignal = AbortSignal.timeout(this.connectTimeoutMs)
-    const connectSignals = [controller.signal, timeoutSignal]
-    if (signal !== undefined) connectSignals.push(signal)
-    const timeoutError = (): Error =>
-      new Error(
-        `SSE connection timed out after ${String(this.connectTimeoutMs)}ms while waiting for endpoint`,
-      )
 
     // Case-collapse the static names, then re-stamp text/event-stream over
     // a merged accept — the only answer the connect can consume (issue #304).
@@ -86,57 +107,100 @@ export class SseUpstreamForwarder implements McpForwarder {
     headers['accept'] = UPSTREAM_SSE_CONNECT_ACCEPT
 
     return new Promise<void>((resolve, reject) => {
-      let resolved = false
+      let settled = false
+      const settle = (): boolean => {
+        if (settled) return false
+        settled = true
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onCallerAbort)
+        return true
+      }
+      const fail = (error: Error): void => {
+        if (!settle()) return
+        reject(error)
+        // Nothing else would close the connection of a refused connect.
+        controller.abort()
+        this.streamEnded(controller, error)
+      }
+      const onCallerAbort = (): void => {
+        fail(connectAborted())
+      }
+      const timer = setTimeout(() => {
+        fail(
+          new Error(
+            `SSE connection timed out after ${String(this.connectTimeoutMs)}ms while waiting for endpoint`,
+          ),
+        )
+      }, this.connectTimeoutMs)
+      signal?.addEventListener('abort', onCallerAbort, { once: true })
 
-      fetch(this.url, {
-        headers,
-        signal: AbortSignal.any(connectSignals),
-      })
+      // A fetch signal covers the body too, so the timer and the caller's
+      // signal must not be on it: they would end the open stream (issue #555).
+      fetch(this.url, { headers, signal: controller.signal })
         .then((res) => {
           if (!res.ok) {
-            reject(new Error(`SSE connection failed: HTTP ${String(res.status)}`))
+            fail(new Error(`SSE connection failed: HTTP ${String(res.status)}`))
             return
           }
           if (!res.body) {
-            reject(new Error('SSE response has no body'))
+            fail(new Error('SSE response has no body'))
             return
           }
 
           this.consumeStream(
             res.body,
-            (event, data) => {
-              if (event === 'endpoint' && !resolved) {
-                this.postUrl = this.resolveEndpointUrl(data)
-                this.connected = true
-                resolved = true
-                resolve()
-              } else if (event === 'message') {
-                this.onMessage(data)
-              }
+            controller,
+            (data) => {
+              // close() may come between the arrival of this event and here.
+              if (settled || controller.signal.aborted) return
+              this.postUrl = this.resolveEndpointUrl(data)
+              this.connected = true
+              settle()
+              this.schedulePing(controller)
+              resolve()
             },
-            (ended) => {
-              // The stream closed, or the read was aborted, before the
-              // endpoint event: the connect must not stay pending.
-              if (resolved) return
-              resolved = true
-              if (timeoutSignal.aborted) reject(timeoutError())
-              else if (ended === 'aborted')
-                reject(new Error('SSE connection aborted before the endpoint event'))
-              else reject(new Error('SSE stream ended before the endpoint event'))
+            () => {
+              fail(
+                controller.signal.aborted
+                  ? connectAborted()
+                  : new Error('SSE stream ended before the endpoint event'),
+              )
             },
           )
         })
         .catch((err: unknown) => {
-          if (!resolved) {
-            const asError = err instanceof Error ? err : new Error(String(err))
-            if (asError.name === 'TimeoutError') {
-              reject(timeoutError())
-              return
-            }
-            reject(describeUnreachableUpstream(err, this.url) ?? asError)
+          if (controller.signal.aborted) {
+            fail(connectAborted())
+            return
           }
+          fail(describeUnreachableUpstream(err, this.url) ?? toError(err))
         })
     })
+  }
+
+  /**
+   * Ping the upstream after one interval, and again after each answer. Any
+   * answer arrives on the stream, and that is all it is for: a failed ping is
+   * ignored, and the stream's own end says whether the upstream is gone.
+   */
+  private schedulePing(controller: AbortController): void {
+    this.pingTimer = setTimeout(() => {
+      // A limit of its own: under a long request timeout, one lost answer
+      // would hold up every later ping until the stream had been cut.
+      const signal = AbortSignal.timeout(Math.ceil(this.pingIntervalMs / 2))
+      void this.forward({
+        jsonrpc: '2.0',
+        id: 'helio-ping',
+        method: 'ping',
+        internal: true,
+        signal,
+      })
+        .catch(() => undefined)
+        .then(() => {
+          if (this.abortController === controller) this.schedulePing(controller)
+        })
+    }, this.pingIntervalMs)
+    this.pingTimer.unref()
   }
 
   async forward(request: McpRequest): Promise<ForwardResult> {
@@ -144,13 +208,16 @@ export class SseUpstreamForwarder implements McpForwarder {
       throw new Error('SSE forwarder not connected')
     }
 
-    // Build clean JSON-RPC body (strip MCP-level fields)
-    const body: Record<string, unknown> = {
-      jsonrpc: request.jsonrpc,
-      method: request.method,
+    const text = (message: McpRequest, id?: number): string => {
+      // Build clean JSON-RPC body (strip MCP-level fields)
+      const body: Record<string, unknown> = {
+        jsonrpc: message.jsonrpc,
+        method: message.method,
+      }
+      if (id !== undefined) body['id'] = id
+      if (message.params !== undefined) body['params'] = message.params
+      return JSON.stringify(body)
     }
-    if (request.id !== undefined) body['id'] = request.id
-    if (request.params !== undefined) body['params'] = request.params
 
     const headers = mergeUpstreamHeaders(
       { 'content-type': 'application/json' },
@@ -193,14 +260,26 @@ export class SseUpstreamForwarder implements McpForwarder {
 
     const signal = buildRequestSignal(request, this.requestTimeoutMs)
 
+    const relayed = this.pending.toRelay(request)
+
     // Notifications (missing id) — fire and forget
-    if (request.id === undefined) {
+    if (request.id === undefined || !relayed) {
+      if (!relayed) {
+        return {
+          response: {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: { jsonrpc: '2.0' },
+          },
+          durationMs: performance.now() - start,
+        }
+      }
       let res: Response
       try {
         res = await fetch(this.postUrl, {
           method: 'POST',
           headers,
-          body: JSON.stringify(body),
+          body: text(relayed),
           signal,
         })
       } catch (error) {
@@ -219,6 +298,7 @@ export class SseUpstreamForwarder implements McpForwarder {
       if (!res.ok) {
         throw new Error(`upstream notification POST failed: HTTP ${String(res.status)}`)
       }
+      await discardBody(res)
       const durationMs = performance.now() - start
       const response: McpResponse = {
         status: 200,
@@ -229,20 +309,25 @@ export class SseUpstreamForwarder implements McpForwarder {
     }
 
     // Request with id — POST and wait for SSE response
-    const requestId = request.id
-    const responsePromise = this.pending.add(requestId)
+    const { wireId, response: responsePromise } = this.pending.add({
+      ...request,
+      id: request.id,
+    })
+    // The stream can end while the POST below is still open. Nothing waits for
+    // the answer yet, and an unhandled rejection would exit the proxy.
+    responsePromise.catch(() => undefined)
     let removeAbortListener = () => {}
     if (request.signal) {
       if (request.signal.aborted) {
         const abortError = new Error('request aborted by downstream client')
-        this.pending.reject(requestId, abortError)
+        this.pending.reject(wireId, abortError)
         await responsePromise.catch(() => {
           // Ensure the rejected pending promise is observed before rethrowing.
         })
         throw abortError
       }
       const onAbort = () => {
-        this.pending.reject(requestId, new Error('request aborted by downstream client'))
+        this.pending.reject(wireId, new Error('request aborted by downstream client'))
       }
       removeAbortListener = () => {
         request.signal?.removeEventListener('abort', onAbort)
@@ -254,12 +339,14 @@ export class SseUpstreamForwarder implements McpForwarder {
       const postRes = await fetch(this.postUrl, {
         method: 'POST',
         headers,
-        body: JSON.stringify(body),
+        body: text(relayed, wireId),
         signal,
       })
       if (!postRes.ok) {
         throw new Error(`upstream request POST failed: HTTP ${String(postRes.status)}`)
       }
+      // The answer comes on the event stream; nothing reads this body.
+      await discardBody(postRes)
     } catch (error) {
       const asError = error instanceof Error ? error : new Error(String(error))
       const isTimeout = asError.name === 'TimeoutError'
@@ -269,7 +356,7 @@ export class SseUpstreamForwarder implements McpForwarder {
         ? new Error(`upstream request POST timed out after ${String(this.requestTimeoutMs)}ms`)
         : networkFailure
       this.pending.reject(
-        requestId,
+        wireId,
         isAborted ? new Error('request aborted by downstream client') : postFailure,
       )
       await responsePromise.catch(() => {
@@ -296,8 +383,10 @@ export class SseUpstreamForwarder implements McpForwarder {
 
   /** Close the SSE connection and reject all pending requests. */
   close(): Promise<void> {
-    this.connected = false
     this.abortController?.abort()
+    this.abortController = null
+    this.connected = false
+    clearTimeout(this.pingTimer)
     this.pending.rejectAll(new Error('SSE forwarder closing'))
     return Promise.resolve()
   }
@@ -316,59 +405,84 @@ export class SseUpstreamForwarder implements McpForwarder {
   }
 
   /**
-   * Consume the SSE ReadableStream, parsing events. `onEnd` reports how the
-   * stream stopped (the server closed it, the read was aborted, or it
-   * failed), so a caller waiting on an event can stop waiting.
+   * Read the event stream for as long as it lasts. `onEnd` runs when it has
+   * stopped for any reason, so a caller waiting on an event can stop waiting.
    */
   private consumeStream(
     body: ReadableStream<Uint8Array>,
-    onEvent: SseEventHandler,
-    onEnd: (ended: 'closed' | 'aborted' | 'failed') => void,
+    controller: AbortController,
+    onEndpoint: (data: string) => void,
+    onEnd: () => void,
   ): void {
     const reader = body.getReader()
-    const decoder = new TextDecoder()
-    let state: SseParserState = { event: '', data: '', remainder: '' }
+    const events = new SseReader(this.maxResponseBytes)
 
-    const read = (): void => {
-      reader
-        .read()
-        .then(({ done, value }) => {
-          if (done) {
-            this.connected = false
-            this.pending.rejectAll(new Error('SSE stream ended'))
-            onEnd('closed')
-            return
+    const read = async (): Promise<void> => {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) return
+        try {
+          for (const part of events.push(value)) {
+            if (part.kind === 'event' && part.event === 'endpoint') {
+              onEndpoint(part.data.toString())
+            } else if (part.event === 'message') {
+              await this.receive(part)
+            }
           }
-          state = parseSseChunk(decoder.decode(value, { stream: true }), state, onEvent)
-          read()
-        })
-        .catch((err: unknown) => {
-          // AbortError is expected on close()
-          const isAbort = err instanceof Error && err.name === 'AbortError'
-          if (!isAbort) {
-            this.connected = false
-            this.pending.rejectAll(err instanceof Error ? err : new Error(String(err)))
-          }
-          onEnd(isAbort ? 'aborted' : 'failed')
-        })
+        } catch (error) {
+          // Before the endpoint is known this is a failed connect.
+          if (!this.connected) throw error
+          logUnhandled(error)
+        }
+      }
     }
-    read()
+
+    void read()
+      .then(() => new Error('SSE stream ended'), toError)
+      .then((error) => {
+        this.streamEnded(controller, error)
+        onEnd()
+      })
   }
 
-  /** Handle a `message` event from the SSE stream. */
-  private onMessage(data: string): void {
-    let parsed: unknown
+  /** One stream is over. Does nothing once close() or a later connect() has replaced it. */
+  private streamEnded(controller: AbortController, error: Error): void {
+    if (this.abortController !== controller) return
+    this.abortController = null
+    this.connected = false
+    clearTimeout(this.pingTimer)
+    this.pending.rejectAll(error)
+  }
+
+  /**
+   * Handle one part of a `message` event, waiting for room when its answer
+   * needs it. Every call shares this stream, and an error that left here
+   * would end it for all of them.
+   */
+  private async receive(part: SsePart): Promise<void> {
     try {
-      parsed = JSON.parse(data)
-    } catch {
-      // Non-JSON SSE event data — ignore
-      return
-    }
-    if (parsed === null || typeof parsed !== 'object') return
-    const obj = parsed as Record<string, unknown>
-    const id = obj['id']
-    if (typeof id === 'string' || typeof id === 'number' || id === null) {
-      this.pending.resolve(id, parsed as JsonRpcResponse)
+      if (part.kind === 'event') await this.inbox.deliver(part.data)
+      else if (part.kind === 'overflow') this.inbox.overflowed(part.head)
+      else this.inbox.dropped(part.tail)
+    } catch (error) {
+      logUnhandled(error)
     }
   }
+}
+
+function connectAborted(): Error {
+  return new Error('SSE connection aborted before the endpoint event')
+}
+
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error))
+}
+
+function logUnhandled(error: unknown): void {
+  // eslint-disable-next-line no-console -- operational error logging
+  console.error(`[helio] Could not handle an upstream SSE message: ${String(error)}`)
+}
+
+async function discardBody(res: Response): Promise<void> {
+  await res.body?.cancel().catch(() => undefined)
 }

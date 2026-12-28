@@ -1,4 +1,5 @@
 import { extractErrorCode } from '../upstream/connection-error.js'
+import { ResponseDiscardedError } from '../upstream/discarded-response.js'
 
 // ---------------------------------------------------------------------------
 // The failure line of helio scan (issue #299). A config target's line never
@@ -39,11 +40,14 @@ function tokenOf(message: string): string | undefined {
 /**
  * The line for a target that came from a config file: the raw label, plus
  * the error's `code` (walking its `cause` chain) or, failing that, one token
- * from a closed vocabulary (`HTTP <status>`, `timeout`). No code and no
+ * from a closed vocabulary (`response too large`, `HTTP <status>`, `timeout`). No code and no
  * token leaves the line bare. Pure: no I/O.
  */
 export function configTargetFailureLine(label: string, error: unknown): string {
-  const token = extractErrorCode(error) ?? tokenOf(messageOf(error))
+  const token =
+    error instanceof ResponseDiscardedError
+      ? 'response too large'
+      : (extractErrorCode(error) ?? tokenOf(messageOf(error)))
   const base = `Error: cannot list tools on ${label}`
   return token === undefined ? base : `${base} (${token})`
 }

@@ -5,12 +5,74 @@ import {
   warnIfDashboardOpenMode,
   warnIfNoEnforcement,
   warnIfBudgetWindowExceedsRetention,
+  warnIfHeapSmall,
   warnIfManyUpstreams,
   warnIfStdioUrlIgnored,
   warnIfDashboardSecretLiteral,
   warnIfConfigWritableByProxyUser,
   enforcesNothing,
 } from './startup-warnings.js'
+import { makeConfig, makeNamedConfig } from './__tests__/helpers/test-utils.js'
+import { isNamedConfig } from './config/index.js'
+
+describe('warnIfHeapSmall', () => {
+  const MIB = 1_024 * 1_024
+  const run = (maxBody: string, maxResponse: string, heapMib: number): string[] => {
+    const messages: string[] = []
+    const config = makeConfig({
+      listen: { max_body: maxBody },
+      upstream: { max_response: maxResponse },
+    })
+    const warned = warnIfHeapSmall(config, (m) => messages.push(m), heapMib * MIB)
+    expect(warned).toBe(messages.length === 1)
+    return messages
+  }
+
+  it('says nothing at the defaults on a 640 MiB heap, and warns below it', () => {
+    expect(run('4mb', '8mb', 640)).toEqual([])
+    expect(run('4mb', '8mb', 639)).toHaveLength(1)
+  })
+
+  it.each([
+    ['4mb', '16mb', 800],
+    ['4mb', '32mb', 1_120],
+    ['8mb', '8mb', 1_024],
+  ])('asks for %s bodies and %s answers for %i MiB', (maxBody, maxResponse, needed) => {
+    expect(run(maxBody, maxResponse, needed)).toEqual([])
+    expect(run(maxBody, maxResponse, needed - 1)[0]).toContain(
+      `--max-old-space-size=${String(needed)} or more`,
+    )
+  })
+
+  it('names both settings and both numbers', () => {
+    expect(run('4mb', '8mb', 512)).toEqual([
+      '[helio] Warning: listen.max_body 4mb and upstream answers of up to 8192 KiB ' +
+        '(upstream.max_response) need a heap of about 640 MiB, and this process has 512 MiB. ' +
+        'Large messages handled together can exhaust it and end the proxy. Start Node with ' +
+        '--max-old-space-size=640 or more, or lower the limits.',
+    ])
+  })
+
+  it('uses the largest limit of several upstreams', () => {
+    const config = makeNamedConfig(['a', 'b'])
+    if (!isNamedConfig(config)) throw new Error('named config expected')
+    const upstreams = config.upstreams.map((entry, i) =>
+      i === 1 ? { ...entry, max_response: '16mb' } : entry,
+    )
+    const messages: string[] = []
+    warnIfHeapSmall({ ...config, upstreams }, (m) => messages.push(m), 799 * MIB)
+    expect(messages).toHaveLength(1)
+  })
+
+  it('reads the limit of this process when it is given none', () => {
+    const messages: string[] = []
+    warnIfHeapSmall(
+      makeConfig({ listen: { max_body: '64kb' }, upstream: { max_response: '64kb' } }),
+      (m) => messages.push(m),
+    )
+    expect(messages).toEqual([])
+  })
+})
 
 describe('warnIfManyUpstreams', () => {
   const upstreams = (count: number) =>

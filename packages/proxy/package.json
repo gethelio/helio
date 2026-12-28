@@ -47,7 +47,7 @@
     "prepack": "pnpm run check:dashboard-assets"
   },
   "devDependencies": {
-    "@modelcontextprotocol/sdk": "1.31.0",
+    "@modelcontextprotocol/sdk": "1.32.0",
     "@types/better-sqlite3": "7.6.13",
     "@types/js-yaml": "4.0.9",
     "@types/node": "24.13.3",
@@ -57,15 +57,15 @@
     "vitest": "4.1.8"
   },
   "dependencies": {
-    "@hono/node-server": "2.0.12",
+    "@hono/node-server": "2.1.13",
     "@slack/web-api": "7.15.0",
     "better-sqlite3": "12.8.0",
     "chokidar": "5.0.0",
     "commander": "14.0.3",
-    "hono": "4.13.7",
+    "hono": "4.13.28",
     "js-yaml": "4.3.2",
     "picomatch": "4.0.4",
     "safe-regex2": "5.0.0",
-    "zod": "4.3.6"
+    "zod": "4.6.6"
   }
 }

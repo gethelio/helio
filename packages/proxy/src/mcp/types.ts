@@ -1,3 +1,5 @@
+import type { ResponseLease } from '../upstream/response-budget.js'
+
 // ---------------------------------------------------------------------------
 // JSON-RPC 2.0 error codes
 // ---------------------------------------------------------------------------
@@ -87,6 +89,14 @@ export interface McpRequest extends JsonRpcRequest {
   protocolVersion?: string
   /** Per-request headers to forward to upstream (e.g. Authorization, X-* headers). */
   headers?: Record<string, string>
+  /**
+   * What the answer to this request holds of the response budget. The route
+   * that built the request releases it once the client has taken the answer.
+   * Unset on internal requests, whose forwarder opens and releases its own.
+   */
+  responseLease?: ResponseLease
+  /** Set on requests Helio makes for itself, which no client may cancel. */
+  internal?: boolean
   /** Abort signal tied to the downstream client request lifecycle. */
   signal?: AbortSignal
 }
@@ -132,6 +142,8 @@ export interface ForwardResult {
   response: McpResponse
   /** Time in milliseconds the upstream request took. */
   durationMs: number
+  /** The response body as JSON text, when it has been serialized already. */
+  serialized?: Buffer
 }
 
 /** Interface for forwarding MCP requests to an upstream server. */

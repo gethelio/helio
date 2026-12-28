@@ -24,12 +24,13 @@ import { wireTool } from './upstream.js'
 
 // ---------------------------------------------------------------------------
 // Every seed lands in its own temp directory and is deleted after the test.
-// The base is pinned so two seeds can be compared row for row.
+// The base is read once, a week back, so two seeds can be compared row for
+// row and no row reaches the retention.
 // ---------------------------------------------------------------------------
 
-const BASE = new Date('2026-09-24T12:00:00.000Z')
 const MINUTE = 60_000
 const DAY = 24 * 60 * MINUTE
+const BASE = new Date(Date.now() - 7 * DAY)
 
 function tempDir(): string {
   return mkdtempSync(join(tmpdir(), 'helio-demo-seed-'))

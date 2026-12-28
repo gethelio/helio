@@ -9,11 +9,16 @@ import type {
 // The one tools/list step shared by the annotation prime and helio scan
 // ---------------------------------------------------------------------------
 
-/** The synthetic request both callers send; the id names the caller in upstream logs. */
+/**
+ * The synthetic request both callers send. The id names it in Helio's own
+ * messages, and in the logs of a `streamable-http` upstream; `stdio` and
+ * `sse` upstreams see a number, as for every call.
+ */
 const SYNTHETIC_TOOLS_LIST: McpRequest = {
   jsonrpc: '2.0',
   id: 'helio-prime-annotations',
   method: 'tools/list',
+  internal: true,
 }
 
 /**

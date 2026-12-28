@@ -18,6 +18,7 @@ import type { ConfigSource } from '../../config/loader.js'
 import type { EvidenceStore } from '../../evidence/store.js'
 import { compileSessionIdentity } from '../../mcp/session-resolver.js'
 import type { CompiledSessionIdentity } from '../../mcp/session-resolver.js'
+import { isOmittedValue } from '../annotation-cache.js'
 import type { ToolDriftChange, ToolDriftEvent } from '../annotation-cache.js'
 import type { DecideInput } from '../decision-pipeline.js'
 import { compilePolicies } from '../parser.js'
@@ -272,7 +273,8 @@ export interface ResolvedAnnotations {
  * row's own `tool_drift`: an `annotations` change carries both sides; an
  * `other` or `duplicate` change carries whole definitions (a duplicate has
  * no current side); a drift naming other aspects only keeps the event and
- * takes the hints of step 2. Step 2, the annotation source. Step 3,
+ * takes the hints of step 2. A side the row left out for its size makes the
+ * hints unknown, and a tool that had no baseline was judged on none. Step 2, the annotation source. Step 3,
  * unknown, evaluated through the MCP defaults and named in the report.
  */
 export function resolveRowAnnotations(
@@ -285,8 +287,13 @@ export function resolveRowAnnotations(
     : undefined
   const driftEvent = changes ? { toolName: row.tool_name, changes } : undefined
   if (changes) {
+    const unknown = { baseline: undefined, current: undefined, driftEvent, source: null }
+    if (changes.some((change) => change.aspect === 'no_baseline')) {
+      return { ...unknown, step: 'drift' }
+    }
     const annotationChange = changes.find((change) => change.aspect === 'annotations')
     if (annotationChange) {
+      if (sideOmitted(annotationChange)) return { ...unknown, step: 'unknown' }
       return {
         baseline: asHints(annotationChange.baseline),
         current: asHints(annotationChange.current),
@@ -299,6 +306,7 @@ export function resolveRowAnnotations(
       (change) => change.aspect === 'other' || change.aspect === 'duplicate',
     )
     if (whole) {
+      if (sideOmitted(whole)) return { ...unknown, step: 'unknown' }
       const baselineDefinition = asObject(whole.baseline)
       const currentDefinition = whole.aspect === 'other' ? asObject(whole.current) : undefined
       return {
@@ -326,6 +334,10 @@ export function resolveRowAnnotations(
     }
   }
   return { baseline: undefined, current: undefined, driftEvent, step: 'unknown', source: null }
+}
+
+function sideOmitted(change: ToolDriftChange): boolean {
+  return isOmittedValue(change.baseline) || isOmittedValue(change.current)
 }
 
 /** One acceptance of a drifted baseline, as the unwind walks it. */
@@ -381,6 +393,8 @@ export function trailAnnotationSource(store: AuditStore): AnnotationSource {
       for (const acceptance of acceptances.get(doorKey(query.upstream, query.tool)) ?? []) {
         if (acceptance.timestamp <= query.timestamp) continue
         for (const change of acceptance.changes) {
+          const isRead = change.aspect === 'annotations' || change.aspect === 'other'
+          if (isRead && isOmittedValue(change.baseline)) return { kind: 'unknown' }
           if (change.aspect === 'annotations') {
             return { kind: 'known', hints: asHints(change.baseline), source: 'baseline_accepted' }
           }
