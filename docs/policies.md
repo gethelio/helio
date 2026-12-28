@@ -1338,6 +1338,7 @@ longer than Helio itself re-checks that definition for drift. See
 ## See Also
 
 - [Configuration Reference](./configuration.md) — Full `helio.yaml` schema
+- [Policy Recipes](./policy-recipes.md): copy-paste snippets for common governance policies
 - [Approval Workflows](./approvals.md) — `require_approval` action details
 - [Audit Trail](./audit.md) — How policy decisions are recorded
 - [Simulation fidelity](./policy-fidelity.md): which policy inputs an audit record can replay, per door, and what a simulation reports when it cannot

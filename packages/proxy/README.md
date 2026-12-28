@@ -384,6 +384,7 @@ The full docs live in the [monorepo](https://github.com/gethelio/helio) and are 
 - **[Getting Started](https://github.com/gethelio/helio/blob/main/docs/getting-started.md)**: Install and configure in 5 minutes
 - **[Configuration Reference](https://github.com/gethelio/helio/blob/main/docs/configuration.md)**: Every YAML option explained
 - **[Policy Guide](https://github.com/gethelio/helio/blob/main/docs/policies.md)**: How to write rules with examples
+- **[Policy Recipes](https://github.com/gethelio/helio/blob/main/docs/policy-recipes.md)**: Copy-paste snippets for common governance policies
 - **[Scanning an upstream](https://github.com/gethelio/helio/blob/main/docs/policies.md#scanning-an-upstream-helio-scan)**: `helio scan` prints an MCP server's real tool surface, with hint provenance, coverage and argument candidates, before the proxy runs
 - **[Approval Workflows](https://github.com/gethelio/helio/blob/main/docs/approvals.md)**: Slack, webhook, and dashboard approvals
 - **[Audit Trail](https://github.com/gethelio/helio/blob/main/docs/audit.md)**: What's recorded, how to search, how to export
