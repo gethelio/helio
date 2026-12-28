@@ -27,6 +27,14 @@ Maintainer notes:
   smallest limit. Only code that calls the store directly was affected. Thanks to
   @ulrichheringer.
 
+### Security
+
+- **js-yaml `4.3.2` → `4.3.3`** (GHSA-2xrw-5p2q-h55j, high: a mapping key that is a
+  sequence of repeated aliases could use enough memory to end the process, from a
+  file of about 1 MB). js-yaml parses `helio.yaml`, which is operator-authored, so
+  there is no remote input path. A file like that could still have stopped the proxy
+  on a hot reload.
+
 ## [0.18.2] - 2026-12-28
 
 ### Fixed
