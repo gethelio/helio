@@ -1328,6 +1328,17 @@ CREATE TABLE IF NOT EXISTS audit_records (
       expect(result.limit).toBe(1)
     })
 
+    it.each([
+      { limit: 2.5, returned: 2 },
+      { limit: NaN, returned: 1 },
+      { limit: Infinity, returned: 3 },
+    ])('takes a limit of $limit in every read, like list()', ({ limit, returned }) => {
+      store.insertBatch([makeRecord(), makeRecord(), makeRecord()])
+      expect(store.list({}, { limit }).records).toHaveLength(returned)
+      expect(store.listForExport({}, limit).records).toHaveLength(returned)
+      expect([...store.iterateForExport({}, limit)]).toHaveLength(returned)
+    })
+
     it('returns records oldest-first', () => {
       store.insert(makeRecord(), '2024-12-01T00:00:00.000Z')
       store.insert(makeRecord(), '2024-01-01T00:00:00.000Z')

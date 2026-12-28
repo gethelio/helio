@@ -19,6 +19,14 @@ Maintainer notes:
 
 ## [Unreleased]
 
+### Fixed
+
+- **A fractional or `NaN` limit no longer makes `AuditStore` throw** (#136).
+  `list()`, `listForExport()` and `iterateForExport()` failed with SQLite's
+  `datatype mismatch`. A fraction is now rounded down, and `NaN` counts as the
+  smallest limit. Only code that calls the store directly was affected. Thanks to
+  @ulrichheringer.
+
 ## [0.18.2] - 2026-12-28
 
 ### Fixed
