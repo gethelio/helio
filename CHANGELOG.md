@@ -19,6 +19,20 @@ Maintainer notes:
 
 ## [Unreleased]
 
+### Fixed
+
+- **An `sse` upstream keeps working after `connect_timeout`** (#555). In every
+  release so far, the event stream was cut `upstream.connect_timeout` after start
+  (10 seconds by default), and every later call failed with
+  `SSE forwarder not connected` until the proxy was restarted. The timeout now ends
+  with the upstream's `endpoint` event. The `'24d'` workaround is no longer needed.
+- **A stream that ends during a call no longer stops the proxy.** When an `sse`
+  upstream closed its event stream before it had answered the message POST of a
+  call, the proxy exited with
+  `Unhandled promise rejection: Error: SSE stream ended`, and the call had no audit
+  row. Now only the calls in flight fail. Helio still does not open the stream
+  again: an `sse` upstream that closes it needs a proxy restart.
+
 ## [0.18.1] - 2026-12-27
 
 ### Security

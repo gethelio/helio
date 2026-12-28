@@ -397,3 +397,43 @@ describe('SSE integration with clients that use the same id', () => {
     }
   })
 })
+
+// ---------------------------------------------------------------------------
+// A stream older than the connect timeout (issue #555)
+// ---------------------------------------------------------------------------
+
+describe('SSE integration after the connect timeout', () => {
+  it('answers and records a call made after connect_timeout has passed', async () => {
+    const mockUpstream = await createMockSseUpstream()
+    const forwarder = new SseUpstreamForwarder({
+      url: `http://127.0.0.1:${String(mockUpstream.port)}/`,
+      connectTimeoutMs: 200,
+      requestTimeoutMs: 2_000,
+    })
+    await forwarder.connect()
+    const doors = await startGovernedDoors(forwarder)
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      const { body } = await sendMcpRequest(
+        `http://127.0.0.1:${String(doors.port)}/mcp`,
+        'tools/call',
+        { name: 'get_weather', arguments: { city: 'Oslo' } },
+      )
+      expect(body).toMatchObject({
+        result: { content: [{ type: 'text', text: 'Sunny, 22°C in Oslo' }] },
+      })
+      const rows = doors.rows()
+      expect(rows).toHaveLength(1)
+      expect(rows[0]).toMatchObject({
+        tool_name: 'get_weather',
+        policy_decision: 'allow',
+        upstream_error: null,
+      })
+      expect(JSON.stringify(rows[0]?.upstream_response)).toContain('in Oslo')
+    } finally {
+      await doors.close()
+      await forwarder.close()
+      await closeServer(mockUpstream.server)
+    }
+  })
+})
