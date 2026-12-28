@@ -404,6 +404,7 @@ Ready-made configurations for common patterns:
 
 - **[Basic](./examples/basic/)**: Deny destructive operations, allow everything else
 - **[Slack Approvals](./examples/slack-approvals/)**: Route destructive actions to Slack
+- **[Rate Limits](./examples/rate-limits/)**: Cap repeated tool calls with sliding-window limits, shared or per session
 - **[Spend Limits](./examples/spend-limits/)**: Govern payment tool usage
 - **[Budgets](./examples/budgets/)**: A cross-tool budget across Stripe and PayPal tools with break-glass overage approvals, paired with a category cap that only charges calls declaring their spend category
 - **[Multi-Upstream](./examples/multi-upstream/)**: Two named upstreams behind one proxy, with a door-scoped rate limit and budget
