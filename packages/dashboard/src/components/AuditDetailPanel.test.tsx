@@ -12,6 +12,9 @@ function makeRecord(overrides: Partial<AuditRecord> = {}): AuditRecord {
     id: 'rec-001',
     timestamp: '2025-01-15T10:00:00.000Z',
     session_id: 'sess-abc-1234567890',
+    session_source: 'header',
+    protocol_version: null,
+    upstream: null,
     agent_id: null,
     environment: null,
     tool_name: 'send_email',
@@ -66,6 +69,82 @@ describe('AuditDetailPanel', () => {
     expect(container.querySelectorAll('.animate-pulse').length).toBeGreaterThan(0)
   })
 
+  it('says when arguments were stored truncated, and shows what was kept', () => {
+    render(
+      <AuditDetailPanel
+        selectedRecord={makeRecord({
+          tool_input: { path: '/srv/a.txt' },
+          evidence_chain: {
+            tool_input_truncated: { bytes: 100_034, sha256: 'ab', omitted_fields: 1 },
+          },
+        })}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(
+      screen.getByText('Stored without 1 large field. The call carried 97.7 KiB of arguments.'),
+    ).toBeTruthy()
+    expect(screen.getByText(/srv\/a\.txt/)).toBeTruthy()
+  })
+
+  it.each([
+    [
+      { bytes: 3 * 1_024 * 1_024, sha256: 'ab' },
+      'The response was 3.0 MiB. Only its envelope and small fields are stored.',
+    ],
+    [
+      { unserializable: true },
+      'The response could not be written as JSON, so none of it is stored.',
+    ],
+  ])('says when the response was not stored whole (%j)', (marker, note) => {
+    render(
+      <AuditDetailPanel
+        selectedRecord={makeRecord({
+          evidence_chain: {
+            tool_input_truncated: { bytes: 100_034, sha256: 'ab', omitted_fields: 2 },
+            upstream_response_truncated: marker,
+          },
+        })}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(screen.getByText(note)).toBeTruthy()
+    expect(screen.getByText(/^Stored without 2 large fields/)).toBeTruthy()
+  })
+
+  it('says when a body was too large to load, instead of an empty input', () => {
+    const { tool_input: _input, evidence_chain: _chain, ...rest } = makeRecord()
+    render(
+      <AuditDetailPanel
+        selectedRecord={{ ...rest, body_omitted_bytes: 9 * 1_024 * 1_024 }}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(
+      screen.getByText(
+        'Arguments, evidence and response are too large to show here (9.0 MiB). Export the audit log to read them.',
+      ),
+    ).toBeTruthy()
+  })
+
+  it('has no storage note on an ordinary record', () => {
+    render(
+      <AuditDetailPanel
+        selectedRecord={makeRecord()}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(screen.queryByText(/large field|too large/)).toBeNull()
+  })
+
   it('renders record details when selectedRecord is provided', () => {
     render(
       <AuditDetailPanel
@@ -78,6 +157,37 @@ describe('AuditDetailPanel', () => {
     expect(screen.getByText('send_email')).toBeTruthy()
     expect(screen.getByText('Decision')).toBeTruthy()
     expect(screen.getByText('Input Parameters')).toBeTruthy()
+  })
+
+  it('renders a conditional Upstream section above Session (issue #297)', () => {
+    render(
+      <AuditDetailPanel
+        selectedRecord={makeRecord({ upstream: 'alpha' })}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    const upstream = screen.getByText('Upstream')
+    expect(screen.getByText('alpha')).toBeTruthy()
+    const session = screen.getByText('Session')
+    // Placement parity with the approvals expanded detail: Upstream above
+    // the Session section.
+    expect(
+      upstream.compareDocumentPosition(session) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+  })
+
+  it('renders no Upstream section for an unattributed record (issue #297)', () => {
+    render(
+      <AuditDetailPanel
+        selectedRecord={makeRecord()}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(screen.queryByText('Upstream')).toBeNull()
   })
 
   it('renders error message when detailError is set', () => {
@@ -324,5 +434,68 @@ describe('AuditDetailPanel', () => {
     expect(rendered.length).toBeLessThanOrEqual(4096 + 4)
     expect(rendered).toContain('\u2026')
     expect(screen.getByText('Input payload preview is truncated for readability.')).toBeTruthy()
+  })
+})
+
+describe('AuditDetailPanel protocol section (issue #219)', () => {
+  it('renders the client protocol claim when present', () => {
+    render(
+      <AuditDetailPanel
+        selectedRecord={makeRecord({ protocol_version: '2026-07-28' })}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('Protocol')).toBeTruthy()
+    expect(screen.getByText('2026-07-28')).toBeTruthy()
+  })
+
+  it('omits the protocol section when the record carries no claim', () => {
+    render(
+      <AuditDetailPanel
+        selectedRecord={makeRecord({ protocol_version: null })}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(screen.queryByText('Protocol')).toBeNull()
+  })
+})
+
+describe('AuditDetailPanel session section (issue #218)', () => {
+  it('renders the session id and its resolving source', () => {
+    render(
+      <AuditDetailPanel
+        selectedRecord={makeRecord({ session_id: 'run-a', session_source: 'header' })}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(screen.getByText('Session')).toBeTruthy()
+    expect(screen.getByText('run-a')).toBeTruthy()
+    expect(screen.getByText(/via header/)).toBeTruthy()
+  })
+
+  it('shows the tried strategies for an unresolved record', () => {
+    render(
+      <AuditDetailPanel
+        selectedRecord={makeRecord({
+          session_id: null,
+          session_source: null,
+          evidence_chain: {
+            session: { unresolved: true, tried: 'header "x-helio-session-id"' },
+          },
+        })}
+        detailLoading={false}
+        detailError={null}
+        onClose={vi.fn()}
+      />,
+    )
+    expect(
+      screen.getAllByText(/Unresolved \(tried: header "x-helio-session-id"\)/).length,
+    ).toBeGreaterThan(0)
   })
 })

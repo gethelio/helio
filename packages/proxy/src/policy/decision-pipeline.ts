@@ -16,6 +16,7 @@ import type { CompiledPolicy, PolicyAction, ToolAnnotationHints } from './types.
 import { evaluatePolicy } from './engine.js'
 import type { PolicyDecision } from './engine.js'
 import type { ToolDriftEvent } from './annotation-cache.js'
+import { isWellFormedSessionId, sessionRequiredForGroundingMessage } from './session-gate.js'
 import type { EvidenceStore } from '../evidence/store.js'
 import { checkEvidence, checkDependencies } from '../evidence/grounding.js'
 import type { EvidenceCheckResult, DependencyCheckResult } from '../evidence/grounding.js'
@@ -33,6 +34,12 @@ export interface DecideInput {
   readonly toolName: string
   readonly toolArguments: Record<string, unknown> | undefined
   readonly sessionId: string | undefined
+  /**
+   * The configured identity strategies, pre-summarized (issue #218) — the
+   * grounded-rule deny names what was tried. Absent falls back to a generic
+   * phrase; both doors thread their compiled summary in.
+   */
+  readonly sessionStrategySummary?: string
   readonly policy: CompiledPolicy
   readonly environment: string | undefined
   readonly evidenceStore: EvidenceStore | undefined
@@ -52,6 +59,19 @@ export interface DecideInput {
    * `agent_id` match key — it shadows any literal `metadata.agent_id`.
    */
   readonly agentId?: string | undefined
+  /**
+   * The governed door's configured upstream name (issue #295). A string only
+   * on the MCP path when a name is configured; undefined on the sideband and
+   * in singular mode (upstream-scoped rules inert there).
+   */
+  readonly upstream?: string | undefined
+  /**
+   * Where the one operational line `decide()` can print goes: the
+   * `flag_destructive: log` notice. Absent, it prints to `console.error` as
+   * both doors expect; a policy simulation passes a collector so a replay
+   * emits no operational output.
+   */
+  readonly warn?: (message: string) => void
 }
 
 /** The decision plus all the metadata the execution/audit steps consume. */
@@ -75,12 +95,18 @@ export interface PipelineDecision {
  * Run the policy decision pipeline for one tool call.
  *
  * Pure with respect to limiter and audit state. The only side effect is an
- * operational `console.error` when `flag_destructive: log` matches an
- * unguarded destructive tool — preserved verbatim from the original forwarder
- * so MCP behavior is bit-identical.
+ * operational line when `flag_destructive: log` matches an unguarded
+ * destructive tool, preserved verbatim from the original forwarder so MCP
+ * behavior is bit-identical, printed through `input.warn` when a caller
+ * supplies one and to `console.error` otherwise.
  */
 export function decide(input: DecideInput): PipelineDecision {
-  const { toolName, toolArguments, sessionId, policy, environment, evidenceStore } = input
+  const { toolName, toolArguments, policy, environment, evidenceStore } = input
+  // Trim-empty ids are not identity (issue #218): the MCP resolver never
+  // stamps one, but the sideband passes adapter-supplied ids through raw —
+  // without this a whitespace-only session_id would act as a shared
+  // anonymous evidence session for every caller that sends one.
+  const sessionId = isWellFormedSessionId(input.sessionId) ? input.sessionId : undefined
 
   const annotations = input.baselineAnnotations
   const driftEvent = input.driftEvent
@@ -97,6 +123,7 @@ export function decide(input: DecideInput): PipelineDecision {
     toolArguments,
     environment,
     metadata,
+    upstream: input.upstream,
   })
 
   // In log mode a drifted tool is evaluated against BOTH the baseline
@@ -110,6 +137,7 @@ export function decide(input: DecideInput): PipelineDecision {
       toolArguments,
       environment,
       metadata,
+      upstream: input.upstream,
     })
     decision = stricterDecision(decision, currentDecision)
   }
@@ -126,8 +154,8 @@ export function decide(input: DecideInput): PipelineDecision {
     flaggedDestructive = true
 
     if (policy.flagDestructive === 'log') {
-      // eslint-disable-next-line no-console -- Intentional operational warning
-      console.error(`[helio] Destructive tool detected: ${toolName} (no matching rule)`)
+      const warn = input.warn ?? defaultWarn
+      warn(`[helio] Destructive tool detected: ${toolName} (no matching rule)`)
     } else {
       // require_approval — override the decision to escalate
       decision = {
@@ -147,9 +175,11 @@ export function decide(input: DecideInput): PipelineDecision {
     decision = {
       action: driftMode === 'block' ? 'deny' : 'require_approval',
       matchedRule: undefined,
-      reason: `Tool "${toolName}" definition drifted from baseline (${driftEvent.changes
-        .map((change) => change.aspect)
-        .join(', ')})`,
+      reason: driftEvent.changes.some((change) => change.aspect === 'no_baseline')
+        ? `Tool "${toolName}" has no baseline: the upstream lists more than Helio keeps`
+        : `Tool "${toolName}" definition drifted from baseline (${driftEvent.changes
+            .map((change) => change.aspect)
+            .join(', ')})`,
     }
   }
 
@@ -175,7 +205,9 @@ export function decide(input: DecideInput): PipelineDecision {
     decision = {
       action: 'deny',
       matchedRule: decision.matchedRule,
-      reason: 'Mcp-Session-Id is required for evidence/dependency-gated policy rules',
+      reason: sessionRequiredForGroundingMessage(
+        input.sessionStrategySummary ?? 'the configured session.identity chain',
+      ),
     }
   }
 
@@ -253,6 +285,12 @@ const ACTION_SEVERITY: Record<PolicyAction, number> = {
   allow: 0,
 }
 
+/** The doors' outlet for the `flag_destructive: log` line. */
+function defaultWarn(message: string): void {
+  // eslint-disable-next-line no-console -- Intentional operational warning
+  console.error(message)
+}
+
 /** Pick the stricter of two policy decisions (ties keep the first). */
 export function stricterDecision(a: PolicyDecision, b: PolicyDecision): PolicyDecision {
   return ACTION_SEVERITY[b.action] > ACTION_SEVERITY[a.action] ? b : a
@@ -265,9 +303,10 @@ export function stricterDecision(a: PolicyDecision, b: PolicyDecision): PolicyDe
  * literal `metadata.agent_id` (the adapter-supplied object is rejected for that key
  * at the service boundary, but the shadow keeps match semantics deterministic even
  * if it slips through an embedder). Returns undefined when neither source is present
- * so a `match.metadata` rule stays inert (MCP path).
+ * so a `match.metadata` rule stays inert (MCP path). Exported so a replay that
+ * re-tests one rule against a call builds the view `decide()` built.
  */
-function buildMetadataView(
+export function buildMetadataView(
   metadata: Readonly<Record<string, unknown>> | undefined,
   agentId: string | undefined,
 ): Readonly<Record<string, unknown>> | undefined {

@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest'
+import { ResponseDiscardedError } from '../upstream/discarded-response.js'
 import { normalizeUpstreamOutcome } from './response-normalizer.js'
 import type { McpResponse } from '../mcp/types.js'
 
@@ -76,6 +77,31 @@ describe('normalizeUpstreamOutcome', () => {
     expect(error.code).toBe(-32603)
     expect(error.data['failure_class']).toBe('upstream_forward_error')
     expect(error.data['failure_reason']).toContain('timed out')
+  })
+
+  it('reports an answer that was discarded as delivered to the tool, never as a refusal', () => {
+    const { body } = normalizeUpstreamOutcome({
+      requestId: 'r-1',
+      forwardingError: ResponseDiscardedError.tooLarge(65_536),
+    })
+    expect(body).toEqual({
+      jsonrpc: '2.0',
+      id: 'r-1',
+      error: {
+        code: -32603,
+        message: 'upstream response discarded',
+        data: {
+          failure_class: 'upstream_response_too_large',
+          failure_reason:
+            'upstream response discarded: larger than the 65536-byte limit (upstream.max_response)',
+          forwarded: true,
+          retry_allowed: false,
+          limit_bytes: 65_536,
+          suggestion:
+            'The call reached the tool and may have taken effect. Ask for less data; do not repeat it blindly.',
+        },
+      },
+    })
   })
 
   it('treats response id mismatch as invalid upstream response in strict mode', () => {

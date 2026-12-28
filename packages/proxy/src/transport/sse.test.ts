@@ -149,9 +149,57 @@ describe('SSE transport', () => {
     expect(postRes.status).toBe(202)
     expect(forwarder.calls).toHaveLength(1)
     expect(forwarder.calls[0]?.method).toBe('tools/list')
-    expect(forwarder.calls[0]?.sessionId).toBe(sessionId)
+    // The minted stream id is the implicit transport fallback — and it is
+    // NOT the verbatim wire session id, so nothing is relayed upstream.
+    expect(forwarder.calls[0]?.session).toEqual({ id: sessionId, source: 'transport' })
+    expect(forwarder.calls[0]?.transportSessionId).toBeUndefined()
     expect(forwarder.calls[0]?.signal).toBeDefined()
     expect(forwarder.calls[0]?.signal).toBeInstanceOf(AbortSignal)
+  })
+
+  it('lets an explicit x-helio-session-id override the minted stream identity', async () => {
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder)
+
+    const sseRes = await app.request('/sse')
+    const events = await readSseEvents(sseRes, 1)
+    const sessionId = extractSessionId(events[0]?.data ?? '')
+
+    const postRes = await postSse(
+      app,
+      sessionId,
+      { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+      { 'x-helio-session-id': 'explicit-run' },
+    )
+
+    expect(postRes.status).toBe(202)
+    expect(forwarder.calls[0]?.session).toEqual({ id: 'explicit-run', source: 'header' })
+  })
+
+  it('lets a wire Mcp-Session-Id override the stream identity via legacy_header', async () => {
+    // Named behavior change (issue #218): the SSE POST leg used to ignore
+    // this header entirely; chain uniformity now applies it before the
+    // implicit transport fallback, and it becomes the upstream relay value.
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder)
+
+    const sseRes = await app.request('/sse')
+    const events = await readSseEvents(sseRes, 1)
+    const sessionId = extractSessionId(events[0]?.data ?? '')
+
+    const postRes = await postSse(
+      app,
+      sessionId,
+      { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+      { 'Mcp-Session-Id': 'client-upstream-session' },
+    )
+
+    expect(postRes.status).toBe(202)
+    expect(forwarder.calls[0]?.session).toEqual({
+      id: 'client-upstream-session',
+      source: 'legacy_header',
+    })
+    expect(forwarder.calls[0]?.transportSessionId).toBe('client-upstream-session')
   })
 
   it('POST notification returns 202 with empty body and no SSE response envelope', async () => {
@@ -206,6 +254,24 @@ describe('SSE transport', () => {
     errorSpy.mockRestore()
   })
 
+  it('shortens a long method in the failed-notification log line', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const app = mountRoute(createThrowingForwarder())
+    const events = await readSseEvents(await app.request('/sse'), 1)
+
+    await postSse(app, extractSessionId(events[0]?.data ?? ''), {
+      jsonrpc: '2.0',
+      method: 'm'.repeat(5_000),
+    })
+
+    await vi.waitFor(() => {
+      expect(errorSpy).toHaveBeenCalledWith(
+        `[helio] Upstream notification forward failed (${'m'.repeat(256)}… (truncated)): upstream exploded`,
+      )
+    })
+    errorSpy.mockRestore()
+  })
+
   it('POST with unknown sessionId returns 404', async () => {
     const forwarder = createMockForwarder(okResponse)
     const app = mountRoute(forwarder)
@@ -219,6 +285,7 @@ describe('SSE transport', () => {
     expect(res.status).toBe(404)
     const json = (await res.json()) as JsonRpcResponse
     expect(json.error?.message).toContain('unknown session')
+    expect(Object.hasOwn(json, 'id')).toBe(false)
     expect(forwarder.calls).toHaveLength(0)
   })
 
@@ -235,6 +302,7 @@ describe('SSE transport', () => {
     expect(res.status).toBe(400)
     const json = (await res.json()) as JsonRpcResponse
     expect(json.error?.message).toContain('sessionId')
+    expect(Object.hasOwn(json, 'id')).toBe(false)
   })
 
   it('returns 415 when Content-Type is not application/json', async () => {
@@ -252,6 +320,54 @@ describe('SSE transport', () => {
     })
 
     expect(res.status).toBe(415)
+    const json = (await res.json()) as JsonRpcResponse
+    expect(Object.hasOwn(json, 'id')).toBe(false)
+  })
+
+  // See the matching case in streamable-http.test.ts: a CORS-safelisted
+  // Content-Type reaches the endpoint from a browser without a preflight, so
+  // the JSON requirement has to compare the essence rather than search for a
+  // substring the caller can hide in a parameter.
+  it.each([
+    'text/plain;x=application/json',
+    'text/plain; charset=application/json',
+    'multipart/form-data; boundary=application/json',
+    'application/x-www-form-urlencoded;v=application/json',
+    'text/plain;charset=utf-8',
+  ])('returns 415 for CORS-safelisted Content-Type %s', async (contentType) => {
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder)
+
+    const sseRes = await app.request('/sse')
+    const events = await readSseEvents(sseRes, 1)
+    const sessionId = extractSessionId(events[0]?.data ?? '')
+
+    const res = await app.request(`/sse?sessionId=${sessionId}`, {
+      method: 'POST',
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      headers: { 'Content-Type': contentType },
+    })
+
+    expect(res.status).toBe(415)
+    expect(forwarder.calls).toHaveLength(0)
+  })
+
+  it('accepts Content-Type with a charset parameter', async () => {
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder)
+
+    const sseRes = await app.request('/sse')
+    const events = await readSseEvents(sseRes, 1)
+    const sessionId = extractSessionId(events[0]?.data ?? '')
+
+    const res = await app.request(`/sse?sessionId=${sessionId}`, {
+      method: 'POST',
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    })
+
+    expect(res.status).toBe(202)
+    expect(forwarder.calls).toHaveLength(1)
   })
 
   it('returns -32700 for malformed JSON', async () => {
@@ -271,6 +387,7 @@ describe('SSE transport', () => {
     expect(res.status).toBe(400)
     const json = (await res.json()) as JsonRpcResponse
     expect(json.error?.code).toBe(-32700)
+    expect(Object.hasOwn(json, 'id')).toBe(false)
   })
 
   it('returns -32600 for invalid JSON-RPC', async () => {
@@ -286,6 +403,43 @@ describe('SSE transport', () => {
     expect(res.status).toBe(400)
     const json = (await res.json()) as JsonRpcResponse
     expect(json.error?.code).toBe(-32600)
+    expect(Object.hasOwn(json, 'id')).toBe(false)
+  })
+
+  it('echoes the request id on an invalid envelope', async () => {
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder)
+
+    const sseRes = await app.request('/sse')
+    const events = await readSseEvents(sseRes, 1)
+    const sessionId = extractSessionId(events[0]?.data ?? '')
+
+    const res = await postSse(app, sessionId, { jsonrpc: '2.0', id: 5 })
+
+    expect(res.status).toBe(400)
+    const json = (await res.json()) as JsonRpcResponse
+    expect(json.error?.code).toBe(-32600)
+    expect(json.id).toBe(5)
+  })
+
+  // Guards the `=== null` arm of the envelope rejection: a truthiness rewrite
+  // typechecks identically but would route these falsy-but-usable ids into the
+  // id-omitting branch instead of echoing them.
+  it.each([0, ''])('echoes the falsy request id %j on an invalid envelope', async (id) => {
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder)
+
+    const sseRes = await app.request('/sse')
+    const events = await readSseEvents(sseRes, 1)
+    const sessionId = extractSessionId(events[0]?.data ?? '')
+
+    const res = await postSse(app, sessionId, { jsonrpc: '2.0', id })
+
+    expect(res.status).toBe(400)
+    const json = (await res.json()) as JsonRpcResponse
+    expect(json.error?.code).toBe(-32600)
+    expect(Object.hasOwn(json, 'id')).toBe(true)
+    expect(json.id).toBe(id)
   })
 
   it('emits normalized JSON-RPC error event when forwarder throws', async () => {
@@ -421,6 +575,7 @@ describe('SSE transport — stale session sweeper', () => {
     expect(stale.status).toBe(404)
     const json = (await stale.json()) as JsonRpcResponse
     expect(json.error?.message).toContain('unknown session')
+    expect(Object.hasOwn(json, 'id')).toBe(false)
   })
 
   it('keeps sessions alive while activity refreshes lastActivity', async () => {
@@ -441,5 +596,263 @@ describe('SSE transport — stale session sweeper', () => {
       })
       expect(res.status).toBe(202)
     }
+  })
+
+  describe('origin validation (issue #213)', () => {
+    it('rejects a hostile Origin on GET without opening a stream or minting a session', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const forwarder = createMockForwarder(okResponse)
+      const app = mountRoute(forwarder)
+
+      const res = await app.request('/sse', {
+        headers: { origin: 'https://evil.example' },
+      })
+
+      expect(res.status).toBe(403)
+      expect(res.headers.get('content-type')).not.toContain('text/event-stream')
+      expect(await res.text()).not.toContain('sessionId')
+      errorSpy.mockRestore()
+    })
+
+    it('rejects a hostile Origin on POST to a live session and never calls the forwarder', async () => {
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      const forwarder = createMockForwarder(okResponse)
+      const app = mountRoute(forwarder)
+
+      const sseRes = await app.request('/sse')
+      const events = await readSseEvents(sseRes, 1)
+      const sessionId = extractSessionId(events[0]?.data ?? '')
+      expect(sessionId).not.toBe('')
+
+      const res = await postSse(
+        app,
+        sessionId,
+        { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+        { origin: 'https://evil.example' },
+      )
+
+      expect(res.status).toBe(403)
+      expect(forwarder.calls).toHaveLength(0)
+      errorSpy.mockRestore()
+    })
+
+    it('establishes a stream when the Origin is allowlisted', async () => {
+      const forwarder = createMockForwarder(okResponse)
+      const app = mountRoute(forwarder, { allowedOrigins: ['http://localhost:5173'] })
+
+      const res = await app.request('/sse', {
+        headers: { origin: 'http://localhost:5173' },
+      })
+
+      expect(res.status).toBe(200)
+      expect(res.headers.get('content-type')).toContain('text/event-stream')
+      const events = await readSseEvents(res, 1)
+      expect(events[0]?.event).toBe('endpoint')
+    })
+  })
+})
+
+describe('SSE transport — concurrent session cap (issue #232)', () => {
+  const okResponse: McpResponse = {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+    body: { jsonrpc: '2.0', id: 1, result: { tools: [] } },
+  }
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  async function openStream(app: Hono): Promise<{ res: Response; sessionId: string }> {
+    const res = await app.request('/sse')
+    const events = await readSseEvents(res, 1)
+    return { res, sessionId: extractSessionId(events[0]?.data ?? '') }
+  }
+
+  function capLogLines(spy: { mock: { calls: unknown[][] } }): string[] {
+    return spy.mock.calls
+      .map((call) => String(call[0]))
+      .filter((line) => line.includes('at session cap'))
+  }
+
+  it('a HEAD request does not hold a session slot (issue #542)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const app = mountRoute(createMockForwarder(okResponse), { maxConcurrentSessions: 1 })
+
+    const head = await app.request('/sse', { method: 'HEAD' })
+    expect(head.status).toBe(200)
+
+    // The slot comes back when the canceled stream rejects the pending
+    // endpoint write, a few microtasks after the HEAD response.
+    await vi.waitFor(async () => {
+      const stream = await app.request('/sse')
+      expect(stream.status).toBe(200)
+      await stream.body?.cancel()
+    })
+    errorSpy.mockRestore()
+  })
+
+  it('admits streams up to the cap and refuses past it without minting', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder, { maxConcurrentSessions: 3 })
+
+    const streams = [await openStream(app), await openStream(app), await openStream(app)]
+    for (const { res, sessionId } of streams) {
+      expect(res.status).toBe(200)
+      expect(sessionId).not.toBe('')
+    }
+
+    const refused = await app.request('/sse')
+    expect(refused.status).toBe(503)
+    expect(refused.headers.get('content-type')).not.toContain('text/event-stream')
+    expect(await refused.json()).toEqual({ error: 'session capacity reached' })
+
+    // The refused GET minted nothing: all three live sessions still work.
+    for (const { sessionId } of streams) {
+      const postRes = await postSse(app, sessionId, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/list',
+      })
+      expect(postRes.status).toBe(202)
+    }
+    errorSpy.mockRestore()
+  })
+
+  it('never evicts a live session under refusal pressure', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder, { maxConcurrentSessions: 3 })
+
+    const oldest = await openStream(app)
+    await openStream(app)
+    await openStream(app)
+
+    for (let i = 0; i < 5; i++) {
+      const refused = await app.request('/sse')
+      expect(refused.status).toBe(503)
+    }
+
+    // The OLDEST stream survived — refuse-new evicted nobody (LRU would
+    // have dropped it).
+    const postRes = await postSse(app, oldest.sessionId, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+    })
+    expect(postRes.status).toBe(202)
+    errorSpy.mockRestore()
+  })
+
+  it('frees capacity when the sweeper reclaims stale sessions', async () => {
+    vi.useFakeTimers()
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder, { maxConcurrentSessions: 3 })
+
+    await openStream(app)
+    await openStream(app)
+    await openStream(app)
+
+    const refused = await app.request('/sse')
+    expect(refused.status).toBe(503)
+
+    // Advance well past the 90s stale threshold. Sweep fires every 60s.
+    await vi.advanceTimersByTimeAsync(5 * 60 * 1000)
+
+    const admitted = await app.request('/sse')
+    expect(admitted.status).toBe(200)
+    expect(admitted.headers.get('content-type')).toBe('text/event-stream')
+    const events = await readSseEvents(admitted, 1)
+    expect(events[0]?.event).toBe('endpoint')
+    errorSpy.mockRestore()
+  })
+
+  it('bounds refusal logging to one line per time window with a cumulative count', async () => {
+    vi.useFakeTimers()
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder, { maxConcurrentSessions: 3 })
+
+    await openStream(app)
+    await openStream(app)
+    await openStream(app)
+
+    // First refusal logs immediately.
+    const first = await app.request('/sse')
+    expect(first.status).toBe(503)
+    expect(capLogLines(errorSpy)).toHaveLength(1)
+
+    // Further refusals inside the same window are suppressed regardless of
+    // count — the bound is time-based, not per-N.
+    for (let i = 0; i < 5; i++) {
+      const refused = await app.request('/sse')
+      expect(refused.status).toBe(503)
+    }
+    expect(capLogLines(errorSpy)).toHaveLength(1)
+
+    // Advancing exactly one window stays far below the sweeper's first
+    // evicting tick (entries are not yet 90s idle at 10s), so the next GET
+    // is still a refusal — and it carries the one summary line for the
+    // window, with the cumulative count (1 + 5 + 1 = 7).
+    await vi.advanceTimersByTimeAsync(10_000)
+    const afterWindow = await app.request('/sse')
+    expect(afterWindow.status).toBe(503)
+    const lines = capLogLines(errorSpy)
+    expect(lines).toHaveLength(2)
+    expect(lines[1]).toContain('7 refusals')
+    errorSpy.mockRestore()
+  })
+
+  it('interpolates the configured routeLabel into the cap-refusal line (issue #295)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    // Self-contained history: vi.spyOn returns the shared spy instance, and a
+    // prior failing test never reaches its mockRestore.
+    errorSpy.mockClear()
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder, { maxConcurrentSessions: 0, routeLabel: '/sse/payments' })
+
+    const refused = await app.request('/sse')
+    expect(refused.status).toBe(503)
+    expect(capLogLines(errorSpy)).toEqual([
+      '[helio] /sse/payments at session cap (0); refusing new streams (1 refusals so far).',
+    ])
+    errorSpy.mockRestore()
+  })
+
+  it('emits the byte-exact default-label cap line when no routeLabel is set (issue #295)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    errorSpy.mockClear()
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder, { maxConcurrentSessions: 3 })
+
+    await openStream(app)
+    await openStream(app)
+    await openStream(app)
+
+    const refused = await app.request('/sse')
+    expect(refused.status).toBe(503)
+    expect(capLogLines(errorSpy)).toEqual([
+      '[helio] /sse at session cap (3); refusing new streams (1 refusals so far).',
+    ])
+    errorSpy.mockRestore()
+  })
+
+  it('refuses with plain JSON that is not a JSON-RPC envelope', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const forwarder = createMockForwarder(okResponse)
+    const app = mountRoute(forwarder, { maxConcurrentSessions: 1 })
+
+    await openStream(app)
+
+    const refused = await app.request('/sse')
+    expect(refused.status).toBe(503)
+    expect(refused.headers.get('content-type')).toContain('application/json')
+    const json = (await refused.json()) as Record<string, unknown>
+    expect(typeof json['error']).toBe('string')
+    expect(Object.hasOwn(json, 'id')).toBe(false)
+    expect(Object.hasOwn(json, 'jsonrpc')).toBe(false)
+    errorSpy.mockRestore()
   })
 })

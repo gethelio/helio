@@ -136,6 +136,23 @@ describe('useAuditQuery', () => {
     })
   })
 
+  it('rejected outcome filter maps to decision=rejected', async () => {
+    const { result } = renderHook(() => useAuditQuery())
+
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false)
+    })
+    mockFetchAudit.mockClear()
+
+    act(() => {
+      result.current.setFilter('decision', 'rejected')
+    })
+
+    await waitFor(() => {
+      expect(mockFetchAudit).toHaveBeenCalledWith(expect.objectContaining({ decision: 'rejected' }))
+    })
+  })
+
   it('maps upstream status range filters to numeric audit params', async () => {
     const { result } = renderHook(() => useAuditQuery())
 
@@ -267,6 +284,49 @@ describe('useAuditQuery', () => {
     await waitFor(() => {
       expect(mockFetchAudit).toHaveBeenLastCalledWith(
         expect.objectContaining({ origin: 'openclaw', record_kind: 'install_scan' }),
+      )
+    })
+  })
+
+  it('debounces the upstream text filter by 300ms and passes it to fetchAudit (#297)', async () => {
+    const { result } = renderHook(() => useAuditQuery())
+
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false)
+    })
+    mockFetchAudit.mockClear()
+
+    act(() => {
+      result.current.setFilter('upstream', 'alpha')
+    })
+    expect(mockFetchAudit).not.toHaveBeenCalledWith(expect.objectContaining({ upstream: 'alpha' }))
+
+    act(() => {
+      vi.advanceTimersByTime(300)
+    })
+
+    await waitFor(() => {
+      expect(mockFetchAudit).toHaveBeenLastCalledWith(
+        expect.objectContaining({ upstream: 'alpha' }),
+      )
+    })
+  })
+
+  it('passes session_source to fetchAudit without debounce (#250)', async () => {
+    const { result } = renderHook(() => useAuditQuery())
+
+    await waitFor(() => {
+      expect(result.current.loading).toBe(false)
+    })
+    mockFetchAudit.mockClear()
+
+    act(() => {
+      result.current.setFilter('session_source', 'legacy_header')
+    })
+
+    await waitFor(() => {
+      expect(mockFetchAudit).toHaveBeenCalledWith(
+        expect.objectContaining({ session_source: 'legacy_header' }),
       )
     })
   })

@@ -1,13 +1,22 @@
 export { VERSION } from './version.js'
 
-export { loadConfig, ConfigError } from './config/index.js'
-export type { HelioConfig } from './config/index.js'
-export { createApp, startServer, startSidebandServer } from './server.js'
-export type { ServerHandle, CreateAppOptions } from './server.js'
+export {
+  loadConfig,
+  ConfigError,
+  EnvVarUnsetError,
+  isSingularConfig,
+  isNamedConfig,
+} from './config/index.js'
+export type { HelioConfig, SingularHelioConfig, NamedHelioConfig } from './config/index.js'
+export { createApp, createMultiApp, startServer, startSidebandServer } from './server.js'
+export type { ServerHandle, CreateAppOptions, CreateMultiAppOptions } from './server.js'
 // eslint-disable-next-line @typescript-eslint/no-deprecated -- deliberate compat re-export of the deprecated alias
 export { UpstreamForwarder } from './upstream/index.js'
 export type { UpstreamForwarderOptions } from './upstream/index.js'
 export { StreamableHttpForwarder } from './upstream/index.js'
+export { ResponseBudget } from './upstream/response-budget.js'
+export type { ResponseBudgetOptions, ResponseLease } from './upstream/response-budget.js'
+export { ResponseDiscardedError } from './upstream/discarded-response.js'
 export type { StreamableHttpForwarderOptions } from './upstream/index.js'
 export { SseUpstreamForwarder } from './upstream/index.js'
 export type { SseUpstreamForwarderOptions } from './upstream/index.js'
@@ -17,6 +26,20 @@ export { compilePolicies, PolicyParseError, matchRule, evaluatePolicy } from './
 export { GovernedForwarder } from './policy/index.js'
 export { RateLimiter } from './policy/index.js'
 export { SpendLimiter } from './policy/index.js'
+export { BudgetEngine, compileBudgets, BudgetParseError } from './budget/index.js'
+export type {
+  CompiledBudget,
+  CompiledBudgetContributor,
+  CompiledBudgetWindow,
+  BudgetState,
+  BudgetBucketState,
+  BudgetLedgerSink,
+  BudgetLedgerRow,
+  BudgetCommitEvent,
+  BudgetBreachEvent,
+  BudgetEventRecord,
+  BudgetEventsPage,
+} from './budget/index.js'
 export type {
   CompiledPolicy,
   CompiledPolicyRule,
@@ -44,8 +67,16 @@ export type {
   AuditInput,
   InstallScanInput,
   ResolveApprovalInput,
+  AdapterLivenessEntry,
 } from './sideband/governance-service.js'
-export { AuditStore, AuditWriter } from './audit/index.js'
+export {
+  AuditStore,
+  AuditWriter,
+  EXPORT_MAX_RECORDS,
+  LIST_MAX_PAGE_SIZE,
+  buildHeaderMismatchAuditRecord,
+} from './audit/index.js'
+export type { HeaderMismatchRejection } from './mcp/types.js'
 export type {
   AuditRecord,
   AuditQueryFilters,
@@ -74,6 +105,7 @@ export type {
   ApprovalAppOptions,
   ApprovalQueueOptions,
   ApprovalRouterOptions,
+  BudgetBreachContext,
   WebhookChannelOptions,
   SlackChannelOptions,
   SlackActionAppOptions,

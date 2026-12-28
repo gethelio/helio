@@ -10,6 +10,7 @@ import type {
   CompiledMatch,
   CompiledPolicy,
   CompiledPolicyRule,
+  CompiledToolRevalidation,
   CompilePoliciesResult,
   InputCondition,
   MetadataCondition,
@@ -37,11 +38,19 @@ export function compilePolicies(config: PoliciesConfig): CompilePoliciesResult {
 
   const rules = config.rules.map((rule, index) => compileRule(rule, index, warnings))
 
+  const rv = config.tool_revalidation
+  const toolRevalidation: CompiledToolRevalidation = {
+    enabled: rv?.enabled ?? true,
+    intervalMs: parseDuration(rv?.interval ?? '5m'),
+    maxAdvertisedTtlMs: parseDuration(rv?.max_advertised_ttl ?? rv?.interval ?? '5m'),
+  }
+
   const policy: CompiledPolicy = {
     defaultAction: config.default,
     flagDestructive: config.flag_destructive,
     ...(config.dry_run && { dryRun: true }),
     ...(config.on_tool_drift && { onToolDrift: config.on_tool_drift }),
+    toolRevalidation,
     rules,
     ...(config.install && { install: compileInstallPolicy(config.install) }),
   }
@@ -130,10 +139,15 @@ function compileMatch(
     ...(match.metadata !== undefined && {
       metadata: flattenMetadataConditions(match.metadata, ruleIndex, ruleName),
     }),
+    ...(match.upstreams !== undefined && { upstreams: [...match.upstreams] }),
   }
 }
 
-function compileToolMatcher(pattern: string, ruleIndex: number, ruleName?: string): ToolMatcher {
+export function compileToolMatcher(
+  pattern: string,
+  ruleIndex: number,
+  ruleName?: string,
+): ToolMatcher {
   try {
     const test = picomatch(pattern, { dot: true })
     return { pattern, test }
@@ -143,10 +157,55 @@ function compileToolMatcher(pattern: string, ruleIndex: number, ruleName?: strin
   }
 }
 
-function flattenInputConditions(
+/**
+ * Compile a `regex` condition value and reject it when it is catastrophic.
+ *
+ * The order matters (issue #387): `new RegExp` runs first so a pattern that
+ * does not compile is reported as invalid with the engine's reason, and only
+ * a pattern that compiles reaches the ReDoS analyzer, which returns `false`
+ * for anything its own parser cannot read as well as for a catastrophic
+ * pattern. The analyzer runs on the original string, never on
+ * `compiled.source`, which rewrites `/` and line terminators.
+ *
+ * `where` labels the condition (`input path "$.x"` or `metadata key "k"`)
+ * and `makeError` wraps the message in the caller's error type.
+ */
+function compileRegexCondition(
+  value: string,
+  where: string,
+  makeError: (message: string) => Error,
+): RegExp {
+  let compiled: RegExp
+  try {
+    compiled = new RegExp(value)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err)
+    throw makeError(`invalid regex "${value}" for ${where}: ${msg}`)
+  }
+  // Reject catastrophic-backtracking patterns at compile time so a
+  // fat-fingered operator regex cannot hang the policy hot path on a large
+  // tool input. safe-regex2 is a static analyzer (zero runtime cost after
+  // load) that rejects nested-quantifier and overlapping-alternation
+  // patterns that ret's AST walker flags as exponential.
+  if (!safeRegex(value)) {
+    throw makeError(
+      `catastrophic regex "${value}" for ${where}: ` +
+        `pattern is vulnerable to ReDoS and has been rejected. ` +
+        `Rewrite with bounded quantifiers (e.g. {1,100}) or split into simpler rules.`,
+    )
+  }
+  return compiled
+}
+
+/**
+ * Flatten a `match.input`-shaped record into InputCondition entries, with
+ * regex values type-checked, ReDoS-rejected (safe-regex2), and pre-compiled.
+ * Shared by policy rules and budget contributors (issue #177); `makeError`
+ * lets each caller label failures with its own error type.
+ */
+export function flattenInputConditionsWith(
   input: Record<string, Record<string, unknown>>,
-  ruleIndex: number,
-  ruleName?: string,
+  makeError: (message: string) => Error,
 ): InputCondition[] {
   const conditions: InputCondition[] = []
 
@@ -157,38 +216,9 @@ function flattenInputConditions(
 
       if (op === 'regex') {
         if (typeof value !== 'string') {
-          throw new PolicyParseError(
-            `regex value for input path "${path}" must be a string`,
-            ruleIndex,
-            ruleName,
-          )
+          throw makeError(`regex value for input path "${path}" must be a string`)
         }
-        // Reject catastrophic-backtracking patterns at compile time so a
-        // fat-fingered operator regex cannot hang the policy hot path on a
-        // large tool input. safe-regex2 is a static analyzer — zero runtime
-        // cost after load — and rejects nested-quantifier and
-        // overlapping-alternation patterns that ret's AST walker flags as
-        // exponential.
-        if (!safeRegex(value)) {
-          throw new PolicyParseError(
-            `catastrophic regex "${value}" for input path "${path}": ` +
-              `pattern is vulnerable to ReDoS and has been rejected. ` +
-              `Rewrite with bounded quantifiers (e.g. {1,100}) or split into simpler rules.`,
-            ruleIndex,
-            ruleName,
-          )
-        }
-        let compiledRegex: RegExp
-        try {
-          compiledRegex = new RegExp(value)
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          throw new PolicyParseError(
-            `invalid regex "${value}" for input path "${path}": ${msg}`,
-            ruleIndex,
-            ruleName,
-          )
-        }
+        const compiledRegex = compileRegexCondition(value, `input path "${path}"`, makeError)
         conditions.push({ path, operator: op, value, regex: compiledRegex })
       } else {
         conditions.push({ path, operator: op, value })
@@ -197,6 +227,17 @@ function flattenInputConditions(
   }
 
   return conditions
+}
+
+function flattenInputConditions(
+  input: Record<string, Record<string, unknown>>,
+  ruleIndex: number,
+  ruleName?: string,
+): InputCondition[] {
+  return flattenInputConditionsWith(
+    input,
+    (message) => new PolicyParseError(message, ruleIndex, ruleName),
+  )
 }
 
 function flattenMetadataConditions(
@@ -218,28 +259,13 @@ function flattenMetadataConditions(
       if (value === undefined) continue
 
       if (op === 'regex') {
-        // Reuse the same ReDoS analyzer + compile path as input regexes so a
+        // The same compile-then-analyze path as input regexes, so a
         // fat-fingered metadata regex cannot hang the policy hot path.
-        if (!safeRegex(value)) {
-          throw new PolicyParseError(
-            `catastrophic regex "${value}" for metadata key "${key}": ` +
-              `pattern is vulnerable to ReDoS and has been rejected. ` +
-              `Rewrite with bounded quantifiers (e.g. {1,100}) or split into simpler rules.`,
-            ruleIndex,
-            ruleName,
-          )
-        }
-        let compiledRegex: RegExp
-        try {
-          compiledRegex = new RegExp(value)
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err)
-          throw new PolicyParseError(
-            `invalid regex "${value}" for metadata key "${key}": ${msg}`,
-            ruleIndex,
-            ruleName,
-          )
-        }
+        const compiledRegex = compileRegexCondition(
+          value,
+          `metadata key "${key}"`,
+          (message) => new PolicyParseError(message, ruleIndex, ruleName),
+        )
         conditions.push({ key, operator: op, value, regex: compiledRegex })
       } else {
         conditions.push({ key, operator: op, value })
@@ -250,7 +276,12 @@ function flattenMetadataConditions(
   return conditions
 }
 
-function compileApproval(approval: PolicyRule['approval']): CompiledApproval | undefined {
+/**
+ * Compile a raw approval block (rule-level or budget-level — both use the
+ * same config schema) into milliseconds form. Exported for the budget parser
+ * so break-glass approval config compiles identically to rule approvals.
+ */
+export function compileApproval(approval: PolicyRule['approval']): CompiledApproval | undefined {
   if (!approval) return undefined
 
   return {

@@ -15,6 +15,7 @@ import { FeedPage } from './pages/FeedPage'
 import { ApprovalsPage } from './pages/ApprovalsPage'
 import { AuditPage } from './pages/AuditPage'
 import { LimitsPage } from './pages/LimitsPage'
+import { BudgetsPage } from './pages/BudgetsPage'
 import { AnalyticsPage } from './pages/AnalyticsPage'
 
 type AppViewState = 'booting' | 'locked' | 'authenticating' | 'ready'
@@ -66,7 +67,7 @@ export function App() {
   async function handleLogin(event: SyntheticEvent<HTMLFormElement, SubmitEvent>): Promise<void> {
     event.preventDefault()
     if (!secretInput.trim()) {
-      setAuthMessage('Enter the dashboard secret from helio.yaml.')
+      setAuthMessage('Enter the dashboard secret.')
       return
     }
     setViewState('authenticating')
@@ -81,7 +82,9 @@ export function App() {
       setCsrfToken(undefined)
       setViewState('locked')
       if (error instanceof ApiError && error.status === 401) {
-        setAuthMessage('Invalid dashboard secret. Check helio.yaml and try again.')
+        setAuthMessage(
+          'Invalid dashboard secret. Enter the secret itself, not the sha256: digest stored in your Helio config.',
+        )
       } else {
         setAuthMessage('Sign in failed due to a network or server error. Try again.')
       }
@@ -121,8 +124,10 @@ export function App() {
         >
           <h1 className="text-lg font-semibold text-gray-900">Dashboard Locked</h1>
           <p className="mt-2 text-sm text-gray-600">
-            Enter the dashboard secret configured in <code>helio.yaml</code> under{' '}
-            <code>dashboard.api_secret</code>.
+            Enter your dashboard secret, the value <code>helio init</code> printed. If{' '}
+            <code>dashboard.api_secret</code> in your Helio config is a <code>sha256:</code> digest
+            or an env placeholder (for example <code>{'${HELIO_DASHBOARD_SECRET}'}</code>), enter
+            the secret behind it, not the config value.
           </p>
           <label
             htmlFor="dashboard-secret"
@@ -170,6 +175,7 @@ export function App() {
               <Route path="approvals" element={<ApprovalsPage />} />
               <Route path="audit" element={<AuditPage />} />
               <Route path="limits" element={<LimitsPage />} />
+              <Route path="budgets" element={<BudgetsPage />} />
               <Route path="analytics" element={<AnalyticsPage />} />
             </Route>
           </Routes>
