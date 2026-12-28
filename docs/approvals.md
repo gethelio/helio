@@ -101,18 +101,21 @@ The attribution fields and the context fields are optional-absent: `session_sour
 
 #### Email approvals via webhook relay
 
-Helio does not include a native email approval channel. To deliver approvals by email, point a `webhook` channel at an email-sending service or a small relay that you operate.
+Helio does not include a native email approval channel. To deliver approvals by email, point a `webhook` channel at a small relay that you operate, which sends the email and calls Helio back.
 
 A typical relay flow is:
 
-1. Receive the webhook `approval_requested` payload.
-2. Render an email with the ticket summary and two action links: **Approve** and **Deny**.
-3. When a recipient clicks a link, have the relay call the dashboard callback API with `Authorization: Bearer <api_secret>`:
-   - `POST /api/approvals/:id/approve` with `{ "approved_by": "email-relay" }`
-   - `POST /api/approvals/:id/deny` with `{ "denied_by": "email-relay", "reason": "Denied from email" }`
-4. Return a short confirmation page from the relay so the email recipient sees the final decision.
+1. Receive the webhook `approval_requested` payload and check its `x-helio-signature` header (see **HMAC signing** above).
+2. Send an email with the ticket summary and a link to a page on the relay. Put a random, single-use token in the link that expires at the ticket's `timeout_at`, never the API secret.
+3. When the recipient opens the link, show the ticket with **Approve** and **Deny** buttons. Opening the link must not decide anything: mail scanners and link previews open links on their own, and would approve the call.
+4. When the recipient presses a button, have the relay call the dashboard callback API with `Authorization: Bearer <secret>`, naming the person who decided:
+   - `POST /api/approvals/:id/approve` with `{ "approved_by": "alice@example.com" }`
+   - `POST /api/approvals/:id/deny` with `{ "denied_by": "alice@example.com", "reason": "Denied from email" }`
+5. Show the result that Helio returned. A `200` means the decision was recorded. A `409` means it was not, for example because the ticket was already resolved or had timed out.
 
-Use relay-hosted links rather than putting secrets directly in email URLs. The relay should keep the API secret server-side, verify who is allowed to act on the email, and then perform the POST to Helio.
+Keep the API secret on the relay only. It is the full operator credential, which also covers break-glass and the kill switch. The audit trail records the name the relay sends, so the relay must check who is acting.
+
+Approvals time out after 300 seconds by default, which is short for email. Set a longer `approval.timeout` on the rules that use this channel, and make sure the MCP client waits that long. The arguments in `tool_input` can hold sensitive data, so choose what the email includes.
 
 ### Slack
 
