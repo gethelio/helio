@@ -1,7 +1,8 @@
 import { describe, it, expect, afterAll, beforeAll } from 'vitest'
 import { Hono } from 'hono'
 import { createApp } from '../server.js'
-import { UpstreamForwarder } from '../upstream/forwarder.js'
+import { createForwarderFromConfig } from '../cli-forwarder.js'
+import { StreamableHttpForwarder } from '../upstream/streamable-http-forwarder.js'
 import { GovernedForwarder } from '../policy/governed-forwarder.js'
 import { compilePolicies } from '../policy/parser.js'
 import { AuditStore } from '../audit/store.js'
@@ -25,13 +26,13 @@ describe('Streamable HTTP integration', () => {
       },
     })
 
-    const forwarder = new UpstreamForwarder({
-      url: config.upstream.url,
+    const forwarder = new StreamableHttpForwarder({
+      url: config.upstream.url as string,
       headers: {},
     })
 
     const app = createApp(config, forwarder)
-    proxy = startOnDynamicPort(app)
+    proxy = await startOnDynamicPort(app)
     proxyUrl = `http://127.0.0.1:${String(proxy.port)}/mcp`
   })
 
@@ -190,9 +191,9 @@ describe('Streamable HTTP integration', () => {
       },
     })
 
-    const forwarder = new UpstreamForwarder({ url: config.upstream.url })
+    const forwarder = new StreamableHttpForwarder({ url: config.upstream.url as string })
     const app = createApp(config, forwarder)
-    const badProxy = startOnDynamicPort(app)
+    const badProxy = await startOnDynamicPort(app)
 
     try {
       const { status, body } = await sendMcpRequest(
@@ -219,16 +220,16 @@ describe('Streamable HTTP integration', () => {
       })
     })
 
-    const malformedUpstream = startOnDynamicPort(upstreamApp)
+    const malformedUpstream = await startOnDynamicPort(upstreamApp)
     const config = makeConfig({
       upstream: {
         url: `http://127.0.0.1:${String(malformedUpstream.port)}/mcp`,
         transport: 'streamable-http',
       },
     })
-    const forwarder = new UpstreamForwarder({ url: config.upstream.url })
+    const forwarder = new StreamableHttpForwarder({ url: config.upstream.url as string })
     const app = createApp(config, forwarder)
-    const proxy = startOnDynamicPort(app)
+    const proxy = await startOnDynamicPort(app)
 
     try {
       const { status, body } = await sendMcpRequest(
@@ -269,7 +270,7 @@ describe('Policy evaluation (Streamable HTTP)', () => {
   })
 
   /** Create a proxy with the given policy config and return its URL + close handle. */
-  function createGovernedProxy(policiesConfig: {
+  async function createGovernedProxy(policiesConfig: {
     default?: 'allow' | 'deny'
     rules: Array<Record<string, unknown>>
   }) {
@@ -280,13 +281,13 @@ describe('Policy evaluation (Streamable HTTP)', () => {
       },
       policies: policiesConfig as ReturnType<typeof makeConfig>['policies'],
     })
-    const rawForwarder = new UpstreamForwarder({ url: config.upstream.url })
+    const rawForwarder = new StreamableHttpForwarder({ url: config.upstream.url as string })
     const { policy } = compilePolicies(config.policies)
     const governed = new GovernedForwarder(rawForwarder, policy, {
       environment: config.environment,
     })
     const app = createApp(config, governed)
-    const managed = startOnDynamicPort(app)
+    const managed = await startOnDynamicPort(app)
     return {
       url: `http://127.0.0.1:${String(managed.port)}/mcp`,
       close: managed.close,
@@ -294,7 +295,7 @@ describe('Policy evaluation (Streamable HTTP)', () => {
   }
 
   it('allowed tool call passes through and returns upstream response', async () => {
-    const proxy = createGovernedProxy({
+    const proxy = await createGovernedProxy({
       default: 'deny',
       rules: [{ match: { tool: 'get_weather' }, action: 'allow' }],
     })
@@ -313,7 +314,7 @@ describe('Policy evaluation (Streamable HTTP)', () => {
   })
 
   it('denied tool call returns JSON-RPC error without contacting upstream', async () => {
-    const proxy = createGovernedProxy({
+    const proxy = await createGovernedProxy({
       default: 'allow',
       rules: [
         {
@@ -347,7 +348,7 @@ describe('Policy evaluation (Streamable HTTP)', () => {
   })
 
   it('default deny blocks unmatched tools', async () => {
-    const proxy = createGovernedProxy({
+    const proxy = await createGovernedProxy({
       default: 'deny',
       rules: [{ match: { tool: 'get_weather' }, action: 'allow' }],
     })
@@ -368,7 +369,7 @@ describe('Policy evaluation (Streamable HTTP)', () => {
   })
 
   it('non-tool methods pass through regardless of policy', async () => {
-    const proxy = createGovernedProxy({
+    const proxy = await createGovernedProxy({
       default: 'deny',
       rules: [{ match: { tool: '*' }, action: 'deny' }],
     })
@@ -385,7 +386,7 @@ describe('Policy evaluation (Streamable HTTP)', () => {
   })
 
   it('annotation-based matching works after tools/list populates cache', async () => {
-    const proxy = createGovernedProxy({
+    const proxy = await createGovernedProxy({
       default: 'allow',
       rules: [{ match: { annotations: { destructiveHint: true } }, action: 'deny' }],
     })
@@ -402,12 +403,6 @@ describe('Policy evaluation (Streamable HTTP)', () => {
       const error = body['error'] as { code: number; data: Record<string, unknown> }
       expect(error.code).toBe(-32001)
       expect(error.data['blocked']).toBe(true)
-
-      // get_weather has readOnlyHint: true (no destructiveHint) in the test server
-      // MCP default for destructiveHint is true, so it will also match unless
-      // the server explicitly sets destructiveHint: false
-      // The test server only sets readOnlyHint: true, so destructiveHint defaults to true
-      // This means get_weather is ALSO blocked — which is correct per MCP spec behavior
     } finally {
       await proxy.close()
     }
@@ -429,7 +424,7 @@ describe('Audit response capture (Streamable HTTP)', () => {
     await upstream.close()
   })
 
-  function createGovernedProxyWithAudit(
+  async function createGovernedProxyWithAudit(
     policiesConfig: {
       default?: 'allow' | 'deny'
       rules: Array<Record<string, unknown>>
@@ -444,7 +439,7 @@ describe('Audit response capture (Streamable HTTP)', () => {
       },
       policies: policiesConfig as ReturnType<typeof makeConfig>['policies'],
     })
-    const rawForwarder = new UpstreamForwarder({ url: config.upstream.url })
+    const rawForwarder = new StreamableHttpForwarder({ url: config.upstream.url as string })
     const { policy } = compilePolicies(config.policies)
 
     const auditStore = new AuditStore({
@@ -460,7 +455,7 @@ describe('Audit response capture (Streamable HTTP)', () => {
       auditWriter,
     })
     const app = createApp(config, governed)
-    const managed = startOnDynamicPort(app)
+    const managed = await startOnDynamicPort(app)
 
     return {
       url: `http://127.0.0.1:${String(managed.port)}/mcp`,
@@ -474,7 +469,7 @@ describe('Audit response capture (Streamable HTTP)', () => {
   }
 
   it('allowed call stores full upstream response when include_responses is true', async () => {
-    const proxy = createGovernedProxyWithAudit({ default: 'allow', rules: [] }, true)
+    const proxy = await createGovernedProxyWithAudit({ default: 'allow', rules: [] }, true)
 
     try {
       await sendMcpRequest(proxy.url, 'tools/call', {
@@ -501,7 +496,7 @@ describe('Audit response capture (Streamable HTTP)', () => {
   })
 
   it('allowed call stores response summary when include_responses is false', async () => {
-    const proxy = createGovernedProxyWithAudit({ default: 'allow', rules: [] }, false)
+    const proxy = await createGovernedProxyWithAudit({ default: 'allow', rules: [] }, false)
 
     try {
       await sendMcpRequest(proxy.url, 'tools/call', {
@@ -532,7 +527,7 @@ describe('Audit response capture (Streamable HTTP)', () => {
   })
 
   it('denied call stores null upstream_response regardless of flag', async () => {
-    const proxy = createGovernedProxyWithAudit({
+    const proxy = await createGovernedProxyWithAudit({
       default: 'allow',
       rules: [{ match: { tool: 'delete_*' }, action: 'deny' }],
     })
@@ -558,7 +553,7 @@ describe('Audit response capture (Streamable HTTP)', () => {
   })
 
   it('audit record captures full metadata end-to-end', async () => {
-    const proxy = createGovernedProxyWithAudit({ default: 'allow', rules: [] })
+    const proxy = await createGovernedProxyWithAudit({ default: 'allow', rules: [] })
 
     try {
       await sendMcpRequest(
@@ -598,8 +593,8 @@ describe('Audit response capture (Streamable HTTP)', () => {
         headers: { 'content-type': 'text/plain' },
       })
     })
-    const malformedUpstream = startOnDynamicPort(upstreamApp)
-    const proxy = createGovernedProxyWithAudit(
+    const malformedUpstream = await startOnDynamicPort(upstreamApp)
+    const proxy = await createGovernedProxyWithAudit(
       { default: 'allow', rules: [] },
       true,
       `http://127.0.0.1:${String(malformedUpstream.port)}/mcp`,
@@ -624,7 +619,7 @@ describe('Audit response capture (Streamable HTTP)', () => {
   })
 
   it('connection-level forwarding failure writes audit row with null upstream_http_status', async () => {
-    const proxy = createGovernedProxyWithAudit(
+    const proxy = await createGovernedProxyWithAudit(
       { default: 'allow', rules: [] },
       true,
       'http://127.0.0.1:19999/mcp',
@@ -651,5 +646,46 @@ describe('Audit response capture (Streamable HTTP)', () => {
     } finally {
       await proxy.close()
     }
+  })
+})
+
+describe('Static upstream headers', () => {
+  let upstreamServer: ManagedServer
+  let proxy: ManagedServer
+  let proxyUrl: string
+  let capturedAuth: string | undefined
+
+  beforeAll(async () => {
+    const upstreamApp = new Hono()
+    upstreamApp.post('/mcp', (c) => {
+      capturedAuth = c.req.header('authorization')
+      return c.json({ jsonrpc: '2.0', id: 1, result: { tools: [] } })
+    })
+    upstreamServer = await startOnDynamicPort(upstreamApp)
+
+    const config = makeConfig({
+      upstream: {
+        url: `http://127.0.0.1:${String(upstreamServer.port)}/mcp`,
+        transport: 'streamable-http',
+        request_timeout: '30s',
+        max_response: '8mb',
+        headers: { Authorization: 'Bearer integration-token' },
+      },
+    })
+
+    const { forwarder } = await createForwarderFromConfig(config)
+    const app = createApp(config, forwarder)
+    proxy = await startOnDynamicPort(app)
+    proxyUrl = `http://127.0.0.1:${String(proxy.port)}/mcp`
+  })
+
+  afterAll(async () => {
+    await proxy.close()
+    await upstreamServer.close()
+  })
+
+  it('forwards the configured static Authorization header to upstream', async () => {
+    await sendMcpRequest(proxyUrl, 'tools/list')
+    expect(capturedAuth).toBe('Bearer integration-token')
   })
 })

@@ -1,8 +1,22 @@
 import { describe, it, expect } from 'vitest'
 import { compilePolicies } from './parser.js'
-import { matchRule, matchTool, matchAnnotations, matchInput, matchEnvironment } from './matchers.js'
+import {
+  matchRule,
+  matchTool,
+  matchAnnotations,
+  matchInput,
+  matchEnvironment,
+  matchMetadata,
+  matchUpstreams,
+} from './matchers.js'
 import type { PoliciesConfig } from '../config/schema.js'
-import type { AnnotationMatch, CompiledPolicyRule, InputCondition, MatchContext } from './types.js'
+import type {
+  AnnotationMatch,
+  CompiledPolicyRule,
+  InputCondition,
+  MatchContext,
+  MetadataCondition,
+} from './types.js'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -31,6 +45,73 @@ function toolMatcher(rule: CompiledPolicyRule) {
   if (!matcher) throw new Error('expected a tool matcher on the compiled rule')
   return matcher
 }
+
+/** Build a metadata condition tersely. */
+function meta(
+  key: string,
+  operator: MetadataCondition['operator'],
+  value: unknown,
+  regex?: RegExp,
+): MetadataCondition {
+  return { key, operator, value, ...(regex ? { regex } : {}) }
+}
+
+// ---------------------------------------------------------------------------
+// matchMetadata (issue #13 — match.metadata.*)
+// ---------------------------------------------------------------------------
+
+describe('matchMetadata', () => {
+  it('empty condition list always matches', () => {
+    expect(matchMetadata([], ctx({}))).toBe(true)
+    expect(matchMetadata([], ctx({ metadata: { channel_id: 'C1' } }))).toBe(true)
+  })
+
+  it('returns false when metadata is absent but a condition exists (skip, not match)', () => {
+    expect(matchMetadata([meta('channel_id', 'eq', 'C1')], ctx({}))).toBe(false)
+  })
+
+  it('eq matches when the metadata key equals the value', () => {
+    const conditions = [meta('channel_id', 'eq', 'C1')]
+    expect(matchMetadata(conditions, ctx({ metadata: { channel_id: 'C1' } }))).toBe(true)
+    expect(matchMetadata(conditions, ctx({ metadata: { channel_id: 'C2' } }))).toBe(false)
+  })
+
+  it('returns false when the specific keyed field is missing from present metadata', () => {
+    expect(
+      matchMetadata([meta('sender_id', 'eq', 'U1')], ctx({ metadata: { channel_id: 'C1' } })),
+    ).toBe(false)
+  })
+
+  it('neq matches a differing present value but not a missing one', () => {
+    const conditions = [meta('sender_id', 'neq', 'U1')]
+    expect(matchMetadata(conditions, ctx({ metadata: { sender_id: 'U2' } }))).toBe(true)
+    expect(matchMetadata(conditions, ctx({ metadata: { sender_id: 'U1' } }))).toBe(false)
+    // absent value is not "not equal" — it's absent
+    expect(matchMetadata(conditions, ctx({ metadata: { channel_id: 'C1' } }))).toBe(false)
+  })
+
+  it('contains matches a substring of a string value', () => {
+    const conditions = [meta('sender_name', 'contains', 'ali')]
+    expect(matchMetadata(conditions, ctx({ metadata: { sender_name: 'alice' } }))).toBe(true)
+    expect(matchMetadata(conditions, ctx({ metadata: { sender_name: 'bob' } }))).toBe(false)
+  })
+
+  it('regex matches against a precompiled pattern', () => {
+    const conditions = [meta('sender_id', 'regex', '^U0[0-9]+$', /^U0[0-9]+$/)]
+    expect(matchMetadata(conditions, ctx({ metadata: { sender_id: 'U07' } }))).toBe(true)
+    expect(matchMetadata(conditions, ctx({ metadata: { sender_id: 'A07' } }))).toBe(false)
+  })
+
+  it('AND-combines multiple keyed conditions', () => {
+    const conditions = [meta('channel_id', 'eq', 'C1'), meta('sender_id', 'eq', 'U1')]
+    expect(
+      matchMetadata(conditions, ctx({ metadata: { channel_id: 'C1', sender_id: 'U1' } })),
+    ).toBe(true)
+    expect(
+      matchMetadata(conditions, ctx({ metadata: { channel_id: 'C1', sender_id: 'U2' } })),
+    ).toBe(false)
+  })
+})
 
 // ---------------------------------------------------------------------------
 // matchTool
@@ -121,6 +202,12 @@ describe('matchAnnotations', () => {
     const required: AnnotationMatch = { destructiveHint: true }
     // annotations present but destructiveHint not specified → default is true
     expect(matchAnnotations(required, ctx({ annotations: {} }))).toBe(true)
+  })
+
+  it('matches required destructiveHint true when the tool sets only readOnlyHint true', () => {
+    const required: AnnotationMatch = { destructiveHint: true }
+    // a present readOnlyHint does not cancel the MCP default for an omitted destructiveHint
+    expect(matchAnnotations(required, ctx({ annotations: { readOnlyHint: true } }))).toBe(true)
   })
 
   it('does not match destructiveHint false against MCP default (true)', () => {
@@ -625,6 +712,29 @@ describe('matchEnvironment', () => {
 })
 
 // ---------------------------------------------------------------------------
+// matchUpstreams (issue #293)
+// ---------------------------------------------------------------------------
+
+describe('matchUpstreams (issue #293)', () => {
+  it('matches when ctx.upstream is in the list (OR within the list)', () => {
+    expect(matchUpstreams(['files', 'search'], ctx({ upstream: 'search' }))).toBe(true)
+  })
+
+  it('does not match when ctx.upstream is not in the list', () => {
+    expect(matchUpstreams(['files'], ctx({ upstream: 'search' }))).toBe(false)
+  })
+
+  it('returns false when ctx.upstream is undefined (sideband and singular inertness)', () => {
+    expect(matchUpstreams(['files'], ctx())).toBe(false)
+  })
+
+  it('is case-sensitive exact matching, no globs', () => {
+    expect(matchUpstreams(['Files'], ctx({ upstream: 'files' }))).toBe(false)
+    expect(matchUpstreams(['files*'], ctx({ upstream: 'files' }))).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
 // matchRule — integration
 // ---------------------------------------------------------------------------
 
@@ -680,6 +790,21 @@ describe('matchRule', () => {
   it('combined tool + environment — environment matches, tool does not', () => {
     const rule = compileRule({ tool: 'deploy_*', environment: 'production' })
     expect(matchRule(rule, ctx({ toolName: 'read_config', environment: 'production' }))).toBe(false)
+  })
+
+  it('combined tool + upstreams — both match (issue #293)', () => {
+    const rule = compileRule({ tool: 'send_*', upstreams: ['files'] })
+    expect(matchRule(rule, ctx({ toolName: 'send_email', upstream: 'files' }))).toBe(true)
+  })
+
+  it('combined tool + upstreams — tool matches, upstream not in list (issue #293)', () => {
+    const rule = compileRule({ tool: 'send_*', upstreams: ['files'] })
+    expect(matchRule(rule, ctx({ toolName: 'send_email', upstream: 'search' }))).toBe(false)
+  })
+
+  it('upstreams-only rule is inert when ctx carries no upstream (issue #293)', () => {
+    const rule = compileRule({ upstreams: ['files'] })
+    expect(matchRule(rule, ctx({ toolName: 'send_email' }))).toBe(false)
   })
 
   it('rule with input conditions matches correct arguments', () => {

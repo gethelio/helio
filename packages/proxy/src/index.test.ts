@@ -28,6 +28,7 @@ describe('proxy', () => {
     // Audit
     expect(proxy.AuditStore).toBeTypeOf('function')
     expect(proxy.AuditWriter).toBeTypeOf('function')
+    expect(proxy.buildHeaderMismatchAuditRecord).toBeTypeOf('function')
 
     // Approvals
     expect(proxy.ApprovalQueue).toBeTypeOf('function')
@@ -35,7 +36,9 @@ describe('proxy', () => {
     expect(proxy.createApprovalApp).toBeTypeOf('function')
 
     // Transport
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- the deprecated compat alias must stay exported
     expect(proxy.UpstreamForwarder).toBeTypeOf('function')
+    expect(proxy.StreamableHttpForwarder).toBeTypeOf('function')
     expect(proxy.StdioForwarder).toBeTypeOf('function')
   })
 })

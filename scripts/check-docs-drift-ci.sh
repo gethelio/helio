@@ -11,14 +11,18 @@ SOURCE_DRIFT_PATTERNS=(
   '^packages/proxy/src/config/schema\.ts$'
   '^packages/proxy/src/config/loader\.ts$'
   '^packages/proxy/src/dashboard/api\.ts$'
+  '^packages/proxy/src/demo/.*\.ts$'
   '^packages/proxy/src/evidence/api\.ts$'
   '^packages/proxy/src/approval/.*\.ts$'
   '^packages/proxy/src/audit/csv\.ts$'
   '^packages/proxy/src/audit/store\.ts$'
+  '^packages/proxy/src/baseline/.*\.ts$'
   '^packages/proxy/src/policy/.*\.ts$'
+  '^packages/proxy/src/report/.*\.ts$'
   '^packages/proxy/src/transport/.*\.ts$'
   '^packages/proxy/src/upstream/.*\.ts$'
   '^packages/proxy/scripts/benchmark\.ts$'
+  '^packages/proxy/scripts/benchmark-report\.ts$'
   '^packages/python-sdk/src/helio/__init__\.py$'
   '^packages/python-sdk/src/helio/client\.py$'
   '^packages/python-sdk/src/helio/context\.py$'
@@ -28,12 +32,14 @@ SOURCE_DRIFT_PATTERNS=(
   '^docker/Dockerfile$'
 )
 
+# Member-identical with check-docs-drift.sh's DOC_PATTERNS; no shared source.
 DOC_PATTERNS=(
   '^README\.md$'
   '^CONTRIBUTING\.md$'
   '^SECURITY\.md$'
   '^CODE_OF_CONDUCT\.md$'
   '^DEPENDENCIES\.md$'
+  '^CHANGELOG\.md$'
   '^docs/.*\.md$'
   '^packages/proxy/README\.md$'
   '^packages/dashboard/README\.md$'

@@ -11,7 +11,7 @@
     "directory": "packages/dashboard"
   },
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   },
   "scripts": {
     "dev": "vite",
@@ -24,20 +24,20 @@
   "dependencies": {
     "react": "19.2.4",
     "react-dom": "19.2.4",
-    "react-router": "7.13.2",
+    "react-router": "7.18.5",
     "recharts": "3.8.1"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.2.2",
     "@testing-library/react": "16.3.2",
-    "@types/node": "25.5.0",
+    "@types/node": "24.13.3",
     "@types/react": "19.2.14",
     "@types/react-dom": "19.2.3",
     "@vitejs/plugin-react": "4.7.0",
     "jsdom": "29.0.1",
     "tailwindcss": "4.2.2",
     "typescript": "5.9.3",
-    "vite": "6.4.2",
-    "vitest": "3.2.4"
+    "vite": "6.4.6",
+    "vitest": "4.1.8"
   }
 }

@@ -1,8 +1,19 @@
 import { describe, it, expect, afterEach } from 'vitest'
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { mkdtemp, writeFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { loadConfig, ConfigError, interpolateEnvVars } from './loader.js'
+import {
+  loadConfig,
+  loadConfigWithMeta,
+  readConfigSource,
+  parseConfigSource,
+  ConfigError,
+  EnvVarUnsetError,
+  interpolateEnvVars,
+  ENV_VAR_PATTERN,
+} from './loader.js'
+import { isSingularConfig } from './schema.js'
 
 // ---------------------------------------------------------------------------
 // interpolateEnvVars
@@ -46,6 +57,17 @@ describe('interpolateEnvVars', () => {
     )
   })
 
+  it('names the (top level) path on a bare string whose variable is unset', () => {
+    let caught: unknown
+    try {
+      interpolateEnvVars('${MISSING_VAR}', env)
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toBeInstanceOf(ConfigError)
+    expect((caught as { path?: unknown }).path).toBe('(top level)')
+  })
+
   it('returns strings without variables unchanged', () => {
     expect(interpolateEnvVars('no variables here', env)).toBe('no variables here')
   })
@@ -81,10 +103,42 @@ dashboard:
     const config = await loadConfig(filePath)
 
     expect(config.version).toBe('1')
+    expect(isSingularConfig(config)).toBe(true)
+    if (!isSingularConfig(config)) return
     expect(config.upstream.url).toBe('http://localhost:8080')
     expect(config.upstream.transport).toBe('streamable-http')
     expect(config.listen.port).toBe(3000)
     expect(config.policies.default).toBe('allow')
+  })
+
+  it('rejects an unset ${VAR} with EnvVarUnsetError naming the variable and the field that reads it', async () => {
+    const yaml = `
+version: "1"
+upstreams:
+  - name: backend
+    url: "http://localhost:8080"
+    headers:
+      authorization: "Bearer \${MISSING}"
+dashboard:
+  enabled: false
+`
+    const filePath = await writeTempYaml('helio.yaml', yaml)
+    let caught: unknown
+    try {
+      await loadConfig(filePath, {})
+    } catch (err) {
+      caught = err
+    }
+    expect(caught).toBeInstanceOf(EnvVarUnsetError)
+    expect(caught).toBeInstanceOf(ConfigError)
+    const error = caught as EnvVarUnsetError
+    expect(error.name).toBe('EnvVarUnsetError')
+    expect(error.variable).toBe('MISSING')
+    expect(error.path).toBe('upstreams.0.headers.authorization')
+    expect(error.message).toBe('Environment variable "MISSING" is not set')
+    expect(error.details).toEqual([
+      { path: 'upstreams.0.headers.authorization', message: 'reads ${MISSING}' },
+    ])
   })
 
   it('loads a config with env var interpolation', async () => {
@@ -115,6 +169,24 @@ approval:
     })
   })
 
+  it('interpolates ${VAR} inside upstream.headers', async () => {
+    const yaml = `
+version: "1"
+upstream:
+  url: "http://localhost:8080"
+  headers:
+    Authorization: "Bearer \${UPSTREAM_TOKEN}"
+dashboard:
+  enabled: false
+`
+    const filePath = await writeTempYaml('helio.yaml', yaml)
+    const config = await loadConfig(filePath, { UPSTREAM_TOKEN: 'tok-123' })
+
+    expect(isSingularConfig(config)).toBe(true)
+    if (!isSingularConfig(config)) return
+    expect(config.upstream.headers).toEqual({ Authorization: 'Bearer tok-123' })
+  })
+
   it('throws ConfigError for non-existent file', async () => {
     await expect(loadConfig('/tmp/nonexistent-helio.yaml')).rejects.toThrow(ConfigError)
     await expect(loadConfig('/tmp/nonexistent-helio.yaml')).rejects.toThrow(
@@ -133,6 +205,74 @@ upstream:
     const filePath = await writeTempYaml('bad.yaml', yaml)
     await expect(loadConfig(filePath)).rejects.toThrow(ConfigError)
     await expect(loadConfig(filePath)).rejects.toThrow('YAML parse error')
+  })
+
+  it('rejects an unknown top-level key with a (top level) detail naming it', async () => {
+    const yaml = `
+version: "1"
+upstream:
+  url: "http://localhost:8080/mcp"
+dashboard:
+  enabled: false
+budget:
+  - name: openai-daily
+`
+    const filePath = await writeTempYaml('top-level-typo.yaml', yaml)
+
+    try {
+      await loadConfig(filePath)
+      expect.fail('Should have thrown')
+    } catch (err) {
+      expect(err).toBeInstanceOf(ConfigError)
+      const configErr = err as ConfigError
+      expect(configErr.details).toEqual([
+        { path: '(top level)', message: 'Unrecognized key: "budget"' },
+      ])
+    }
+  })
+
+  it('rejects an unknown key inside a section with the section path in details', async () => {
+    const yaml = `
+version: "1"
+upstream:
+  url: "http://localhost:8080/mcp"
+  request_timout: "5s"
+dashboard:
+  enabled: false
+`
+    const filePath = await writeTempYaml('nested-typo.yaml', yaml)
+
+    try {
+      await loadConfig(filePath)
+      expect.fail('Should have thrown')
+    } catch (err) {
+      expect(err).toBeInstanceOf(ConfigError)
+      expect((err as ConfigError).details).toEqual([
+        { path: 'upstream', message: 'Unrecognized key: "request_timout"' },
+      ])
+    }
+  })
+
+  it('loads a config that parks a YAML anchor in a top-level x- key', async () => {
+    const yaml = `
+x-shared: &tool-glob "delete_*"
+version: "1"
+upstream:
+  url: "http://localhost:8080/mcp"
+dashboard:
+  enabled: false
+policies:
+  rules:
+    - name: block-delete
+      match:
+        tool: *tool-glob
+      action: deny
+`
+    const filePath = await writeTempYaml('anchor-holder.yaml', yaml)
+
+    const config = await loadConfig(filePath)
+    expect(config.policies.rules[0]?.match.tool).toBe('delete_*')
+    expect('x-shared' in config).toBe(false)
   })
 
   it('throws ConfigError with details for schema validation errors', async () => {
@@ -279,7 +419,7 @@ policies:
         const paths = details.map((d) => d.path)
         expect(paths).toContain('dashboard.api_secret')
         const msg = details.find((d) => d.path === 'dashboard.api_secret')?.message ?? ''
-        expect(msg).toContain('openssl rand -hex 32')
+        expect(msg).toContain('helio secret')
       }
     })
 
@@ -352,8 +492,12 @@ policies:
         expect.fail('Should have thrown')
       } catch (err) {
         expect(err).toBeInstanceOf(ConfigError)
-        const paths = ((err as ConfigError).details ?? []).map((d) => d.path)
-        expect(paths).toContain('dashboard.api_secret')
+        // Strict approval rejects the removed #144 alias by name (the
+        // pre-#182 shape surfaced the cross-validator's missing-secret
+        // detail instead).
+        expect((err as ConfigError).details).toEqual([
+          { path: 'approval', message: 'Unrecognized key: "api_secret"' },
+        ])
       }
     })
 
@@ -473,5 +617,81 @@ policies:
         expect(paths).toContain('policies.rules.0.limits.max_spend')
       }
     })
+  })
+
+  it('reports the interpolated paths in document order and the sha256 of the file bytes', async () => {
+    const yaml = `
+version: "1"
+upstream:
+  url: "http://localhost:8080"
+  headers:
+    Authorization: "Bearer \${UPSTREAM_TOKEN}"
+dashboard:
+  enabled: false
+  api_secret: "\${S}"
+# a non-ASCII comment so the hash covers bytes, not characters: ünïcode
+`
+    const filePath = await writeTempYaml('helio.yaml', yaml)
+    const loaded = await loadConfigWithMeta(filePath, { S: 'plain', UPSTREAM_TOKEN: 'tok' })
+    expect(loaded.interpolatedPaths).toEqual([
+      'upstream.headers.Authorization',
+      'dashboard.api_secret',
+    ])
+    expect(loaded.sha256).toBe(
+      createHash('sha256').update(Buffer.from(yaml, 'utf-8')).digest('hex'),
+    )
+    expect(loaded.config.dashboard.api_secret).toBe('plain')
+  })
+
+  it('reports no interpolated paths for a literal config', async () => {
+    const yaml = `
+version: "1"
+upstream:
+  url: "http://localhost:8080"
+dashboard:
+  enabled: false
+  api_secret: "literal"
+`
+    const filePath = await writeTempYaml('helio.yaml', yaml)
+    const loaded = await loadConfigWithMeta(filePath)
+    expect(loaded.interpolatedPaths).toEqual([])
+  })
+
+  it('reads the source once and parses it separately, so the hash survives a parse failure', async () => {
+    const broken = 'version: "1"\nupstream:\n  url: [unclosed\n'
+    const filePath = await writeTempYaml('helio.yaml', broken)
+    const source = await readConfigSource(filePath)
+    expect(source.raw).toBe(broken)
+    expect(source.sha256).toBe(createHash('sha256').update(broken, 'utf-8').digest('hex'))
+    expect(() => parseConfigSource(source, filePath)).toThrow(ConfigError)
+    expect(() => parseConfigSource(source, filePath)).toThrow(/YAML parse error/)
+  })
+
+  it('composes readConfigSource and parseConfigSource in loadConfigWithMeta', async () => {
+    const yaml =
+      'version: "1"\nupstream:\n  url: "http://localhost:8080"\ndashboard:\n  enabled: false\n'
+    const filePath = await writeTempYaml('helio.yaml', yaml)
+    const source = await readConfigSource(filePath)
+    const parsed = parseConfigSource(source, filePath, {})
+    const loaded = await loadConfigWithMeta(filePath, {})
+    expect(loaded.sha256).toBe(source.sha256)
+    expect(loaded.config).toEqual(parsed.config)
+    expect(loaded.interpolatedPaths).toEqual(parsed.interpolatedPaths)
+    await expect(readConfigSource(join(tmpDir, 'missing.yaml'))).rejects.toThrow(
+      /Cannot read config file/,
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// ENV_VAR_PATTERN (issue #488)
+// ---------------------------------------------------------------------------
+
+describe('ENV_VAR_PATTERN', () => {
+  it('is exported and matches ${A_1} but not ${1A}', () => {
+    // `search` ignores the global flag's lastIndex, so a shared pattern is safe to probe.
+    expect('${A_1}'.search(ENV_VAR_PATTERN)).toBe(0)
+    expect('${1A}'.search(ENV_VAR_PATTERN)).toBe(-1)
+    expect('plain.field'.search(ENV_VAR_PATTERN)).toBe(-1)
   })
 })

@@ -16,8 +16,11 @@ import type {
   ApprovalsResponse,
   ApprovalStatus,
   LimitsResponse,
+  BudgetsResponse,
+  BudgetEventsResponse,
   AnalyticsResponse,
   EvidenceResponse,
+  PolicyStatusResponse,
 } from './types'
 
 // ---------------------------------------------------------------------------
@@ -108,10 +111,21 @@ export function logoutDashboard(): Promise<{ ok: true }> {
 export interface FeedParams {
   limit?: number
   offset?: number
+  upstream?: string
+  session_source?: string
 }
 
 export function fetchFeed(params?: FeedParams): Promise<FeedResponse> {
-  return apiFetch('/api/feed' + qs({ limit: params?.limit, offset: params?.offset }), getInit())
+  return apiFetch(
+    '/api/feed' +
+      qs({
+        limit: params?.limit,
+        offset: params?.offset,
+        upstream: params?.upstream,
+        session_source: params?.session_source,
+      }),
+    getInit(),
+  )
 }
 
 export interface AuditParams {
@@ -121,12 +135,18 @@ export interface AuditParams {
   blocked?: boolean
   session?: string
   agent?: string
+  origin?: string
+  record_kind?: string
+  channel?: string
+  sender?: string
   from?: string
   to?: string
   destructive?: boolean
   dry_run?: boolean
   upstream_status_min?: number
   upstream_status_max?: number
+  upstream?: string
+  session_source?: string
   offset?: number
   limit?: number
 }
@@ -141,12 +161,18 @@ export function fetchAudit(params?: AuditParams): Promise<AuditListResponse> {
         blocked: params?.blocked,
         session: params?.session,
         agent: params?.agent,
+        origin: params?.origin,
+        record_kind: params?.record_kind,
+        channel_id: params?.channel,
+        sender_id: params?.sender,
         from: params?.from,
         to: params?.to,
         destructive: params?.destructive,
         dry_run: params?.dry_run,
         upstream_status_min: params?.upstream_status_min,
         upstream_status_max: params?.upstream_status_max,
+        upstream: params?.upstream,
+        session_source: params?.session_source,
         offset: params?.offset,
         limit: params?.limit,
       }),
@@ -179,8 +205,34 @@ export function fetchLimits(): Promise<LimitsResponse> {
   return apiFetch('/api/limits', getInit())
 }
 
+export function fetchBudgets(options?: { signal?: AbortSignal }): Promise<BudgetsResponse> {
+  return apiFetch('/api/budgets', {
+    ...getInit(),
+    ...(options?.signal ? { signal: options.signal } : {}),
+  })
+}
+
+export function fetchBudgetEvents(
+  name: string,
+  pagination?: { limit?: number; offset?: number },
+  options?: { signal?: AbortSignal },
+): Promise<BudgetEventsResponse> {
+  return apiFetch(
+    '/api/budgets/' +
+      encodeURIComponent(name) +
+      '/events' +
+      qs({ limit: pagination?.limit, offset: pagination?.offset }),
+    { ...getInit(), ...(options?.signal ? { signal: options.signal } : {}) },
+  )
+}
+
 export function fetchAnalytics(from?: string, to?: string): Promise<AnalyticsResponse> {
   return apiFetch('/api/analytics' + qs({ from, to }), getInit())
+}
+
+/** The authority report (issue #396); `window` is a duration between 1m and 30d, default 4h server-side. */
+export function fetchPolicyStatus(window?: string): Promise<PolicyStatusResponse> {
+  return apiFetch('/api/policy/status' + qs({ window }), getInit())
 }
 
 export function fetchEvidence(sessionId: string): Promise<EvidenceResponse> {

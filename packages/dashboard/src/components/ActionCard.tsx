@@ -3,6 +3,8 @@ import type { AuditRecord, ActionEvent } from '../types'
 import { timeAgo, truncateId, formatLatency } from '../utils'
 import { PolicyBadge } from './PolicyBadge'
 import { DetailSection } from './DetailSection'
+import { OriginBadge } from './OriginBadge'
+import { StoredBodyNote } from './StoredBodyNote'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -78,7 +80,7 @@ export const ActionCard = memo(function ActionCard({
 
   const detail = expanded ? (isFullRecord(record) ? record : expandedRecord) : null
   const destructive = record.flagged_destructive
-  const toolInputJson = detail ? serializeForDetail(detail.tool_input) : null
+  const toolInputJson = detail?.tool_input ? serializeForDetail(detail.tool_input) : null
   const evidenceChainJson = detail?.evidence_chain
     ? serializeForDetail(detail.evidence_chain)
     : null
@@ -105,9 +107,18 @@ export const ActionCard = memo(function ActionCard({
           {record.tool_name}
         </span>
 
+        {/* Upstream attribution (issue #297) — per-card, only when present. */}
+        {record.upstream && (
+          <span className="hidden shrink-0 truncate font-mono text-xs text-gray-400 md:block md:max-w-24">
+            {record.upstream}
+          </span>
+        )}
+
         <span className="hidden w-20 shrink-0 truncate text-xs text-gray-500 sm:block">
           {truncateId(record.agent_id ?? record.session_id)}
         </span>
+
+        <OriginBadge origin={record.origin} recordKind={record.record_kind} />
 
         <PolicyBadge
           policyDecision={record.policy_decision}
@@ -146,15 +157,25 @@ export const ActionCard = memo(function ActionCard({
             <div className="space-y-3 text-sm">
               {/* Input parameters */}
               <DetailSection label="Input">
-                <pre className="max-h-48 overflow-auto rounded bg-gray-50 p-2 text-xs">
-                  {toolInputJson?.text}
-                </pre>
+                {toolInputJson && (
+                  <pre className="max-h-48 overflow-auto rounded bg-gray-50 p-2 text-xs">
+                    {toolInputJson.text}
+                  </pre>
+                )}
                 {toolInputJson?.truncated && (
                   <p className="mt-1 text-[11px] text-amber-700">
                     Input payload preview is truncated for readability.
                   </p>
                 )}
+                <StoredBodyNote record={detail} />
               </DetailSection>
+
+              {/* Upstream attribution (issue #297) */}
+              {detail.upstream && (
+                <DetailSection label="Upstream">
+                  <span className="font-mono text-xs">{detail.upstream}</span>
+                </DetailSection>
+              )}
 
               {/* Matched rule */}
               {detail.matched_rule && (
@@ -207,6 +228,22 @@ export const ActionCard = memo(function ActionCard({
                   </span>
                 </DetailSection>
               )}
+
+              {/* Adapter context (channel/sender from adapter metadata) */}
+              {detail.metadata &&
+                (typeof detail.metadata.channel_id === 'string' ||
+                  typeof detail.metadata.sender_id === 'string') && (
+                  <DetailSection label="Adapter Context">
+                    <div className="space-y-0.5 text-xs text-gray-600">
+                      {typeof detail.metadata.channel_id === 'string' && (
+                        <p>Channel: {detail.metadata.channel_id}</p>
+                      )}
+                      {typeof detail.metadata.sender_id === 'string' && (
+                        <p>Sender: {detail.metadata.sender_id}</p>
+                      )}
+                    </div>
+                  </DetailSection>
+                )}
 
               {/* Duration breakdown */}
               <DetailSection label="Duration">

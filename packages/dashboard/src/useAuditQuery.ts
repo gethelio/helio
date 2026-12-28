@@ -16,6 +16,12 @@ export interface AuditFilters {
   to: string
   upstream_status_min: string
   upstream_status_max: string
+  origin: string
+  record_kind: string
+  channel: string
+  sender: string
+  upstream: string
+  session_source: string
 }
 
 export interface UseAuditQueryReturn {
@@ -45,6 +51,12 @@ const INITIAL_FILTERS: AuditFilters = {
   to: '',
   upstream_status_min: '',
   upstream_status_max: '',
+  origin: '',
+  record_kind: '',
+  channel: '',
+  sender: '',
+  upstream: '',
+  session_source: '',
 }
 
 function parseOptionalInt(value: string): number | undefined {
@@ -61,6 +73,10 @@ export function useAuditQuery(): UseAuditQueryReturn {
 
   const [debouncedTool, setDebouncedTool] = useState('')
   const [debouncedSession, setDebouncedSession] = useState('')
+  const [debouncedOrigin, setDebouncedOrigin] = useState('')
+  const [debouncedChannel, setDebouncedChannel] = useState('')
+  const [debouncedSender, setDebouncedSender] = useState('')
+  const [debouncedUpstream, setDebouncedUpstream] = useState('')
 
   const [data, setData] = useState<AuditListResponse | null>(null)
   const [loading, setLoading] = useState(true)
@@ -85,6 +101,42 @@ export function useAuditQuery(): UseAuditQueryReturn {
     }
   }, [filters.session])
 
+  useEffect(() => {
+    const id = setTimeout(() => {
+      setDebouncedOrigin(filters.origin)
+    }, 300)
+    return () => {
+      clearTimeout(id)
+    }
+  }, [filters.origin])
+
+  useEffect(() => {
+    const id = setTimeout(() => {
+      setDebouncedChannel(filters.channel)
+    }, 300)
+    return () => {
+      clearTimeout(id)
+    }
+  }, [filters.channel])
+
+  useEffect(() => {
+    const id = setTimeout(() => {
+      setDebouncedSender(filters.sender)
+    }, 300)
+    return () => {
+      clearTimeout(id)
+    }
+  }, [filters.sender])
+
+  useEffect(() => {
+    const id = setTimeout(() => {
+      setDebouncedUpstream(filters.upstream)
+    }, 300)
+    return () => {
+      clearTimeout(id)
+    }
+  }, [filters.upstream])
+
   // -- Fetch on filter/page change ------------------------------------------
   useEffect(() => {
     let canceled = false
@@ -102,6 +154,12 @@ export function useAuditQuery(): UseAuditQueryReturn {
       dry_run: outcomeParams.dry_run,
       upstream_status_min: parseOptionalInt(filters.upstream_status_min),
       upstream_status_max: parseOptionalInt(filters.upstream_status_max),
+      origin: debouncedOrigin || undefined,
+      record_kind: filters.record_kind || undefined,
+      channel: debouncedChannel || undefined,
+      sender: debouncedSender || undefined,
+      upstream: debouncedUpstream || undefined,
+      session_source: filters.session_source || undefined,
       offset: (page - 1) * limit,
       limit,
     })
@@ -129,6 +187,12 @@ export function useAuditQuery(): UseAuditQueryReturn {
     filters.to,
     filters.upstream_status_min,
     filters.upstream_status_max,
+    debouncedOrigin,
+    filters.record_kind,
+    debouncedChannel,
+    debouncedSender,
+    debouncedUpstream,
+    filters.session_source,
     page,
     limit,
     refreshToken,

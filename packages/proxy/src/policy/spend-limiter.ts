@@ -10,10 +10,20 @@
 // close() for graceful teardown.
 // ---------------------------------------------------------------------------
 
+import { parseRuleIndex } from './bucket-key.js'
+import { KeyCapacity } from '../util/key-capacity.js'
+
 /** Options for constructing a SpendLimiter. */
 export interface SpendLimiterOptions {
   /** Clock function for testable time. Defaults to `Date.now`. */
   readonly now?: () => number
+  /**
+   * Most keys tracked at once. Past it a call that needs a new key is refused
+   * and nothing is evicted. Default: 10,000 per 512 MiB of heap.
+   */
+  readonly maxKeys?: number
+  /** Operator log for refusals at that bound. Defaults to stderr. */
+  readonly log?: (line: string) => void
   /** Interval (ms) between cleanup sweeps. 0 disables cleanup. Default: 60000. */
   readonly cleanupIntervalMs?: number
   /** Optional callback when utilization exceeds the warning threshold. */
@@ -48,9 +58,10 @@ export interface SpendLimitResult {
   readonly resetAtMs: number
   /**
    * Set when the call was rejected for a reason other than "would exceed limit".
-   * `'invalid_amount'` indicates the amount was negative, NaN, or non-finite.
+   * `'invalid_amount'` indicates the amount was negative, NaN, or non-finite;
+   * `'capacity'` that no further key can be tracked.
    */
-  readonly reason?: 'invalid_amount'
+  readonly reason?: 'invalid_amount' | 'capacity'
 }
 
 /**
@@ -89,6 +100,7 @@ export class SpendLimiter {
   private readonly now: () => number
   private readonly onWarning: ((state: SpendLimitKeyState) => void) | undefined
   private readonly warningThreshold: number
+  private readonly capacity: KeyCapacity
   private timer: ReturnType<typeof setInterval> | null = null
   private closed = false
 
@@ -96,6 +108,16 @@ export class SpendLimiter {
     this.now = options.now ?? Date.now
     this.onWarning = options.onWarning
     this.warningThreshold = options.warningThreshold ?? 0.8
+    this.capacity = new KeyCapacity({
+      label: 'spend limits',
+      ...(options.maxKeys !== undefined && { maxKeys: options.maxKeys }),
+      ...(options.log && { log: options.log }),
+      now: this.now,
+      size: () => this.buckets.size,
+      sweep: () => {
+        this.cleanup()
+      },
+    })
 
     const intervalMs = options.cleanupIntervalMs ?? 60_000
     if (intervalMs > 0) {
@@ -116,6 +138,7 @@ export class SpendLimiter {
    * Evicts expired entries, sums remaining amounts, then checks:
    * - Under limit (currentSpend + amount <= limit): records and returns `allowed: true`
    * - Would exceed: does NOT record (rejected spends don't consume budget)
+   * - A new key while the table is full: refused with `reason: 'capacity'`
    */
   check(params: SpendLimitCheckParams): SpendLimitResult {
     const { key, amount, limit, windowMs } = params
@@ -144,6 +167,7 @@ export class SpendLimiter {
 
     let bucket = this.buckets.get(key)
     if (!bucket) {
+      if (this.capacity.isFull()) return atCapacity(params, now)
       bucket = { entries: [], limit, currency: '', windowMs }
       this.buckets.set(key, bucket)
     }
@@ -176,7 +200,7 @@ export class SpendLimiter {
 
     // Emit warning when approaching the limit
     if (this.onWarning && newSpend / limit >= this.warningThreshold) {
-      this.onWarning({
+      this.safeWarn({
         key,
         current_spend: newSpend,
         limit,
@@ -189,6 +213,68 @@ export class SpendLimiter {
     return {
       allowed: true,
       currentSpend: newSpend,
+      limit,
+      windowMs,
+      resetAtMs,
+    }
+  }
+
+  /**
+   * Unconditionally record a spend against the limit.
+   *
+   * Unlike check(), this always appends the amount — even when it pushes the
+   * window past the limit — because the spend it represents has already been
+   * incurred; a new key is tracked even when the table is full. The sideband peeks at /evaluate and commits here at /audit once
+   * the external call ran (issue #12, D3).
+   *
+   * Throws on a negative or non-finite amount: such amounts are rejected at
+   * /evaluate, so one reaching record() is a logic bug we surface loudly rather
+   * than silently corrupt the sliding-window sum. Warnings fire only while the
+   * post-append spend stays within the limit (parity with check()).
+   */
+  record(params: SpendLimitCheckParams): SpendLimitResult {
+    const { key, amount, limit, windowMs } = params
+
+    if (!Number.isFinite(amount) || amount < 0) {
+      throw new RangeError(
+        `SpendLimiter.record() received an invalid amount (${String(amount)}); ` +
+          'invalid amounts must be rejected at /evaluate, never committed',
+      )
+    }
+
+    const now = this.now()
+    const windowStart = now - windowMs
+
+    let bucket = this.buckets.get(key)
+    if (!bucket) {
+      bucket = { entries: [], limit, currency: '', windowMs }
+      this.buckets.set(key, bucket)
+    }
+
+    // Update stored config (may change on policy hot-reload)
+    bucket.limit = limit
+    bucket.windowMs = windowMs
+
+    // Evict expired entries, then append unconditionally.
+    bucket.entries = bucket.entries.filter((e) => e.timestamp > windowStart)
+    bucket.entries.push({ timestamp: now, amount })
+    const currentSpend = bucket.entries.reduce((sum, e) => sum + e.amount, 0)
+    const resetAtMs = (bucket.entries[0]?.timestamp ?? now) + windowMs
+
+    if (this.onWarning && currentSpend <= limit && currentSpend / limit >= this.warningThreshold) {
+      this.safeWarn({
+        key,
+        current_spend: currentSpend,
+        limit,
+        currency: bucket.currency,
+        window_ms: windowMs,
+        reset_at_ms: resetAtMs,
+      })
+    }
+
+    return {
+      allowed: currentSpend <= limit,
+      currentSpend,
       limit,
       windowMs,
       resetAtMs,
@@ -225,6 +311,7 @@ export class SpendLimiter {
     }
 
     if (!bucket) {
+      if (this.capacity.isFull()) return atCapacity(params, now)
       // No bucket exists — would be allowed (first spend)
       const wouldExceed = amount > limit
       return {
@@ -343,27 +430,67 @@ export class SpendLimiter {
    * whose config is gone (rule changed or removed) are evicted so the next
    * check lazy-creates a fresh bucket under the new config.
    *
+   * Keys built by `ruleBucketKey` (bucket-key.ts) carry the owning rule's
+   * index, and for those the tuple must match at THAT index (`config.ruleIndex`): a
+   * reorder that shifts a spend rule's index evicts its old-index bucket
+   * instead of leaving an orphan no rule reads again — or worse, letting
+   * whatever rule now sits at that index adopt another rule's accrued spend.
+   * Un-suffixed keys keep the tuple-anywhere match, but only against
+   * index-less configs — a caller that passes only indexed configs (as the
+   * proxy does) evicts every un-suffixed bucket, fail-closed.
+   *
    * Currency is part of the tuple because a USD→EUR switch is a meaningful
    * policy change — the same numeric limit buys a different amount of real
    * spend, so the bucket must reset. This replaces the old `reset()` call
    * on every hot-reload, which wiped all state even when the matching rule
    * was unchanged.
    */
-  reconcile(validConfigs: Iterable<{ limit: number; currency: string; windowMs: number }>): void {
+  reconcile(
+    validConfigs: Iterable<{
+      limit: number
+      currency: string
+      windowMs: number
+      ruleIndex?: number
+    }>,
+  ): void {
     const valid = new Set<string>()
+    const byIndex = new Map<number, string>()
     for (const config of validConfigs) {
-      valid.add(`${String(config.limit)}|${config.currency}|${String(config.windowMs)}`)
+      const tuple = `${String(config.limit)}|${config.currency}|${String(config.windowMs)}`
+      if (config.ruleIndex === undefined) {
+        valid.add(tuple)
+      } else {
+        byIndex.set(config.ruleIndex, tuple)
+      }
     }
 
     for (const [key, bucket] of this.buckets) {
       const tuple = `${String(bucket.limit)}|${bucket.currency}|${String(bucket.windowMs)}`
-      if (!valid.has(tuple)) {
+      const ruleIndex = parseRuleIndex(key)
+      const survives = ruleIndex === undefined ? valid.has(tuple) : byIndex.get(ruleIndex) === tuple
+      if (!survives) {
         this.buckets.delete(key)
       }
     }
   }
 
   /** Stop the cleanup timer and mark as closed. */
+  /**
+   * Invoke the warning callback without letting a subscriber throw into the
+   * limiter's caller: a warning fires after state has already mutated, and a
+   * governed call must not be blocked (or double-charged on retry) by an
+   * observability bug.
+   */
+  private safeWarn(state: SpendLimitKeyState): void {
+    if (!this.onWarning) return
+    try {
+      this.onWarning(state)
+    } catch (err) {
+      // eslint-disable-next-line no-console -- Subscriber bugs must not affect enforcement
+      console.error('[helio] limit warning subscriber threw:', err)
+    }
+  }
+
   close(): void {
     if (this.closed) return
     this.closed = true
@@ -372,5 +499,17 @@ export class SpendLimiter {
       this.timer = null
     }
     this.buckets.clear()
+  }
+}
+
+function atCapacity(params: SpendLimitCheckParams, now: number): SpendLimitResult {
+  const { limit, windowMs } = params
+  return {
+    allowed: false,
+    currentSpend: 0,
+    limit,
+    windowMs,
+    resetAtMs: now + windowMs,
+    reason: 'capacity',
   }
 }

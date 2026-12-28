@@ -378,6 +378,76 @@ describe('RateLimiter', () => {
 
       expect(limiter.getKeyState('tool:a')?.current).toBe(1)
     })
+
+    it('evicts a rule-suffixed bucket when its index no longer carries a matching tuple', () => {
+      const { limiter } = createLimiter()
+
+      // Rate rule at index 0 accrued state; a rule inserted above it moves it
+      // to index 1 on reload. The old-index bucket must not linger as an
+      // orphan (nothing reads it again) nor be adopted by whatever rule now
+      // sits at index 0.
+      limiter.check({ key: 'tool:send_email:rule:0', maxCalls: 10, windowMs: 60_000 })
+
+      limiter.reconcile([{ maxCalls: 10, windowMs: 60_000, ruleIndex: 1 }])
+
+      expect(limiter.getKeyState('tool:send_email:rule:0')).toBeUndefined()
+    })
+
+    it('preserves a rule-suffixed bucket when the same index keeps the same tuple', () => {
+      const { limiter } = createLimiter()
+
+      limiter.check({ key: 'tool:pay:rule:2', maxCalls: 10, windowMs: 60_000 })
+
+      limiter.reconcile([{ maxCalls: 10, windowMs: 60_000, ruleIndex: 2 }])
+
+      expect(limiter.getKeyState('tool:pay:rule:2')?.current).toBe(1)
+    })
+
+    it('evicts a rule-suffixed bucket when the rule at its index changed tuple', () => {
+      const { limiter } = createLimiter()
+
+      // Two rate rules with different tuples are swapped: the bucket at
+      // rule:0 must not be inherited by the rule that now sits at index 0.
+      limiter.check({ key: 'session:abc:rule:0', maxCalls: 100, windowMs: 3_600_000 })
+
+      limiter.reconcile([
+        { maxCalls: 5, windowMs: 60_000, ruleIndex: 0 },
+        { maxCalls: 100, windowMs: 3_600_000, ruleIndex: 1 },
+      ])
+
+      expect(limiter.getKeyState('session:abc:rule:0')).toBeUndefined()
+    })
+
+    it('matches suffixed buckets by index even when another index has the tuple', () => {
+      const { limiter } = createLimiter()
+
+      limiter.check({ key: 'tool:pay:rule:0', maxCalls: 10, windowMs: 60_000 })
+      limiter.check({ key: 'tool:mail:rule:1', maxCalls: 3, windowMs: 10_000 })
+
+      // Index 0 keeps its tuple; index 1's tuple moved to index 2.
+      limiter.reconcile([
+        { maxCalls: 10, windowMs: 60_000, ruleIndex: 0 },
+        { maxCalls: 3, windowMs: 10_000, ruleIndex: 2 },
+      ])
+
+      expect(limiter.getKeyState('tool:pay:rule:0')?.current).toBe(1)
+      expect(limiter.getKeyState('tool:mail:rule:1')).toBeUndefined()
+    })
+
+    it('preserves an un-suffixed bucket on a tuple-anywhere match', () => {
+      const { limiter } = createLimiter()
+
+      // Keys not built by the rule composer keep the tuple-anywhere match:
+      // index-less configs form their candidate set.
+      limiter.check({ key: 'tool:legacy', maxCalls: 10, windowMs: 60_000 })
+
+      limiter.reconcile([
+        { maxCalls: 10, windowMs: 60_000 },
+        { maxCalls: 5, windowMs: 30_000, ruleIndex: 0 },
+      ])
+
+      expect(limiter.getKeyState('tool:legacy')?.current).toBe(1)
+    })
   })
 
   describe('close', () => {
@@ -391,6 +461,81 @@ describe('RateLimiter', () => {
 
       // Double close should not throw
       limiter.close()
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // record() — unconditional commit path for the sideband /audit endpoint
+  // (issue #12, D3). The external call already executed, so unlike check()
+  // this always appends, even when the bucket is already at/over the limit.
+  // -------------------------------------------------------------------------
+
+  describe('record', () => {
+    it('appends even when already at/over the limit', () => {
+      const { limiter } = createLimiter()
+
+      // Fill to the limit via check().
+      limiter.check({ key: 'tool:send', maxCalls: 2, windowMs: 60_000 })
+      limiter.check({ key: 'tool:send', maxCalls: 2, windowMs: 60_000 })
+      expect(limiter.check({ key: 'tool:send', maxCalls: 2, windowMs: 60_000 }).allowed).toBe(false)
+
+      // record() commits past the limit — the call really happened.
+      const r = limiter.record({ key: 'tool:send', maxCalls: 2, windowMs: 60_000 })
+      expect(r.current).toBe(3)
+      expect(r.allowed).toBe(false) // over limit, but recorded
+      expect(limiter.getKeyState('tool:send')?.current).toBe(3)
+    })
+
+    it('creates the bucket on first record', () => {
+      const { limiter } = createLimiter()
+
+      const r = limiter.record({ key: 'tool:fresh', maxCalls: 5, windowMs: 60_000 })
+      expect(r.current).toBe(1)
+      expect(r.allowed).toBe(true)
+      expect(limiter.getKeyState('tool:fresh')?.current).toBe(1)
+    })
+
+    it('evicts expired timestamps before appending', () => {
+      const { limiter, advance } = createLimiter()
+
+      limiter.record({ key: 'tool:t', maxCalls: 3, windowMs: 1_000 })
+      advance(2_000) // first entry now expired
+      const r = limiter.record({ key: 'tool:t', maxCalls: 3, windowMs: 1_000 })
+      expect(r.current).toBe(1)
+    })
+
+    it('emits onWarning while within the limit', () => {
+      const time = 1_000_000
+      const warnings: Array<{ current: number }> = []
+      const limiter = new RateLimiter({
+        now: () => time,
+        cleanupIntervalMs: 0,
+        warningThreshold: 0.8,
+        onWarning: (s) => warnings.push({ current: s.current }),
+      })
+
+      limiter.record({ key: 'tool:w', maxCalls: 5, windowMs: 60_000 }) // 1/5
+      limiter.record({ key: 'tool:w', maxCalls: 5, windowMs: 60_000 }) // 2/5
+      limiter.record({ key: 'tool:w', maxCalls: 5, windowMs: 60_000 }) // 3/5
+      expect(warnings).toHaveLength(0)
+      limiter.record({ key: 'tool:w', maxCalls: 5, windowMs: 60_000 }) // 4/5 -> 0.8
+      expect(warnings).toEqual([{ current: 4 }])
+    })
+
+    it('does NOT emit onWarning on over-limit appends (no flood)', () => {
+      const time = 1_000_000
+      const warnings: number[] = []
+      const limiter = new RateLimiter({
+        now: () => time,
+        cleanupIntervalMs: 0,
+        warningThreshold: 0.8,
+        onWarning: (s) => warnings.push(s.current),
+      })
+
+      limiter.record({ key: 'tool:flood', maxCalls: 1, windowMs: 60_000 }) // 1/1 -> warns
+      limiter.record({ key: 'tool:flood', maxCalls: 1, windowMs: 60_000 }) // 2/1 over
+      limiter.record({ key: 'tool:flood', maxCalls: 1, windowMs: 60_000 }) // 3/1 over
+      expect(warnings).toEqual([1]) // only the within-limit append warned
     })
   })
 })

@@ -1,26 +1,27 @@
 import { describe, it, expect, afterEach } from 'vitest'
-import type { AddressInfo } from 'node:net'
 import { Hono } from 'hono'
 import { serve } from '@hono/node-server'
 import type { ServerType } from '@hono/node-server'
 import { createApp } from '../server.js'
-import { UpstreamForwarder } from './forwarder.js'
+import { StreamableHttpForwarder } from './streamable-http-forwarder.js'
 import type { HelioConfig } from '../config/index.js'
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-/** Wait for a server to be listening and return the assigned port. */
-function getPort(server: ServerType): number {
-  const addr = server.address() as AddressInfo
-  return addr.port
-}
-
-/** Start a Hono app on a dynamic port. Returns the server and port. */
-function startOnDynamicPort(app: Hono): { server: ServerType; port: number } {
-  const server = serve({ fetch: app.fetch, port: 0 })
-  return { server, port: getPort(server) }
+/**
+ * Start a Hono app on a dynamic port, bound to 127.0.0.1 so the kernel
+ * cannot hand it a port another process holds (issue #271). The port is
+ * known once the server is listening, so the helper is asynchronous.
+ */
+function startOnDynamicPort(app: Hono): Promise<{ server: ServerType; port: number }> {
+  return new Promise((resolve, reject) => {
+    const server = serve({ fetch: app.fetch, port: 0, hostname: '127.0.0.1' }, (info) => {
+      resolve({ server, port: info.port })
+    })
+    server.once('error', reject)
+  })
 }
 
 /** Close a server and return a promise. */
@@ -39,17 +40,24 @@ function makeConfig(upstreamUrl: string): HelioConfig {
     upstream: {
       url: upstreamUrl,
       transport: 'streamable-http',
+      protocol_version: 'auto',
       connect_timeout: '10s',
       request_timeout: '30s',
+      max_response: '8mb',
       forward_headers: [],
+      headers: {},
     },
-    listen: { port: 0, host: '127.0.0.1' },
+    listen: { port: 0, host: '127.0.0.1', allowed_origins: [], max_body: '4mb' },
     dashboard: {
       enabled: false,
       port: 3100,
       host: '127.0.0.1',
       allow_open_mode: false,
       sse_heartbeat_interval: '30s',
+    },
+    session: {
+      identity: [{ source: 'header', name: 'x-helio-session-id' }, { source: 'legacy_header' }],
+      on_unresolved: 'deny',
     },
     policies: { default: 'allow', dry_run: false, rules: [] },
     approval: { timeout: '300s', default_on_timeout: 'deny', channels: [] },
@@ -59,7 +67,8 @@ function makeConfig(upstreamUrl: string): HelioConfig {
       retention: '90d',
       include_responses: true,
     },
-    sdk: { enabled: false, port: 3200, host: '127.0.0.1' },
+    sdk: { enabled: false, port: 3200, host: '127.0.0.1', evaluation_ttl: '10m' },
+    budgets: [],
   } as HelioConfig
 }
 
@@ -138,14 +147,14 @@ describe('upstream forwarder e2e', () => {
 
   it('forwards tools/list through the proxy and returns the upstream response', async () => {
     // Start mock upstream
-    const upstream = startOnDynamicPort(createMockUpstream())
+    const upstream = await startOnDynamicPort(createMockUpstream())
     servers.push(upstream.server)
 
     // Start proxy pointing at upstream
     const upstreamUrl = `http://127.0.0.1:${String(upstream.port)}/mcp`
-    const forwarder = new UpstreamForwarder({ url: upstreamUrl })
+    const forwarder = new StreamableHttpForwarder({ url: upstreamUrl })
     const proxyApp = createApp(makeConfig(upstreamUrl), forwarder)
-    const proxy = startOnDynamicPort(proxyApp)
+    const proxy = await startOnDynamicPort(proxyApp)
     servers.push(proxy.server)
 
     // Send tools/list through the proxy
@@ -163,13 +172,13 @@ describe('upstream forwarder e2e', () => {
   })
 
   it('forwards tools/call through the proxy', async () => {
-    const upstream = startOnDynamicPort(createMockUpstream())
+    const upstream = await startOnDynamicPort(createMockUpstream())
     servers.push(upstream.server)
 
     const upstreamUrl = `http://127.0.0.1:${String(upstream.port)}/mcp`
-    const forwarder = new UpstreamForwarder({ url: upstreamUrl })
+    const forwarder = new StreamableHttpForwarder({ url: upstreamUrl })
     const proxyApp = createApp(makeConfig(upstreamUrl), forwarder)
-    const proxy = startOnDynamicPort(proxyApp)
+    const proxy = await startOnDynamicPort(proxyApp)
     servers.push(proxy.server)
 
     const res = await fetch(`http://127.0.0.1:${String(proxy.port)}/mcp`, {
@@ -189,13 +198,13 @@ describe('upstream forwarder e2e', () => {
   })
 
   it('passes Mcp-Session-Id from upstream back to the client', async () => {
-    const upstream = startOnDynamicPort(createMockUpstream())
+    const upstream = await startOnDynamicPort(createMockUpstream())
     servers.push(upstream.server)
 
     const upstreamUrl = `http://127.0.0.1:${String(upstream.port)}/mcp`
-    const forwarder = new UpstreamForwarder({ url: upstreamUrl })
+    const forwarder = new StreamableHttpForwarder({ url: upstreamUrl })
     const proxyApp = createApp(makeConfig(upstreamUrl), forwarder)
-    const proxy = startOnDynamicPort(proxyApp)
+    const proxy = await startOnDynamicPort(proxyApp)
     servers.push(proxy.server)
 
     const res = await fetch(`http://127.0.0.1:${String(proxy.port)}/mcp`, {
@@ -210,9 +219,9 @@ describe('upstream forwarder e2e', () => {
 
   it('returns normalized JSON-RPC error when upstream is unreachable', async () => {
     // Point at a port where nothing is listening
-    const forwarder = new UpstreamForwarder({ url: 'http://127.0.0.1:19999/mcp' })
+    const forwarder = new StreamableHttpForwarder({ url: 'http://127.0.0.1:19999/mcp' })
     const proxyApp = createApp(makeConfig('http://127.0.0.1:19999/mcp'), forwarder)
-    const proxy = startOnDynamicPort(proxyApp)
+    const proxy = await startOnDynamicPort(proxyApp)
     servers.push(proxy.server)
 
     const res = await fetch(`http://127.0.0.1:${String(proxy.port)}/mcp`, {

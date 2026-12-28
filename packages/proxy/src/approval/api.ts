@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
 import type { ApprovalRouter } from './router.js'
+import { NATIVE_CHANNEL_PREFIX } from './router.js'
 import type { ApprovalQueue } from './queue.js'
 import type { ApprovalStatus } from './types.js'
 import { verifyBearer } from '../auth/bearer.js'
@@ -33,6 +34,7 @@ const APPROVAL_STATUSES = [
   'break_glass',
   'client_disconnected',
   'shutdown_cancelled',
+  'cancelled',
 ] as const
 const approvalStatusSet = new Set<ApprovalStatus>(APPROVAL_STATUSES)
 
@@ -85,6 +87,12 @@ export interface ApprovalAppOptions {
  * - Dashboard UI
  * - Programmatic/CLI access (through the dashboard sideband port)
  */
+/** The answer of every decision route while a kill switch holds the router (issue #402). */
+const KILL_SWITCH_ACTIVE = {
+  error: 'kill_switch_active',
+  suggestion: 'resume Helio first; the ticket keeps its remaining time',
+} as const
+
 export function createApprovalApp(
   router: ApprovalRouter,
   queue: ApprovalQueue,
@@ -157,10 +165,26 @@ export function createApprovalApp(
       return c.json({ error: 'Validation error', details: formatZodErrors(result.error) }, 400)
     }
 
+    // A kill switch freezes every decision (issue #402): answered before the
+    // ticket lookup, so a frozen router never leaks which tickets exist.
+    if (router.frozen) return c.json(KILL_SWITCH_ACTIVE, 409)
+
     // Check if ticket exists first (for proper 404 vs 409)
     const ticket = queue.get(ticketId)
     if (!ticket) {
       return c.json({ error: 'Ticket not found' }, 404)
+    }
+    if (ticket.channel_name.startsWith(NATIVE_CHANNEL_PREFIX)) {
+      // Adapter-owned approval (issue #12, D10): a dashboard decision cannot
+      // reach the adapter's native UI, so resolving here would record control
+      // that never propagated. Direct the operator to the owning surface.
+      return c.json(
+        {
+          error: 'native_ticket',
+          resolve_in: ticket.channel_name.slice(NATIVE_CHANNEL_PREFIX.length),
+        },
+        409,
+      )
     }
     if (ticket.status !== 'pending') {
       return c.json({ error: 'Ticket already resolved', status: ticket.status }, 409)
@@ -190,10 +214,26 @@ export function createApprovalApp(
       return c.json({ error: 'Validation error', details: formatZodErrors(result.error) }, 400)
     }
 
+    // A kill switch freezes every decision (issue #402): answered before the
+    // ticket lookup, so a frozen router never leaks which tickets exist.
+    if (router.frozen) return c.json(KILL_SWITCH_ACTIVE, 409)
+
     // Check if ticket exists first (for proper 404 vs 409)
     const ticket = queue.get(ticketId)
     if (!ticket) {
       return c.json({ error: 'Ticket not found' }, 404)
+    }
+    if (ticket.channel_name.startsWith(NATIVE_CHANNEL_PREFIX)) {
+      // Adapter-owned approval (issue #12, D10): a dashboard decision cannot
+      // reach the adapter's native UI, so resolving here would record control
+      // that never propagated. Direct the operator to the owning surface.
+      return c.json(
+        {
+          error: 'native_ticket',
+          resolve_in: ticket.channel_name.slice(NATIVE_CHANNEL_PREFIX.length),
+        },
+        409,
+      )
     }
     if (ticket.status !== 'pending') {
       return c.json({ error: 'Ticket already resolved', status: ticket.status }, 409)
@@ -223,10 +263,26 @@ export function createApprovalApp(
       return c.json({ error: 'Validation error', details: formatZodErrors(result.error) }, 400)
     }
 
+    // A kill switch freezes every decision (issue #402): answered before the
+    // ticket lookup, so a frozen router never leaks which tickets exist.
+    if (router.frozen) return c.json(KILL_SWITCH_ACTIVE, 409)
+
     // Check if ticket exists first (for proper 404 vs 409)
     const ticket = queue.get(ticketId)
     if (!ticket) {
       return c.json({ error: 'Ticket not found' }, 404)
+    }
+    if (ticket.channel_name.startsWith(NATIVE_CHANNEL_PREFIX)) {
+      // Adapter-owned approval (issue #12, D10): a dashboard decision cannot
+      // reach the adapter's native UI, so resolving here would record control
+      // that never propagated. Direct the operator to the owning surface.
+      return c.json(
+        {
+          error: 'native_ticket',
+          resolve_in: ticket.channel_name.slice(NATIVE_CHANNEL_PREFIX.length),
+        },
+        409,
+      )
     }
     if (ticket.status !== 'pending') {
       return c.json({ error: 'Ticket already resolved', status: ticket.status }, 409)

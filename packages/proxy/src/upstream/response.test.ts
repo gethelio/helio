@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest'
-import { parseUpstreamResponse } from './response.js'
+import { parseUpstreamResponse as parseWith } from './response.js'
+import { DEFAULT_MAX_RESPONSE_BYTES, ResponseBudget } from './response-budget.js'
+import type { McpResponse } from '../mcp/types.js'
+
+function parseUpstreamResponse(res: Response): Promise<McpResponse> {
+  const lease = ResponseBudget.forMaxResponse(DEFAULT_MAX_RESPONSE_BYTES).lease()
+  return parseWith(res, { maxBytes: DEFAULT_MAX_RESPONSE_BYTES, lease })
+}
 
 describe('parseUpstreamResponse', () => {
   it('parses a JSON response into McpResponse', async () => {

@@ -42,6 +42,8 @@ function setup(options?: { apiSecret?: string }) {
       tool_input: { amount: 5000 },
       matched_rule: undefined,
       session_id: 's1',
+      session_source: null,
+      upstream: null,
     })
 
     const pending = queue.listPending()
@@ -65,6 +67,39 @@ describe('Approval REST API', () => {
       router.close()
       router = null
     }
+  })
+
+  // -----------------------------------------------------------------------
+  // Native (adapter-owned) tickets are not operator-resolvable — issue #12
+  // -----------------------------------------------------------------------
+
+  describe('native ticket guard', () => {
+    it('rejects approve/deny/break-glass on native tickets with 409 native_ticket', async () => {
+      const { router: r, post } = setup()
+      router = r
+      const ticket = r.createNativeTicket({
+        tool_name: 'send',
+        tool_input: {},
+        matched_rule: undefined,
+        session_id: null,
+        origin: 'openclaw',
+      })
+
+      for (const [path, body] of [
+        [`/${ticket.id}/approve`, { approved_by: 'op' }],
+        [`/${ticket.id}/deny`, { denied_by: 'op' }],
+        [`/${ticket.id}/break-glass`, { approved_by: 'op', reason: 'x' }],
+      ] as const) {
+        const res = await post(path, body)
+        expect(res.status).toBe(409)
+        const json = (await res.json()) as { error: string; resolve_in: string }
+        expect(json.error).toBe('native_ticket')
+        expect(json.resolve_in).toBe('openclaw')
+      }
+
+      // The ticket stays pending — no operator decision leaked into it.
+      expect(r.resolveNativeTicket(ticket.id, 'approved', 'tg')).toBe(true)
+    })
   })
 
   // -----------------------------------------------------------------------
@@ -234,6 +269,35 @@ describe('Approval REST API', () => {
 
       const res = await ctx.get('/nonexistent-id')
       expect(res.status).toBe(404)
+    })
+
+    it('serializes breached_budgets verbatim on break-glass tickets (issue #14)', async () => {
+      const ctx = setup()
+      router = ctx.router
+      const breached = [
+        {
+          name: 'daily-cap',
+          limit: 50,
+          spent: 49.1,
+          attempted_amount: 5,
+          currency: 'USD',
+          window: '24h',
+        },
+      ]
+      void ctx.router.submit({
+        tool_name: 'stripe_charge',
+        tool_input: { amount: 5 },
+        matched_rule: undefined,
+        session_id: null,
+        session_source: null,
+        upstream: null,
+        breached_budgets: breached,
+      })
+      const ticketId = ctx.queue.listPending()[0]?.id as string
+
+      const res = await ctx.get(`/${ticketId}`)
+      const body = (await res.json()) as { data: Record<string, unknown> }
+      expect(body.data['breached_budgets']).toEqual(breached)
     })
   })
 
@@ -597,6 +661,8 @@ describe('Approval REST API', () => {
           tool_input: { amount: 5000 },
           matched_rule: { approval: { channel: 'webhook' } } as never,
           session_id: 's1',
+          session_source: null,
+          upstream: null,
         })
         const pending = queue.listPending()
         const ticket = pending[pending.length - 1]
@@ -658,5 +724,69 @@ describe('Approval REST API', () => {
       const ticket = ctx.queue.get(ticketId)
       expect(ticket?.status).toBe('pending')
     })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// A frozen router (issue #402): every decision answers 409 until the resume
+// ---------------------------------------------------------------------------
+
+describe('Approval REST API while the kill switch freezes the router (issue #402)', () => {
+  let router: ApprovalRouter | null = null
+
+  afterEach(() => {
+    if (router) {
+      router.close()
+      router = null
+    }
+  })
+
+  const FROZEN = {
+    error: 'kill_switch_active',
+    suggestion: 'resume Helio first; the ticket keeps its remaining time',
+  }
+
+  it('answers 409 kill_switch_active on approve, deny and break-glass, leaving the ticket pending', async () => {
+    const ctx = setup()
+    router = ctx.router
+    const ticketId = ctx.submitTicket()
+    ctx.router.freeze()
+
+    const approve = await ctx.post(`/${ticketId}/approve`, { approved_by: 'admin' })
+    expect(approve.status).toBe(409)
+    expect(await approve.json()).toEqual(FROZEN)
+
+    const deny = await ctx.post(`/${ticketId}/deny`, { denied_by: 'admin', reason: 'no' })
+    expect(deny.status).toBe(409)
+    expect(await deny.json()).toEqual(FROZEN)
+
+    const breakGlass = await ctx.post(`/${ticketId}/break-glass`, {
+      approved_by: 'admin',
+      reason: 'emergency',
+    })
+    expect(breakGlass.status).toBe(409)
+    expect(await breakGlass.json()).toEqual(FROZEN)
+
+    expect(ctx.queue.get(ticketId)?.status).toBe('pending')
+  })
+
+  it('answers 409 before the ticket lookup: an unknown ticket is also kill_switch_active while frozen', async () => {
+    const ctx = setup()
+    router = ctx.router
+    ctx.router.freeze()
+    const res = await ctx.post('/nope/approve', { approved_by: 'admin' })
+    expect(res.status).toBe(409)
+    expect(await res.json()).toEqual(FROZEN)
+  })
+
+  it('resolves normally after the thaw', async () => {
+    const ctx = setup()
+    router = ctx.router
+    const ticketId = ctx.submitTicket()
+    ctx.router.freeze()
+    ctx.router.thaw()
+    const approve = await ctx.post(`/${ticketId}/approve`, { approved_by: 'admin' })
+    expect(approve.status).toBe(200)
+    expect(ctx.queue.get(ticketId)?.status).toBe('approved')
   })
 })

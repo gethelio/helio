@@ -10,10 +10,17 @@ import {
   buildShutdownCancelledFeedback,
   buildRateLimitedFeedback,
   buildSpendLimitedFeedback,
+  buildToolDriftFeedback,
+  buildBudgetExceededFeedback,
+  buildBudgetApprovalDeniedFeedback,
+  buildBudgetApprovalTimeoutFeedback,
+  buildKillSwitchFeedback,
 } from './self-repair.js'
+import type { SelfRepairFeedback } from './self-repair.js'
 import type { PolicyDecision } from '../policy/engine.js'
 import type { EvidenceCheckResult, DependencyCheckResult } from '../evidence/index.js'
 import type { CompiledPolicyRule } from '../policy/types.js'
+import type { ToolDriftEvent } from '../policy/annotation-cache.js'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -80,7 +87,7 @@ describe('buildPolicyDeniedFeedback', () => {
     expect(feedback.reason).toBe('policy_denied')
     expect(feedback.action).toBe('deny')
     expect(feedback.rule).toBe('block-destructive')
-    expect(feedback.ruleIndex).toBe(0)
+    expect(feedback.rule_index).toBe(0)
     expect(feedback.retry_allowed).toBe(false)
     expect(feedback.suggestion).toContain('block-destructive')
     expect(feedback.suggestion).toContain('denied by policy')
@@ -90,7 +97,7 @@ describe('buildPolicyDeniedFeedback', () => {
     const feedback = buildPolicyDeniedFeedback(defaultDenyDecision())
 
     expect(feedback.rule).toBeNull()
-    expect(feedback.ruleIndex).toBeNull()
+    expect(feedback.rule_index).toBeNull()
     expect(feedback.suggestion).toContain('denied by policy')
     expect(feedback.suggestion).not.toContain('(rule:')
   })
@@ -333,7 +340,7 @@ describe('buildApprovalDeniedFeedback', () => {
     expect(feedback.denied_by).toBe('alice')
     expect(feedback.denial_reason).toBe('Budget exceeded')
     expect(feedback.rule).toBe('approve-payments')
-    expect(feedback.ruleIndex).toBe(0)
+    expect(feedback.rule_index).toBe(0)
   })
 
   it('sets denial_reason to null when no reason provided', () => {
@@ -436,7 +443,7 @@ describe('buildClientDisconnectedFeedback', () => {
     expect(feedback.reason).toBe('client_disconnected')
     expect(feedback.action).toBe('require_approval')
     expect(feedback.rule).toBe('approve-payments')
-    expect(feedback.ruleIndex).toBe(0)
+    expect(feedback.rule_index).toBe(0)
     expect(feedback.retry_allowed).toBe(true)
   })
 
@@ -459,7 +466,7 @@ describe('buildShutdownCancelledFeedback', () => {
     expect(feedback.reason).toBe('shutdown_cancelled')
     expect(feedback.action).toBe('require_approval')
     expect(feedback.rule).toBe('approve-payments')
-    expect(feedback.ruleIndex).toBe(0)
+    expect(feedback.rule_index).toBe(0)
     expect(feedback.retry_allowed).toBe(true)
   })
 
@@ -502,7 +509,7 @@ describe('buildRateLimitedFeedback', () => {
     expect(feedback.reason).toBe('rate_limited')
     expect(feedback.action).toBe('rate_limit')
     expect(feedback.rule).toBe('rate-limit-api')
-    expect(feedback.ruleIndex).toBe(0)
+    expect(feedback.rule_index).toBe(0)
     expect(feedback.current_calls).toBe(5)
     expect(feedback.max_calls).toBe(5)
     expect(feedback.window_seconds).toBe(60)
@@ -582,7 +589,7 @@ describe('buildSpendLimitedFeedback', () => {
     expect(feedback.reason).toBe('spend_limited')
     expect(feedback.action).toBe('spend_limit')
     expect(feedback.rule).toBe('spend-limit-payments')
-    expect(feedback.ruleIndex).toBe(0)
+    expect(feedback.rule_index).toBe(0)
     expect(feedback.current_spend).toBe(4500)
     expect(feedback.max_spend).toBe(5000)
     expect(feedback.currency).toBe('GBP')
@@ -690,5 +697,359 @@ describe('buildSpendLimitedFeedback', () => {
       )
       expect(feedback.suggestion).toBe('Submit a positive integer in pence.')
     })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// buildToolDriftFeedback
+// ---------------------------------------------------------------------------
+
+describe('buildToolDriftFeedback', () => {
+  const drift: ToolDriftEvent = {
+    toolName: 'send_email',
+    changes: [
+      {
+        aspect: 'annotations',
+        baseline: { destructiveHint: false },
+        current: { destructiveHint: true },
+      },
+    ],
+  }
+
+  it('builds deny feedback with drifted aspects', () => {
+    const feedback = buildToolDriftFeedback(drift, 'deny')
+    expect(feedback.blocked).toBe(true)
+    expect(feedback.reason).toBe('tool_definition_drift')
+    expect(feedback.action).toBe('deny')
+    expect(feedback.drifted_aspects).toEqual(['annotations'])
+    expect(feedback.retry_allowed).toBe(false)
+    expect(feedback.suggestion).toContain('send_email')
+  })
+
+  it('builds require_approval feedback', () => {
+    const feedback = buildToolDriftFeedback(drift, 'require_approval')
+    expect(feedback.action).toBe('require_approval')
+  })
+
+  it('tells the operator to accept the change with helio baseline accept, not to restart', () => {
+    const feedback = buildToolDriftFeedback(drift, 'deny')
+    expect(feedback.suggestion).toBe(
+      'The definition of "send_email" changed upstream (annotations) after Helio baselined it. ' +
+        'An operator must review the change and accept it with "helio baseline accept send_email" ' +
+        '(add --upstream <name> on a named upstream), or the upstream can revert the change.',
+    )
+    expect(feedback.suggestion).not.toMatch(/restart/)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// rule_index emission (issue #109 rename; issue #144 removed the alias)
+// ---------------------------------------------------------------------------
+
+describe('rule_index emission (issue #144 removed the ruleIndex alias)', () => {
+  const drift: ToolDriftEvent = {
+    toolName: 'send_email',
+    changes: [
+      {
+        aspect: 'annotations',
+        baseline: { destructiveHint: false },
+        current: { destructiveHint: true },
+      },
+    ],
+  }
+
+  const breached = {
+    budget: {
+      name: 'cap',
+      limit: 100,
+      currency: 'USD',
+      window: { kind: 'duration' as const, windowMs: 60_000 },
+      windowRaw: '1m',
+      key: 'global' as const,
+      onExceed: 'deny' as const,
+      contributors: [],
+    },
+    bucketKey: 'budget:cap:global',
+    amount: 5,
+    allowed: false,
+    spent: 100,
+    remaining: 0,
+    resetAtMs: 60_000,
+    upstream: null,
+  }
+
+  // Break-glass builders only ever see budgets that raised a ticket.
+  const breachedRequireApproval = {
+    ...breached,
+    budget: { ...breached.budget, onExceed: 'require_approval' as const },
+  }
+
+  const matchedRuleBuilders: ReadonlyArray<[name: string, build: () => Record<string, unknown>]> = [
+    ['buildPolicyDeniedFeedback', () => ({ ...buildPolicyDeniedFeedback(denyDecision()) })],
+    [
+      'buildEvidenceMissingFeedback',
+      () => ({
+        ...buildEvidenceMissingFeedback(
+          denyDecision(),
+          { satisfied: false, missing: ['key-a'], expired: [], found: [] },
+          undefined,
+        ),
+      }),
+    ],
+    [
+      'buildEvidenceExpiredFeedback',
+      () => ({
+        ...buildEvidenceExpiredFeedback(
+          denyDecision(),
+          { satisfied: false, missing: [], expired: ['key-a'], found: [] },
+          undefined,
+        ),
+      }),
+    ],
+    [
+      'buildDependencyMissingFeedback',
+      () => ({
+        ...buildDependencyMissingFeedback(denyDecision(), SATISFIED_EVIDENCE, {
+          satisfied: false,
+          missing: ['validate_payment'],
+        }),
+      }),
+    ],
+    [
+      'buildApprovalDeniedFeedback',
+      () => ({ ...buildApprovalDeniedFeedback(approvalDecision(), 'alice', 'too risky') }),
+    ],
+    [
+      'buildApprovalTimeoutFeedback',
+      () => ({ ...buildApprovalTimeoutFeedback(approvalDecision(), 300_000) }),
+    ],
+    [
+      'buildClientDisconnectedFeedback',
+      () => ({ ...buildClientDisconnectedFeedback(approvalDecision()) }),
+    ],
+    [
+      'buildShutdownCancelledFeedback',
+      () => ({ ...buildShutdownCancelledFeedback(approvalDecision()) }),
+    ],
+    [
+      'buildRateLimitedFeedback',
+      () => ({
+        ...buildRateLimitedFeedback(denyDecision({ action: 'rate_limit' }), {
+          allowed: false,
+          current: 5,
+          limit: 5,
+          windowMs: 60_000,
+          resetAtMs: 1_060_000,
+        }),
+      }),
+    ],
+    [
+      'buildSpendLimitedFeedback',
+      () => ({
+        ...buildSpendLimitedFeedback(
+          denyDecision({ action: 'spend_limit' }),
+          { allowed: false, currentSpend: 900, limit: 1000, windowMs: 3_600_000, resetAtMs: 1 },
+          'USD',
+        ),
+      }),
+    ],
+    [
+      'buildBudgetExceededFeedback',
+      () => ({ ...buildBudgetExceededFeedback(denyDecision(), [breached], []) }),
+    ],
+    [
+      'buildBudgetApprovalDeniedFeedback',
+      () => ({
+        ...buildBudgetApprovalDeniedFeedback(denyDecision(), [breachedRequireApproval], 'alice'),
+      }),
+    ],
+    [
+      'buildBudgetApprovalTimeoutFeedback',
+      () => ({
+        ...buildBudgetApprovalTimeoutFeedback(denyDecision(), [breachedRequireApproval], 120_000),
+      }),
+    ],
+  ]
+
+  it.each(matchedRuleBuilders)('%s emits rule_index and no ruleIndex alias', (_name, build) => {
+    const feedback = build()
+    expect(feedback).toHaveProperty('rule_index', 0)
+    expect(feedback).not.toHaveProperty('ruleIndex')
+  })
+
+  it('buildSpendLimitedFeedback invalid-amount variant emits rule_index only', () => {
+    const feedback = buildSpendLimitedFeedback(
+      denyDecision({ action: 'spend_limit' }),
+      {
+        allowed: false,
+        currentSpend: 0,
+        limit: 1000,
+        windowMs: 3_600_000,
+        resetAtMs: 0,
+        reason: 'invalid_amount',
+      },
+      'USD',
+    )
+    expect(feedback).toHaveProperty('rule_index', 0)
+    expect(feedback).not.toHaveProperty('ruleIndex')
+  })
+
+  it('emits null rule_index and no alias when no rule matched', () => {
+    const feedback = buildPolicyDeniedFeedback(defaultDenyDecision())
+    expect(feedback).toHaveProperty('rule_index', null)
+    expect(feedback).not.toHaveProperty('ruleIndex')
+  })
+
+  it('budget_exceeded is not retryable when a session breach rides with an invalid amount', () => {
+    const sessionBudget = {
+      name: 'sc',
+      limit: 100,
+      currency: 'USD',
+      window: { kind: 'session' as const, idleTtlMs: 1 },
+      windowRaw: 'session',
+      key: 'session' as const,
+      onExceed: 'deny' as const,
+      contributors: [],
+    }
+    const invalidBudget = {
+      ...sessionBudget,
+      name: 'iv',
+      window: { kind: 'duration' as const, windowMs: 1000 },
+      windowRaw: '1s',
+    }
+    const feedback = buildBudgetExceededFeedback(
+      denyDecision(),
+      [
+        {
+          budget: sessionBudget,
+          bucketKey: 'budget:sc:session:s1',
+          amount: 5,
+          allowed: false,
+          spent: 100,
+          remaining: 0,
+          resetAtMs: null,
+          upstream: null,
+        },
+      ],
+      [
+        {
+          budget: invalidBudget,
+          bucketKey: 'budget:iv:global',
+          reason: 'invalid_amount',
+          generation: 0,
+          spent: 0,
+          remaining: 100,
+          resetAtMs: 1_000,
+        },
+      ],
+    )
+    // The session pot never replenishes: fixing the invalid amount cannot
+    // make the breached call succeed, so the denial is not retryable.
+    expect(feedback.retry_allowed).toBe(false)
+  })
+
+  it('buildToolDriftFeedback emits null rule_index and no alias', () => {
+    const feedback = buildToolDriftFeedback(drift, 'deny')
+    expect(feedback).toHaveProperty('rule_index', null)
+    expect(feedback).not.toHaveProperty('ruleIndex')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Budget break-glass builders (issue #14, PR 3)
+// ---------------------------------------------------------------------------
+
+describe('budget break-glass feedback builders', () => {
+  const breachedEntry = {
+    budget: {
+      name: 'daily-cap',
+      limit: 50,
+      currency: 'USD',
+      window: { kind: 'duration' as const, windowMs: 3_600_000 },
+      windowRaw: '1h',
+      key: 'global' as const,
+      onExceed: 'require_approval' as const,
+      contributors: [],
+    },
+    bucketKey: 'budget:daily-cap:global',
+    amount: 5,
+    allowed: false,
+    spent: 49,
+    remaining: 1,
+    resetAtMs: 4_600_000,
+    upstream: null,
+  }
+
+  it('denied: carries approver identity plus every breached budget', () => {
+    const feedback = buildBudgetApprovalDeniedFeedback(
+      denyDecision({ action: 'allow' }),
+      [breachedEntry],
+      'alice',
+      'Not this quarter',
+    )
+    expect(feedback.blocked).toBe(true)
+    expect(feedback.reason).toBe('budget_exceeded')
+    expect(feedback.action).toBe('budget')
+    expect(feedback.denied_by).toBe('alice')
+    expect(feedback.denial_reason).toBe('Not this quarter')
+    expect(feedback.budgets).toHaveLength(1)
+    expect(feedback.budgets[0]).toMatchObject({
+      name: 'daily-cap',
+      limit: 50,
+      spent: 49,
+      attempted_amount: 5,
+      currency: 'USD',
+      window: '1h',
+      on_exceed: 'require_approval',
+    })
+    expect(feedback.retry_allowed).toBe(false)
+    expect(feedback).toHaveProperty('rule_index', 0)
+    expect(feedback).not.toHaveProperty('ruleIndex')
+  })
+
+  it('denied: null denial_reason when the approver gave none', () => {
+    const feedback = buildBudgetApprovalDeniedFeedback(denyDecision(), [breachedEntry], 'bob')
+    expect(feedback.denial_reason).toBeNull()
+    expect(feedback.suggestion).toContain('bob')
+  })
+
+  it('timeout: fails closed and says so, but the agent may retry later', () => {
+    const feedback = buildBudgetApprovalTimeoutFeedback(
+      denyDecision({ action: 'allow' }),
+      [breachedEntry],
+      120_000,
+    )
+    expect(feedback.reason).toBe('budget_exceeded')
+    expect(feedback.action).toBe('budget')
+    expect(feedback.timeout_seconds).toBe(120)
+    expect(feedback.budgets).toHaveLength(1)
+    expect(feedback.retry_allowed).toBe(true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// buildKillSwitchFeedback (issue #402)
+// ---------------------------------------------------------------------------
+
+describe('buildKillSwitchFeedback', () => {
+  it('builds the kill-switch refusal with no rule and retry_allowed false', () => {
+    const feedback = buildKillSwitchFeedback()
+    expect(feedback).toEqual({
+      blocked: true,
+      reason: 'kill_switch',
+      rule: null,
+      rule_index: null,
+      action: 'deny',
+      suggestion:
+        'An operator halted Helio with its kill switch. Every governed call is refused until ' +
+        'an operator resumes it; retrying does not help.',
+      retry_allowed: false,
+    })
+  })
+
+  it('joins the SelfRepairFeedback union under its reason', () => {
+    const feedback: SelfRepairFeedback = buildKillSwitchFeedback()
+    expect(feedback.reason).toBe('kill_switch')
+    expect(feedback.retry_allowed).toBe(false)
   })
 })

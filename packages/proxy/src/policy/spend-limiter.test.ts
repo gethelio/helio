@@ -535,6 +535,66 @@ describe('SpendLimiter', () => {
       expect(limiter.getKeyState('tool:refund')).toBeUndefined()
     })
 
+    it('evicts a rule-suffixed bucket when its index no longer carries a matching tuple', () => {
+      const { limiter } = createLimiter()
+
+      // Spend rule at index 0 accrued state; a rule inserted above it moves it
+      // to index 1 on reload. The old-index bucket must not linger as an
+      // orphan (nothing reads it again) nor be adopted by whatever rule now
+      // sits at index 0.
+      limiter.check({ key: 'tool:pay:rule:0', amount: 300, limit: 1000, windowMs: 3_600_000 })
+      limiter.setCurrency('tool:pay:rule:0', 'USD')
+
+      limiter.reconcile([{ limit: 1000, currency: 'USD', windowMs: 3_600_000, ruleIndex: 1 }])
+
+      expect(limiter.getKeyState('tool:pay:rule:0')).toBeUndefined()
+    })
+
+    it('preserves a rule-suffixed bucket when the same index keeps the same tuple', () => {
+      const { limiter } = createLimiter()
+
+      limiter.check({ key: 'tool:pay:rule:2', amount: 300, limit: 1000, windowMs: 3_600_000 })
+      limiter.setCurrency('tool:pay:rule:2', 'USD')
+
+      limiter.reconcile([{ limit: 1000, currency: 'USD', windowMs: 3_600_000, ruleIndex: 2 }])
+
+      expect(limiter.getKeyState('tool:pay:rule:2')?.current_spend).toBe(300)
+    })
+
+    it('evicts a rule-suffixed bucket when the rule at its index changed tuple', () => {
+      const { limiter } = createLimiter()
+
+      // Two spend rules with different limits are swapped: the bucket at
+      // rule:0 must not be inherited by the rule that now sits at index 0.
+      limiter.check({ key: 'session:abc:rule:0', amount: 90, limit: 100, windowMs: 3_600_000 })
+      limiter.setCurrency('session:abc:rule:0', 'USD')
+
+      limiter.reconcile([
+        { limit: 5000, currency: 'USD', windowMs: 3_600_000, ruleIndex: 0 },
+        { limit: 100, currency: 'USD', windowMs: 3_600_000, ruleIndex: 1 },
+      ])
+
+      expect(limiter.getKeyState('session:abc:rule:0')).toBeUndefined()
+    })
+
+    it('matches suffixed buckets by index even when another index has the tuple', () => {
+      const { limiter } = createLimiter()
+
+      limiter.check({ key: 'tool:pay:rule:0', amount: 300, limit: 1000, windowMs: 3_600_000 })
+      limiter.setCurrency('tool:pay:rule:0', 'USD')
+      limiter.check({ key: 'tool:mail:rule:1', amount: 50, limit: 200, windowMs: 3_600_000 })
+      limiter.setCurrency('tool:mail:rule:1', 'USD')
+
+      // Index 0 keeps its tuple; index 1's tuple moved to index 2.
+      limiter.reconcile([
+        { limit: 1000, currency: 'USD', windowMs: 3_600_000, ruleIndex: 0 },
+        { limit: 200, currency: 'USD', windowMs: 3_600_000, ruleIndex: 2 },
+      ])
+
+      expect(limiter.getKeyState('tool:pay:rule:0')?.current_spend).toBe(300)
+      expect(limiter.getKeyState('tool:mail:rule:1')).toBeUndefined()
+    })
+
     it('is a no-op when there are no buckets', () => {
       const { limiter } = createLimiter()
 
@@ -556,6 +616,78 @@ describe('SpendLimiter', () => {
 
       // Double close should not throw
       limiter.close()
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // record() — unconditional commit path for the sideband /audit endpoint
+  // (issue #12, D3). The spend already happened, so this always appends —
+  // even past the limit — and throws on invalid amounts (which must have been
+  // rejected at /evaluate; reaching record() with one is a logic bug).
+  // -------------------------------------------------------------------------
+
+  describe('record', () => {
+    it('appends even when the spend exceeds the limit', () => {
+      const { limiter } = createLimiter()
+
+      limiter.check({ key: 'tool:pay', amount: 18, limit: 20, windowMs: 60_000 })
+      // A spend of 5 would exceed via check() and be rejected, but it executed.
+      const r = limiter.record({ key: 'tool:pay', amount: 5, limit: 20, windowMs: 60_000 })
+      expect(r.currentSpend).toBe(23)
+      expect(r.allowed).toBe(false) // over limit, but recorded
+      expect(limiter.getKeyState('tool:pay')?.current_spend).toBe(23)
+    })
+
+    it('creates the bucket on first record', () => {
+      const { limiter } = createLimiter()
+
+      const r = limiter.record({ key: 'tool:new', amount: 4.5, limit: 20, windowMs: 60_000 })
+      expect(r.currentSpend).toBe(4.5)
+      expect(r.allowed).toBe(true)
+      expect(limiter.getKeyState('tool:new')?.current_spend).toBe(4.5)
+    })
+
+    it('evicts expired entries before appending', () => {
+      const { limiter, advance } = createLimiter()
+
+      limiter.record({ key: 'tool:s', amount: 10, limit: 20, windowMs: 1_000 })
+      advance(2_000)
+      const r = limiter.record({ key: 'tool:s', amount: 3, limit: 20, windowMs: 1_000 })
+      expect(r.currentSpend).toBe(3)
+    })
+
+    it('throws on a negative or non-finite amount', () => {
+      const { limiter } = createLimiter()
+
+      expect(() => limiter.record({ key: 'k', amount: -1, limit: 20, windowMs: 1_000 })).toThrow(
+        RangeError,
+      )
+      expect(() => limiter.record({ key: 'k', amount: NaN, limit: 20, windowMs: 1_000 })).toThrow(
+        RangeError,
+      )
+      expect(() =>
+        limiter.record({ key: 'k', amount: Infinity, limit: 20, windowMs: 1_000 }),
+      ).toThrow(RangeError)
+      // No bucket state was created by the rejected attempts.
+      expect(limiter.getKeyState('k')).toBeUndefined()
+    })
+
+    it('emits onWarning while within the limit but not past it', () => {
+      const time = 1_000_000
+      const warnings: number[] = []
+      const limiter = new SpendLimiter({
+        now: () => time,
+        cleanupIntervalMs: 0,
+        warningThreshold: 0.8,
+        onWarning: (s) => warnings.push(s.current_spend),
+      })
+
+      limiter.record({ key: 'tool:w', amount: 10, limit: 20, windowMs: 60_000 }) // 10/20
+      expect(warnings).toHaveLength(0)
+      limiter.record({ key: 'tool:w', amount: 6, limit: 20, windowMs: 60_000 }) // 16/20 -> 0.8
+      expect(warnings).toEqual([16])
+      limiter.record({ key: 'tool:w', amount: 10, limit: 20, windowMs: 60_000 }) // 26/20 over
+      expect(warnings).toEqual([16]) // no warning on the over-limit append
     })
   })
 })

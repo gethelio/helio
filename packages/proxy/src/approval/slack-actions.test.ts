@@ -11,13 +11,17 @@ import type { ApprovalChannel } from './types.js'
 // Mock @slack/web-api
 // ---------------------------------------------------------------------------
 
-const mockPostMessage = vi.fn().mockResolvedValue({ ok: true, ts: '1234.5678' })
-const mockUpdate = vi.fn().mockResolvedValue({ ok: true })
+const { mockPostMessage, mockUpdate } = vi.hoisted(() => ({
+  mockPostMessage: vi.fn().mockResolvedValue({ ok: true, ts: '1234.5678' }),
+  mockUpdate: vi.fn().mockResolvedValue({ ok: true }),
+}))
 
 vi.mock('@slack/web-api', () => ({
-  WebClient: vi.fn().mockImplementation(() => ({
-    chat: { postMessage: mockPostMessage, update: mockUpdate },
-  })),
+  WebClient: vi.fn(function MockWebClient() {
+    return {
+      chat: { postMessage: mockPostMessage, update: mockUpdate },
+    }
+  }),
 }))
 
 // ---------------------------------------------------------------------------
@@ -74,6 +78,8 @@ function setup() {
       tool_input: { amount: 5000 },
       matched_rule: { approval: { channel: 'slack' } } as never,
       session_id: 's1',
+      session_source: null,
+      upstream: null,
     })
     const pending = queue.listPending()
     const ticket = pending.find((t) => t.tool_name === tool_name)
@@ -333,6 +339,8 @@ describe('Slack action handler', () => {
       tool_input: { amount: 10_000 },
       matched_rule: { approval: { channel: 'slack' } } as never,
       session_id: 's2',
+      session_source: null,
+      upstream: null,
     })
 
     // Give notify() time to fire
@@ -364,5 +372,58 @@ describe('Slack action handler', () => {
 
     // 7. Verify original message was updated
     expect(updateSpy).toHaveBeenCalledOnce()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// A frozen router (issue #402): the Slack button names the kill switch
+// ---------------------------------------------------------------------------
+
+describe('Slack action handler while the kill switch freezes the router (issue #402)', () => {
+  let router: ApprovalRouter | null = null
+
+  afterEach(() => {
+    vi.clearAllMocks()
+    if (router) {
+      router.close()
+      router = null
+    }
+  })
+
+  const FROZEN_SENTENCE =
+    'Helio is halted by its kill switch; this approval keeps its remaining time and can be ' +
+    'decided after the resume'
+
+  it('resolves nothing while frozen and updates the message with the kill-switch sentence', async () => {
+    const ctx = setup()
+    router = ctx.router
+    const ticketId = ctx.submitTicket()
+    ctx.router.freeze()
+
+    const res = await ctx.postAction(buildActionBody(`helio_approve:${ticketId}`))
+    expect(res.status).toBe(200)
+    expect(ctx.queue.get(ticketId)?.status).toBe('pending')
+    expect(mockUpdate).toHaveBeenCalledTimes(1)
+    const update = mockUpdate.mock.calls[0]?.[0] as { text: string; blocks: unknown[] }
+    expect(update.text).toContain('kill switch')
+    expect(JSON.stringify(update.blocks)).toContain(FROZEN_SENTENCE)
+    expect(JSON.stringify(update.blocks)).not.toContain('already been resolved')
+  })
+
+  it('a deny while frozen is the same sentence, and the same action resolves after the thaw', async () => {
+    const ctx = setup()
+    router = ctx.router
+    const ticketId = ctx.submitTicket()
+    ctx.router.freeze()
+
+    await ctx.postAction(buildActionBody(`helio_deny:${ticketId}`))
+    expect(ctx.queue.get(ticketId)?.status).toBe('pending')
+    expect(JSON.stringify(mockUpdate.mock.calls[0]?.[0])).toContain(FROZEN_SENTENCE)
+
+    ctx.router.thaw()
+    const res = await ctx.postAction(buildActionBody(`helio_deny:${ticketId}`))
+    expect(res.status).toBe(200)
+    expect(ctx.queue.get(ticketId)?.status).toBe('denied')
+    expect(JSON.stringify(mockUpdate.mock.calls[1]?.[0])).toContain('Denied by alice')
   })
 })

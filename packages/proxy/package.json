@@ -1,8 +1,9 @@
 {
   "name": "@gethelio/proxy",
+  "mcpName": "so.helio/helio",
   "version": "0.0.0",
   "type": "module",
-  "description": "Open-source MCP governance proxy for AI agents",
+  "description": "Open-source governance for MCP agents: useful autonomy without unlimited authority",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
@@ -18,7 +19,7 @@
     "policy"
   ],
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   },
   "files": [
     "dist/"
@@ -41,30 +42,30 @@
     "build": "pnpm run build:dashboard && pnpm run build:proxy && pnpm run bundle:dashboard-assets && pnpm run check:dashboard-assets",
     "test": "vitest run",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p scripts/tsconfig.json",
     "benchmark": "tsx scripts/benchmark.ts",
     "prepack": "pnpm run check:dashboard-assets"
   },
   "devDependencies": {
-    "@modelcontextprotocol/sdk": "1.28.0",
+    "@modelcontextprotocol/sdk": "1.32.0",
     "@types/better-sqlite3": "7.6.13",
     "@types/js-yaml": "4.0.9",
-    "@types/node": "25.5.0",
+    "@types/node": "24.13.3",
     "@types/picomatch": "4.0.2",
     "tsup": "8.5.1",
     "tsx": "4.21.0",
-    "vitest": "3.2.4"
+    "vitest": "4.1.8"
   },
   "dependencies": {
-    "@hono/node-server": "1.19.13",
+    "@hono/node-server": "2.1.13",
     "@slack/web-api": "7.15.0",
     "better-sqlite3": "12.8.0",
     "chokidar": "5.0.0",
     "commander": "14.0.3",
-    "hono": "4.12.14",
-    "js-yaml": "4.1.1",
+    "hono": "4.13.28",
+    "js-yaml": "4.3.2",
     "picomatch": "4.0.4",
     "safe-regex2": "5.0.0",
-    "zod": "4.3.6"
+    "zod": "4.6.6"
   }
 }

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { compilePolicies } from './parser.js'
+import { compilePolicies, flattenInputConditionsWith } from './parser.js'
 import { PolicyParseError } from './errors.js'
 import type { PoliciesConfig } from '../config/schema.js'
 import type { CompiledPolicyRule } from './types.js'
@@ -136,6 +136,24 @@ describe('tool glob compilation', () => {
     )
     expect(rule.match.tool).toBeUndefined()
   })
+
+  it('passes match.upstreams through to the compiled match (issue #293)', () => {
+    const { rule } = firstRule(
+      minimalPolicies({
+        rules: [{ match: { tool: '*', upstreams: ['files', 'search'] }, action: 'deny' }],
+      }),
+    )
+    expect(rule.match.upstreams).toEqual(['files', 'search'])
+  })
+
+  it('rule without upstreams has no upstreams field (issue #293)', () => {
+    const { rule } = firstRule(
+      minimalPolicies({
+        rules: [{ match: { tool: '*' }, action: 'deny' }],
+      }),
+    )
+    expect(rule.match.upstreams).toBeUndefined()
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -195,6 +213,145 @@ describe('annotation matching', () => {
 // ---------------------------------------------------------------------------
 // Input condition flattening
 // ---------------------------------------------------------------------------
+
+describe('install policy compilation (issue #13)', () => {
+  it('compiles install rules with a name glob, source, and default', () => {
+    const { policy } = compilePolicies(
+      minimalPolicies({
+        install: {
+          default: 'allow',
+          rules: [
+            {
+              name: 'block-evil',
+              match: { name: 'evil-*', source: 'npm' },
+              action: 'deny_install',
+            },
+          ],
+        },
+      }),
+    )
+    expect(policy.install?.defaultAction).toBe('allow')
+    const rule = policy.install?.rules[0]
+    expect(rule?.action).toBe('deny_install')
+    expect(rule?.match.source).toBe('npm')
+    expect(rule?.match.name?.test('evil-pkg')).toBe(true)
+    expect(rule?.match.name?.test('left-pad')).toBe(false)
+  })
+
+  it('compiles install-rule metadata conditions', () => {
+    const { policy } = compilePolicies(
+      minimalPolicies({
+        install: {
+          default: 'deny',
+          rules: [{ match: { metadata: { sender_id: 'U9' } }, action: 'deny_install' }],
+        },
+      }),
+    )
+    expect(policy.install?.defaultAction).toBe('deny')
+    expect(policy.install?.rules[0]?.match.metadata?.[0]?.key).toBe('sender_id')
+  })
+
+  it('leaves install undefined when no install section is configured', () => {
+    const { policy } = compilePolicies(minimalPolicies({ rules: [] }))
+    expect(policy.install).toBeUndefined()
+  })
+})
+
+describe('metadata condition flattening (issue #13)', () => {
+  it('bare-string shorthand compiles to an eq condition', () => {
+    const { rule } = firstRule(
+      minimalPolicies({
+        rules: [{ match: { metadata: { channel_id: 'C123' } }, action: 'deny' }],
+      }),
+    )
+    const metadata = rule.match.metadata
+    expect(metadata).toBeDefined()
+    expect(metadata).toHaveLength(1)
+    expect(metadata?.[0]?.key).toBe('channel_id')
+    expect(metadata?.[0]?.operator).toBe('eq')
+    expect(metadata?.[0]?.value).toBe('C123')
+    expect(metadata?.[0]?.regex).toBeUndefined()
+  })
+
+  it('operator object compiles to the named operator', () => {
+    const { rule } = firstRule(
+      minimalPolicies({
+        rules: [{ match: { metadata: { sender_name: { contains: 'ali' } } }, action: 'deny' }],
+      }),
+    )
+    expect(rule.match.metadata?.[0]?.operator).toBe('contains')
+    expect(rule.match.metadata?.[0]?.value).toBe('ali')
+  })
+
+  it('the virtual agent_id key is a permitted metadata key', () => {
+    const { rule } = firstRule(
+      minimalPolicies({
+        rules: [{ match: { metadata: { agent_id: 'main' } }, action: 'deny' }],
+      }),
+    )
+    expect(rule.match.metadata?.[0]?.key).toBe('agent_id')
+    expect(rule.match.metadata?.[0]?.operator).toBe('eq')
+  })
+
+  it('multiple keys flatten to multiple conditions', () => {
+    const { rule } = firstRule(
+      minimalPolicies({
+        rules: [
+          {
+            match: { metadata: { channel_id: 'C1', sender_id: { regex: '^U0[0-9]+$' } } },
+            action: 'deny',
+          },
+        ],
+      }),
+    )
+    expect(rule.match.metadata).toHaveLength(2)
+  })
+
+  it('regex operator pre-compiles to a RegExp', () => {
+    const { rule } = firstRule(
+      minimalPolicies({
+        rules: [{ match: { metadata: { sender_id: { regex: '^U0[0-9]+$' } } }, action: 'deny' }],
+      }),
+    )
+    const cond = rule.match.metadata?.[0]
+    expect(cond?.operator).toBe('regex')
+    expect(cond?.regex).toBeInstanceOf(RegExp)
+    expect(cond?.regex?.test('U07')).toBe(true)
+    expect(cond?.regex?.test('A07')).toBe(false)
+  })
+
+  it('rejects a catastrophic regex at compile time (reuses the safe-regex analyzer)', () => {
+    expect(() =>
+      compilePolicies(
+        minimalPolicies({
+          rules: [{ match: { metadata: { sender_id: { regex: '^(a+)+$' } } }, action: 'deny' }],
+        }),
+      ),
+    ).toThrow(PolicyParseError)
+  })
+
+  it('invalid regex throws PolicyParseError', () => {
+    expect(() =>
+      compilePolicies(
+        minimalPolicies({
+          rules: [{ match: { metadata: { sender_id: { regex: '[invalid(' } } }, action: 'deny' }],
+        }),
+      ),
+    ).toThrow(
+      /invalid regex "\[invalid\(" for metadata key "sender_id": .*Unterminated character class/,
+    )
+  })
+
+  it('reports a regex syntax error as invalid with the engine reason, not catastrophic', () => {
+    expect(() =>
+      compilePolicies(
+        minimalPolicies({
+          rules: [{ match: { metadata: { sender_id: { regex: '(abc' } } }, action: 'deny' }],
+        }),
+      ),
+    ).toThrow(/invalid regex "\(abc" for metadata key "sender_id": .*Unterminated group/)
+  })
+})
 
 describe('input condition flattening', () => {
   it('single path, single operator', () => {
@@ -292,13 +449,31 @@ describe('input condition flattening', () => {
         minimalPolicies({
           rules: [
             {
-              match: { input: { '$.name': { regex: '[invalid(' } } },
+              match: { input: { '$.name': { regex: 'a{2,1}' } } },
               action: 'deny',
             },
           ],
         }),
       ),
-    ).toThrow(PolicyParseError)
+    ).toThrow(
+      /invalid regex "a\{2,1\}" for input path "\$\.name": .*numbers out of order in \{\} quantifier/,
+    )
+  })
+
+  it('reports a regex syntax error as invalid with the engine reason, not catastrophic', () => {
+    expect(() =>
+      compilePolicies(
+        minimalPolicies({
+          rules: [
+            {
+              name: 'bad',
+              match: { input: { '$.memo': { regex: '(abc' } } },
+              action: 'deny',
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/invalid regex "\(abc" for input path "\$\.memo": .*Unterminated group/)
   })
 
   it('invalid regex error includes path and rule index', () => {
@@ -308,7 +483,7 @@ describe('input condition flattening', () => {
           rules: [
             {
               name: 'bad-regex-rule',
-              match: { input: { '$.field': { regex: '[invalid(' } } },
+              match: { input: { '$.field': { regex: 'a{2,1}' } } },
               action: 'deny',
             },
           ],
@@ -321,7 +496,7 @@ describe('input condition flattening', () => {
       expect(parseErr.ruleIndex).toBe(0)
       expect(parseErr.ruleName).toBe('bad-regex-rule')
       expect(parseErr.message).toContain('$.field')
-      expect(parseErr.message).toContain('[invalid(')
+      expect(parseErr.message).toContain('a{2,1}')
     }
   })
 
@@ -450,6 +625,20 @@ describe('input condition flattening', () => {
     const cond = rule.match.input?.[0]
     expect(cond?.operator).toBe('neq')
     expect(cond?.value).toBe('deleted')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Shared flatten core (issue #177)
+// ---------------------------------------------------------------------------
+
+describe('flattenInputConditionsWith', () => {
+  it('routes non-string regex values through makeError', () => {
+    expect(() =>
+      flattenInputConditionsWith({ '$.memo': { regex: 42 } }, (message) => {
+        return new Error(`wrapped: ${message}`)
+      }),
+    ).toThrow('wrapped: regex value for input path "$.memo" must be a string')
   })
 })
 
@@ -1093,6 +1282,66 @@ describe('full complex rule', () => {
     expect(warnings).toHaveLength(1)
     expect(warnings[0]?.message).toContain('agent')
     expect(warnings[0]?.message).toContain('not yet supported')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// on_tool_drift compilation
+// ---------------------------------------------------------------------------
+
+describe('on_tool_drift compilation', () => {
+  it('compiles on_tool_drift to onToolDrift', () => {
+    const { policy } = compilePolicies({
+      default: 'allow',
+      dry_run: false,
+      rules: [],
+      on_tool_drift: 'log',
+    })
+    expect(policy.onToolDrift).toBe('log')
+  })
+
+  it('leaves onToolDrift undefined when omitted (block at use site)', () => {
+    const { policy } = compilePolicies({ default: 'allow', dry_run: false, rules: [] })
+    expect(policy.onToolDrift).toBeUndefined()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// tool_revalidation compilation
+// ---------------------------------------------------------------------------
+
+describe('tool_revalidation compilation', () => {
+  it('compiles tool_revalidation defaults when the config omits the section', () => {
+    const { policy } = compilePolicies({ default: 'allow', dry_run: false, rules: [] })
+    expect(policy.toolRevalidation).toEqual({
+      enabled: true,
+      intervalMs: 300_000,
+      maxAdvertisedTtlMs: 300_000,
+    })
+  })
+  it('max_advertised_ttl defaults to the interval and parses independently when set', () => {
+    const { policy } = compilePolicies({
+      default: 'allow',
+      dry_run: false,
+      rules: [],
+      tool_revalidation: { enabled: true, interval: '10m' },
+    })
+    expect(policy.toolRevalidation).toEqual({
+      enabled: true,
+      intervalMs: 600_000,
+      maxAdvertisedTtlMs: 600_000,
+    })
+    const { policy: p2 } = compilePolicies({
+      default: 'allow',
+      dry_run: false,
+      rules: [],
+      tool_revalidation: { enabled: false, interval: '5m', max_advertised_ttl: '30s' },
+    })
+    expect(p2.toolRevalidation).toEqual({
+      enabled: false,
+      intervalMs: 300_000,
+      maxAdvertisedTtlMs: 30_000,
+    })
   })
 })
 

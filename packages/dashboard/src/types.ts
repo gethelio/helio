@@ -27,18 +27,29 @@ export interface AuditRecord {
   readonly id: string
   readonly timestamp: string
   readonly session_id: string | null
+  /** Identity strategy that produced session_id (issue #218), or null. */
+  readonly session_source: string | null
+  /**
+   * The client's verbatim MCP-Protocol-Version wire claim (issue #219) —
+   * the client's claim, not the upstream era, and not validated. Null when
+   * the request carried no header or the record has no MCP wire.
+   */
+  readonly protocol_version: string | null
+  /** Upstream attribution (issue #292), or null — singular mode, sideband records, pre-column rows. */
+  readonly upstream: string | null
   readonly agent_id: string | null
   readonly environment: string | null
   readonly tool_name: string
-  readonly tool_input: Record<string, unknown>
+  /** Absent, like `evidence_chain` and `upstream_response`, when `body_omitted_bytes` is set. */
+  readonly tool_input?: Record<string, unknown>
   readonly policy_decision: string
   readonly block_reason: string | null
   readonly matched_rule: string | null
   readonly matched_rule_index: number | null
-  readonly evidence_chain: Record<string, unknown> | null
+  readonly evidence_chain?: Record<string, unknown> | null
   readonly approval_status: string | null
   readonly approved_by: string | null
-  readonly upstream_response: unknown
+  readonly upstream_response?: unknown
   readonly upstream_error: string | null
   readonly upstream_http_status: number | null
   readonly upstream_latency_ms: number | null
@@ -48,6 +59,19 @@ export interface AuditRecord {
   readonly flagged_destructive: boolean
   readonly dry_run: boolean
   readonly created_at: string
+  readonly record_kind:
+    | 'tool_call'
+    | 'drift_event'
+    | 'install_scan'
+    | 'evaluation_expired'
+    | 'policy_reload'
+    | 'kill_switch'
+    | 'policy_simulation'
+    | 'policy_generation'
+  readonly origin: string
+  readonly metadata: Record<string, unknown> | null
+  /** Stored size of the three body fields, when they were too large to send. */
+  readonly body_omitted_bytes?: number
 }
 
 export interface AuditListResponse {
@@ -75,6 +99,38 @@ export type ApprovalStatus =
   | 'break_glass'
   | 'client_disconnected'
   | 'shutdown_cancelled'
+  | 'cancelled'
+
+/** One breached budget on a break-glass approval ticket (issue #14). */
+export interface BudgetBreachContext {
+  readonly name: string
+  readonly limit: number
+  readonly spent: number
+  readonly attempted_amount: number
+  readonly currency: string
+  readonly window: string
+}
+
+/**
+ * One changed aspect of a tool definition on a drift-escalated ticket
+ * (issue #60). A side the tool gained or dropped is missing from the wire
+ * object (never null); a JSON `null` side is a value.
+ */
+export interface ToolDriftChange {
+  readonly aspect: string
+  readonly baseline?: unknown
+  readonly current?: unknown
+}
+
+/**
+ * The drift context on a ticket raised for a drifted tool (issue #60).
+ * `mode` is the CALL's `on_tool_drift` mode, identical on every ticket the
+ * call raises; which gate holds this ticket is read from its other fields.
+ */
+export interface ToolDriftContext {
+  readonly changes: readonly ToolDriftChange[]
+  readonly mode: 'require_approval' | 'log'
+}
 
 export interface ApprovalTicket {
   readonly id: string
@@ -84,9 +140,17 @@ export interface ApprovalTicket {
   readonly rule_index: number | null
   readonly channel_name: string
   readonly session_id: string | null
+  /** Identity strategy behind session_id (issue #251); absent when unattributed. */
+  readonly session_source?: string
+  /** Upstream attribution (issue #292); absent in singular mode. */
+  readonly upstream?: string
   readonly requested_at: string
   readonly timeout_at: string
   readonly timeout_ms: number
+  /** Present on break-glass (budget) tickets: the overages one approval covers. */
+  readonly breached_budgets?: readonly BudgetBreachContext[]
+  /** Present when the tool was drifted at submit time (issue #60). */
+  readonly tool_drift?: ToolDriftContext
   readonly status: ApprovalStatus
   readonly resolved_at?: string
   readonly resolved_by?: string
@@ -128,6 +192,61 @@ export interface LimitsResponse {
   readonly spend_limits: readonly SpendLimitKeyState[]
 }
 
+// -- Budgets (issue #14) -------------------------------------------------------
+
+export interface BudgetBucketState {
+  readonly bucket_key: string
+  readonly spent: number
+  readonly remaining: number
+  /** Epoch ms when the oldest entry ages out; null for session pots. */
+  readonly reset_at_ms: number | null
+  readonly last_activity_ms: number
+}
+
+export interface BudgetState {
+  readonly name: string
+  readonly limit: number
+  readonly currency: string
+  /** Raw config window string: a duration like "24h", or "session". */
+  readonly window: string
+  readonly key: 'global' | 'session' | 'sender_id'
+  readonly on_exceed: 'deny' | 'require_approval'
+  readonly buckets: readonly BudgetBucketState[]
+}
+
+export interface BudgetsResponse {
+  readonly budgets: readonly BudgetState[]
+}
+
+/** One ledger row from GET /api/budgets/:name/events. */
+export interface BudgetEventRecord {
+  readonly id: string
+  readonly budget_name: string
+  readonly bucket_key: string
+  readonly kind: 'spend' | 'approved_overage'
+  readonly amount: number
+  readonly currency: string
+  readonly tool_name: string
+  readonly origin: string
+  readonly audit_record_id: string | null
+  readonly timestamp: string
+  readonly timestamp_ms: number
+  readonly created_at: string
+  /**
+   * Upstream attribution joined from the referenced audit record (issue
+   * #292), or null — singular mode, unresolved or null audit ids, rows
+   * predating the audit column. Nulls are ordinary, never an error state.
+   */
+  readonly upstream: string | null
+}
+
+export interface BudgetEventsResponse {
+  readonly data: readonly BudgetEventRecord[]
+  readonly total: number
+  readonly limit: number
+  readonly offset: number
+}
+
 // -- Analytics ---------------------------------------------------------------
 
 export interface TimeBucket {
@@ -142,6 +261,13 @@ export interface DecisionCount {
 
 export interface ToolCount {
   readonly tool_name: string
+  /**
+   * Upstream half of the (tool, upstream) pair (issue #297): null in
+   * singular mode. Optional — unlike the record/event mirrors — because
+   * older proxies omit it and this surface has an explicit degradation
+   * idiom (the `by_block_reason` precedent in AnalyticsPage).
+   */
+  readonly upstream?: string | null
   readonly count: number
 }
 
@@ -156,6 +282,36 @@ export interface AnalyticsResponse {
   readonly top_tools: readonly ToolCount[]
   readonly approval_rate: number | null
   readonly per_hour: readonly TimeBucket[]
+}
+
+// -- Policy status (issue #396) ---------------------------------------------
+
+/** The readiness block of `GET /api/policy/status`: recent activity against the floor. */
+export interface PolicyStatusReadiness {
+  readonly ready: boolean
+  /** True when the loaded policy enforces something; the banner never shows then. */
+  readonly suppressed: boolean
+  readonly calls_in_window: number
+  readonly tool_doors_called_in_window: number
+  /** The earliest persisted tool call within retention, or null on an empty store. */
+  readonly first_seen: string | null
+  readonly thresholds: { readonly min_calls: number; readonly min_tool_doors: number }
+}
+
+/**
+ * `GET /api/policy/status`, schema version 1. The dashboard reads the window
+ * and the readiness block; the other blocks are the CLI's and are typed
+ * loosely here on purpose.
+ */
+export interface PolicyStatusResponse {
+  readonly schema_version: number
+  readonly generated_at: string
+  readonly window: string
+  readonly policy: Readonly<Record<string, unknown>>
+  readonly surface: Readonly<Record<string, unknown>>
+  readonly coverage: Readonly<Record<string, unknown>>
+  readonly persisted: Readonly<Record<string, unknown>>
+  readonly readiness: PolicyStatusReadiness
 }
 
 // -- Evidence ----------------------------------------------------------------
@@ -173,6 +329,10 @@ export interface ActionEvent {
   readonly block_reason: string | null
   readonly approval_status: string | null
   readonly session_id: string | null
+  /** Identity strategy that produced session_id (issue #218), or null. */
+  readonly session_source: string | null
+  /** The client's verbatim MCP-Protocol-Version wire claim (issue #219), or null. */
+  readonly protocol_version: string | null
   readonly agent_id: string | null
   readonly environment: string | null
   readonly timestamp: string
@@ -183,6 +343,12 @@ export interface ActionEvent {
   readonly dry_run: boolean
   readonly matched_rule: string | null
   readonly matched_rule_index: number | null
+  // record_kind + origin let the live Feed render an origin/kind chip. metadata is
+  // intentionally omitted here — the Feed fetches the full AuditRecord on card expand.
+  readonly record_kind: AuditRecord['record_kind']
+  readonly origin: string
+  /** Upstream attribution from the audit record (issue #292), or null. */
+  readonly upstream: string | null
 }
 
 export interface ApprovalRequestedEvent {
@@ -190,6 +356,8 @@ export interface ApprovalRequestedEvent {
   readonly tool_name: string
   readonly channel: string
   readonly requested_at: string
+  /** Upstream attribution from the ticket (issue #292), or null. */
+  readonly upstream: string | null
 }
 
 export interface ApprovalResolvedEvent {
@@ -219,6 +387,37 @@ export interface LimitWarningEvent {
   readonly current: number
   readonly limit: number
   readonly utilization: number
+  /**
+   * Upstream name parsed from a partitioned bucket key (issue #292), or
+   * null — session keys, singular tool keys, and sideband keys have no door.
+   */
+  readonly upstream: string | null
+}
+
+export interface BudgetUpdateEvent {
+  readonly name: string
+  readonly bucket_key: string
+  readonly kind: 'spend' | 'approved_overage'
+  readonly amount: number
+  readonly spent: number
+  readonly remaining: number
+  readonly limit: number
+  readonly currency: string
+  readonly utilization: number
+  /** The charging door's upstream attribution (issue #292), or null. */
+  readonly upstream: string | null
+}
+
+export interface BudgetBreachedEvent {
+  readonly name: string
+  readonly bucket_key: string
+  readonly on_exceed: 'deny' | 'require_approval'
+  readonly attempted_amount: number
+  readonly spent: number
+  readonly limit: number
+  readonly currency: string
+  /** The charging door's upstream attribution (issue #292), or null. */
+  readonly upstream: string | null
 }
 
 export type DashboardEventType =
@@ -227,6 +426,8 @@ export type DashboardEventType =
   | 'approval_resolved'
   | 'approval_notification_failed'
   | 'limit_warning'
+  | 'budget_update'
+  | 'budget_breached'
 
 export interface DashboardEventMap {
   action: ActionEvent
@@ -234,4 +435,6 @@ export interface DashboardEventMap {
   approval_resolved: ApprovalResolvedEvent
   approval_notification_failed: ApprovalNotificationFailedEvent
   limit_warning: LimitWarningEvent
+  budget_update: BudgetUpdateEvent
+  budget_breached: BudgetBreachedEvent
 }

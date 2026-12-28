@@ -30,6 +30,12 @@ function buildExportUrl(
     to: string
     upstream_status_min: string
     upstream_status_max: string
+    origin: string
+    record_kind: string
+    channel: string
+    sender: string
+    upstream: string
+    session_source: string
   },
 ): string {
   const outcomeParams = outcomeFilterToAuditParams(filters.decision)
@@ -46,6 +52,12 @@ function buildExportUrl(
   if (filters.to) params.set('to', filters.to)
   if (filters.upstream_status_min) params.set('upstream_status_min', filters.upstream_status_min)
   if (filters.upstream_status_max) params.set('upstream_status_max', filters.upstream_status_max)
+  if (filters.origin) params.set('origin', filters.origin)
+  if (filters.record_kind) params.set('record_kind', filters.record_kind)
+  if (filters.channel) params.set('channel_id', filters.channel)
+  if (filters.sender) params.set('sender_id', filters.sender)
+  if (filters.upstream) params.set('upstream', filters.upstream)
+  if (filters.session_source) params.set('session_source', filters.session_source)
   return `/api/audit/export?${params.toString()}`
 }
 
@@ -59,8 +71,13 @@ const BLOCK_REASON_FILTERS: ReadonlyArray<{ label: string; value: string | null 
   { label: 'Approval Timeout', value: 'approval_timeout' },
   { label: 'Client Disconnected', value: 'client_disconnected' },
   { label: 'Shutdown Cancelled', value: 'shutdown_cancelled' },
+  { label: 'Install Denied', value: 'install_denied' },
+  { label: 'Missing Tool Name', value: 'missing_tool_name' },
+  { label: 'Tool Name Too Long', value: 'tool_name_too_long' },
+  { label: 'Header Mismatch', value: 'header_mismatch' },
   { label: 'Rate Limited', value: 'rate_limited' },
   { label: 'Spend Limited', value: 'spend_limited' },
+  { label: 'Budget Exceeded', value: 'budget_exceeded' },
 ]
 
 // ---------------------------------------------------------------------------
@@ -71,13 +88,20 @@ interface AuditFilterBarProps {
   filters: AuditFilters
   setFilter: <K extends keyof AuditFilters>(key: K, value: AuditFilters[K]) => void
   setBulkFilters: (patch: Partial<AuditFilters>) => void
+  /** Whether any row on the current page carries upstream attribution (issue #297). */
+  hasAttributedRows: boolean
 }
 
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
 
-export function AuditFilterBar({ filters, setFilter, setBulkFilters }: AuditFilterBarProps) {
+export function AuditFilterBar({
+  filters,
+  setFilter,
+  setBulkFilters,
+  hasAttributedRows,
+}: AuditFilterBarProps) {
   // -- Time range preset state ----------------------------------------------
   const [timePreset, setTimePreset] = useState<number | null | 'custom'>(null)
 
@@ -207,6 +231,55 @@ export function AuditFilterBar({ filters, setFilter, setBulkFilters }: AuditFilt
             </option>
           ))}
         </select>
+
+        <input
+          type="text"
+          aria-label="Origin"
+          placeholder="Origin (e.g. openclaw)…"
+          value={filters.origin}
+          onChange={(e) => {
+            setFilter('origin', e.target.value)
+          }}
+          className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-gray-900 placeholder:text-gray-400 focus:border-gray-300 focus:outline-none"
+        />
+
+        <select
+          aria-label="Record Kind"
+          value={filters.record_kind}
+          onChange={(e) => {
+            setFilter('record_kind', e.target.value)
+          }}
+          className="rounded-md border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 focus:border-gray-300 focus:outline-none"
+        >
+          <option value="">All Kinds</option>
+          <option value="tool_call">Tool Call</option>
+          <option value="install_scan">Install Scan</option>
+          <option value="drift_event">Drift</option>
+          <option value="evaluation_expired">Expired</option>
+          <option value="policy_reload">Reload</option>
+          <option value="kill_switch">Kill Switch</option>
+          <option value="policy_simulation">Simulation</option>
+          <option value="policy_generation">Generation</option>
+        </select>
+
+        {/* Session identity source (issue #250) — the raw five-value config
+            vocabulary, always visible (session_source exists in singular
+            mode too). */}
+        <select
+          aria-label="Session Source"
+          value={filters.session_source}
+          onChange={(e) => {
+            setFilter('session_source', e.target.value)
+          }}
+          className="rounded-md border border-gray-200 bg-white px-2.5 py-1 text-xs font-medium text-gray-700 focus:border-gray-300 focus:outline-none"
+        >
+          <option value="">All Sources</option>
+          <option value="header">header</option>
+          <option value="meta">meta</option>
+          <option value="legacy_header">legacy_header</option>
+          <option value="transport">transport</option>
+          <option value="sideband">sideband</option>
+        </select>
       </div>
 
       {/* Row 2: time range + session + export */}
@@ -262,6 +335,7 @@ export function AuditFilterBar({ filters, setFilter, setBulkFilters }: AuditFilt
               }}
               className="rounded-md border border-gray-200 bg-white px-2 py-1 text-xs text-gray-900 focus:border-gray-300 focus:outline-none"
             />
+            <span className="text-xs text-gray-400">entered in your local time; rows show UTC</span>
           </>
         )}
 
@@ -272,6 +346,41 @@ export function AuditFilterBar({ filters, setFilter, setBulkFilters }: AuditFilt
           value={filters.session}
           onChange={(e) => {
             setFilter('session', e.target.value)
+          }}
+          className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-gray-900 placeholder:text-gray-400 focus:border-gray-300 focus:outline-none"
+        />
+
+        {/* Upstream (issue #297) — exact match, like Session ID. Visibility
+            ORs in a non-empty filter value so filtering to a door with zero
+            rows cannot hide the control that caused it. */}
+        {(hasAttributedRows || filters.upstream !== '') && (
+          <input
+            type="text"
+            placeholder="Filter by upstream…"
+            value={filters.upstream}
+            onChange={(e) => {
+              setFilter('upstream', e.target.value)
+            }}
+            className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-gray-900 placeholder:text-gray-400 focus:border-gray-300 focus:outline-none"
+          />
+        )}
+
+        <input
+          type="text"
+          placeholder="Channel ID…"
+          value={filters.channel}
+          onChange={(e) => {
+            setFilter('channel', e.target.value)
+          }}
+          className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-gray-900 placeholder:text-gray-400 focus:border-gray-300 focus:outline-none"
+        />
+
+        <input
+          type="text"
+          placeholder="Sender ID…"
+          value={filters.sender}
+          onChange={(e) => {
+            setFilter('sender', e.target.value)
           }}
           className="rounded-md border border-gray-200 bg-white px-3 py-1.5 text-sm text-gray-900 placeholder:text-gray-400 focus:border-gray-300 focus:outline-none"
         />
