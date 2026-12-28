@@ -3,6 +3,7 @@ import { formatTimestamp, formatLatency, stringifyForDisplay, truncateForDisplay
 import { PolicyBadge } from './PolicyBadge'
 import { EvidenceChain } from './EvidenceChain'
 import { DetailSection } from './DetailSection'
+import { StoredBodyNote } from './StoredBodyNote'
 
 // ---------------------------------------------------------------------------
 // Props
@@ -25,10 +26,18 @@ export function AuditDetailPanel({
   detailError,
   onClose,
 }: AuditDetailPanelProps) {
-  const toolInputPreview = selectedRecord ? stringifyForDisplay(selectedRecord.tool_input) : null
+  const toolInputPreview = selectedRecord?.tool_input
+    ? stringifyForDisplay(selectedRecord.tool_input)
+    : null
   const upstreamResponsePreview =
     selectedRecord?.upstream_response != null
       ? stringifyForDisplay(selectedRecord.upstream_response)
+      : null
+  // The strategies an unresolved record tried (evidence_chain.session, #218).
+  const sessionChain = selectedRecord?.evidence_chain?.['session']
+  const sessionTried =
+    sessionChain && typeof sessionChain === 'object' && 'tried' in sessionChain
+      ? String((sessionChain as Record<string, unknown>)['tried'])
       : null
 
   return (
@@ -100,16 +109,54 @@ export function AuditDetailPanel({
                 />
               </DetailSection>
 
+              {/* Upstream attribution (issue #297): placed above Session,
+                  matching the approvals expanded-detail order. */}
+              {selectedRecord.upstream && (
+                <DetailSection label="Upstream">
+                  <span className="font-mono text-xs">{selectedRecord.upstream}</span>
+                </DetailSection>
+              )}
+
+              {/* Session identity (issue #218): id plus the strategy that
+                  resolved it; unresolved records show what was tried. */}
+              <DetailSection label="Session">
+                {selectedRecord.session_id ? (
+                  <div className="text-xs">
+                    <span className="font-mono">{selectedRecord.session_id}</span>
+                    {selectedRecord.session_source && (
+                      <span className="ml-2 text-gray-500">
+                        via {selectedRecord.session_source}
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <span className="text-xs text-gray-500">
+                    {sessionTried ? `Unresolved (tried: ${sessionTried})` : 'None'}
+                  </span>
+                )}
+              </DetailSection>
+
+              {/* Client protocol claim (issue #219): the inbound wire header,
+                  verbatim — the client's claim, not the upstream era. */}
+              {selectedRecord.protocol_version && (
+                <DetailSection label="Protocol">
+                  <span className="font-mono text-xs">{selectedRecord.protocol_version}</span>
+                </DetailSection>
+              )}
+
               {/* Input parameters */}
               <DetailSection label="Input Parameters">
-                <pre className="max-h-64 overflow-auto whitespace-pre-wrap wrap-break-word rounded bg-gray-50 p-2 text-xs">
-                  {toolInputPreview?.text}
-                </pre>
+                {toolInputPreview && (
+                  <pre className="max-h-64 overflow-auto whitespace-pre-wrap wrap-break-word rounded bg-gray-50 p-2 text-xs">
+                    {toolInputPreview.text}
+                  </pre>
+                )}
                 {toolInputPreview?.truncated && (
                   <p className="mt-1 text-[11px] text-amber-700">
                     Input payload preview is truncated for readability.
                   </p>
                 )}
+                <StoredBodyNote record={selectedRecord} />
               </DetailSection>
 
               {/* Evidence chain */}

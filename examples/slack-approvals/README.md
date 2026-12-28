@@ -12,7 +12,7 @@ Route non-read-only tool calls to a Slack channel for human approval before exec
 
 ## Prerequisites
 
-- Node.js 22+
+- Node.js 24+
 - `jq` (optional) for pretty-printing JSON command output. If unavailable, remove `| jq` from curl commands.
 - A Slack workspace you control
 - Build the proxy from the repo root:
@@ -86,6 +86,8 @@ HELIO_DASHBOARD_SECRET=<generate with: openssl rand -hex 32>
 
 `helio.yaml` references each value via `${VAR_NAME}` interpolation, so secrets stay out of the YAML.
 
+`.env` lives inside the checkout, where anything that can read the checkout, including a coding agent working in it, can read every one of those values. Past a local try, keep the file outside the checkout and source it from there (`set -a; . /path/outside/.env; set +a`), or point Compose at it with `docker compose --env-file /path/outside/.env` if you run the proxy in Docker.
+
 The dashboard API secret is required whenever any rule uses `require_approval`. Generate a fresh value with `openssl rand -hex 32` — operators use it to unlock the dashboard login screen at `http://127.0.0.1:3100`, and machine clients use it as a Bearer credential for the sideband API. Keep it stored safely (password manager, secrets vault, etc.).
 
 If you lose the secret, recovery means rotation: generate a new value, update `.env`, and restart Helio. Existing dashboard sessions are invalidated and users must sign in again with the new secret.
@@ -101,11 +103,11 @@ pnpm start
 
 This starts:
 
-1. A local MCP echo server on port 8080 (5 demo tools)
+1. A local MCP echo server on port 8080 (7 demo tools)
 2. The Helio proxy on port 3000
 3. The dashboard on port 3100
 
-> **Note:** All examples use the same ports (8080, 3000, 3100). Stop any running example before starting another.
+> **Note:** This example uses ports 8080, 3000, and 3100. Stop any running example before starting another.
 
 ## Try It Out
 
@@ -170,3 +172,4 @@ If nobody responds within `timeout: 300s` (5 minutes), the `default_on_timeout: 
 
 - [Basic](../basic/) — Start with a simpler configuration
 - [Spend Limits](../spend-limits/) — Cap monetary spend across payment tools
+- [Budgets](../budgets/) — Break-glass budget approvals through the same Slack channel

@@ -5,8 +5,9 @@
  * terse `TypeError: fetch failed`, hiding the URL and the real cause behind a
  * nested `.cause`. When Helio surfaces that verbatim — for example while
  * priming the annotation cache at startup — operators see "fetch failed" with
- * no hint that the actual problem is "nothing is listening at upstream.url".
- * This helper translates those failures into a clear, URL-aware message.
+ * no hint that the actual problem is "nothing is listening at the configured
+ * upstream url". This helper translates those failures into a clear, URL-aware
+ * message.
  */
 
 /** Docs link surfaced when the upstream MCP server cannot be reached. */
@@ -34,7 +35,7 @@ const UNREACHABLE_CODES = new Set([
  * Walk the `.cause` chain of a thrown error to find the first string `code`.
  * undici nests the real system error one or more levels below the wrapper.
  */
-function extractErrorCode(error: unknown): string | undefined {
+export function extractErrorCode(error: unknown): string | undefined {
   let current: unknown = error
   for (let depth = 0; depth < 5 && current != null; depth += 1) {
     if (typeof current === 'object' && 'code' in current) {
@@ -49,8 +50,10 @@ function extractErrorCode(error: unknown): string | undefined {
 /**
  * If `error` indicates the upstream server is unreachable at the transport
  * level, return a clear operator-facing Error that names the URL and points to
- * the docs. Returns `null` for anything that does not look like a connection
- * failure, so callers can rethrow the original error unchanged.
+ * the docs, carrying the original error as its `cause` so the code stays
+ * reachable through `extractErrorCode`. Returns `null` for anything that does
+ * not look like a connection failure, so callers can rethrow the original
+ * error unchanged.
  */
 export function describeUnreachableUpstream(error: unknown, url: string): Error | null {
   const code = extractErrorCode(error)
@@ -67,7 +70,9 @@ export function describeUnreachableUpstream(error: unknown, url: string): Error 
   const codeSuffix = code ? ` (${code})` : ''
   return new Error(
     `Upstream MCP server at ${url} is unreachable${codeSuffix} — is it running? ` +
-      `Helio proxies an existing MCP server: set upstream.url in helio.yaml to a ` +
-      `reachable server, or start the server it points at. See ${UPSTREAM_DOCS_URL}`,
+      `Helio proxies an existing MCP server: set upstream.url (or upstreams[].url) ` +
+      `in helio.yaml to a reachable server, or start the server it points at. ` +
+      `See ${UPSTREAM_DOCS_URL}`,
+    { cause: error },
   )
 }

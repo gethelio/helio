@@ -1,5 +1,5 @@
 import { createServer } from 'node:http'
-import type { Server } from 'node:http'
+import type { IncomingHttpHeaders, Server } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -270,6 +270,298 @@ export async function startSessionEnforcingHttpMcpServer(): Promise<{
       resolve({ port, close: () => closeHttpServer(httpServer) })
     })
   })
+}
+
+/** The only MCP revision {@link startModernOnlyHttpMcpServer} speaks. */
+const MODERN_ONLY_PROTOCOL_VERSION = '2026-07-28'
+/** JSON-RPC error code a 2026-07-28 server uses for a header/`_meta` mismatch. */
+const MCP_HEADER_MISMATCH_CODE = -32020
+/** `_meta` key a modern client mirrors its negotiated protocol version under. */
+const MODERN_META_PROTOCOL_VERSION_KEY = 'io.modelcontextprotocol/protocolVersion'
+
+/** A single POST the fixture received, captured for wire-level assertions. */
+interface ReceivedRequest {
+  readonly method: string
+  readonly headers: Record<string, string | string[] | undefined>
+}
+
+/** A running modern-only MCP fixture, with a setter for its `tools/list` set. */
+export interface ModernOnlyMcpServer {
+  port: number
+  close: () => Promise<void>
+  /** Replace the tools/list definition set — drift tests mutate a tool this way. */
+  setTools: (tools: readonly Record<string, unknown>[]) => void
+  /** Every POST received so far, in arrival order — lets tests assert the raw wire header values a relay actually sent. */
+  receivedRequests: readonly ReceivedRequest[]
+}
+
+/**
+ * Start a hand-rolled, JSON-only MCP fixture that speaks ONLY the 2026-07-28
+ * revision (issues #216/#221 repro): no `initialize`/`notifications/initialized`
+ * handshake, and it never mints or echoes `mcp-session-id`.
+ *
+ * EVERY POST — probe, internal, relayed — is held to the full modern
+ * conformance check unconditionally: the `mcp-method`/`mcp-name` header↔body
+ * agreement (see {@link validateMirroredStandardHeaders}, sentinel decode
+ * included), the `mcp-protocol-version` header, and a matching
+ * `params._meta['io.modelcontextprotocol/protocolVersion']` mirror. The old
+ * claims-2026-07-28 leniency for legacy-versioned relays is retired: relay
+ * version negotiation (#219) made the relay leg era-aware, so everything
+ * Helio sends a modern upstream now carries both halves, and a stamping
+ * drop on any path must fail loudly instead of falling through unnoticed.
+ * Any validation failure answers `400` + JSON-RPC `-32020`.
+ *
+ * Deliberately a JSON-only responder (no `text/event-stream` framing) — SSE
+ * probe/response coverage for the era detector lives in
+ * `upstream-session-manager.test.ts`.
+ *
+ * Once the conformance check passes, `initialize` and any other
+ * unrecognized method answer `404` + JSON-RPC `-32601`, per the
+ * 2026-07-28 removal of the handshake. A header-less `initialize` never
+ * gets that far — it fails the conformance check first, with `400`
+ * + JSON-RPC `-32020`.
+ */
+export async function startModernOnlyHttpMcpServer(): Promise<ModernOnlyMcpServer> {
+  let tools: Record<string, unknown>[] = [
+    {
+      name: 'get_status',
+      description: 'Report the current server status',
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+    {
+      name: 'Hello, 世界',
+      description: 'Report status with a non-ASCII display name',
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+  ]
+  const receivedRequests: ReceivedRequest[] = []
+
+  const httpServer = createServer((req, res) => {
+    if (req.method !== 'POST' || req.url !== '/mcp') {
+      res.writeHead(404)
+      res.end()
+      return
+    }
+    void (async () => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(chunk as Buffer)
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8'))
+      } catch {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' } }))
+        return
+      }
+      if (typeof parsed !== 'object' || parsed === null) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32700, message: 'Parse error' } }))
+        return
+      }
+      const body = parsed as Record<string, unknown>
+      const id = (body['id'] ?? null) as string | number | null
+      const method = typeof body['method'] === 'string' ? body['method'] : undefined
+      receivedRequests.push({
+        method: method ?? '<non-string-method>',
+        headers: { ...req.headers },
+      })
+
+      const respond = (status: number, payload: Record<string, unknown>): void => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(payload))
+      }
+      const respondModernMismatch = (reason: string): void => {
+        respond(400, {
+          jsonrpc: '2.0',
+          id,
+          error: { code: MCP_HEADER_MISMATCH_CODE, message: reason },
+        })
+      }
+
+      if (method === 'server/discover') {
+        const mismatch = validateModernRequest(req.headers, body)
+        if (mismatch) {
+          respondModernMismatch(mismatch)
+          return
+        }
+        respond(200, {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            resultType: 'complete',
+            supportedVersions: [MODERN_ONLY_PROTOCOL_VERSION],
+            capabilities: { tools: {} },
+            // Optional DiscoverResult field (2026-07-28 schema): exercises
+            // the probe capture that the relay initialize synthesis reuses.
+            instructions: 'Call get_status before anything else.',
+            ttlMs: 3_600_000,
+            cacheScope: 'public',
+          },
+        })
+        return
+      }
+
+      // Every POST — internal or relayed — is held to the FULL modern
+      // conformance check unconditionally (see docstring): #217 retired the
+      // header-less lenient leg, and #219's era-aware relay leg retired the
+      // remaining version/`_meta` leniency for legacy-versioned relays.
+      const mismatch = validateModernRequest(req.headers, body)
+      if (mismatch) {
+        respondModernMismatch(mismatch)
+        return
+      }
+
+      if (method === 'tools/list') {
+        respond(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { tools, resultType: 'complete', ttlMs: 3_600_000, cacheScope: 'public' },
+        })
+        return
+      }
+
+      if (method === 'tools/call') {
+        const params = body['params']
+        const toolName =
+          typeof params === 'object' && params !== null
+            ? (params as Record<string, unknown>)['name']
+            : undefined
+        respond(200, {
+          jsonrpc: '2.0',
+          id,
+          result: { content: [{ type: 'text', text: `${String(toolName)} executed` }] },
+        })
+        return
+      }
+
+      // `initialize` and any other unrecognized method: the 2026-07-28
+      // revision removed the handshake outright.
+      respond(404, {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Method not found: ${String(method)}` },
+      })
+    })()
+  })
+
+  return new Promise((resolve) => {
+    httpServer.listen(0, '127.0.0.1', () => {
+      const port = (httpServer.address() as AddressInfo).port
+      resolve({
+        port,
+        close: () => closeHttpServer(httpServer),
+        setTools: (next) => {
+          tools = next.map((tool) => ({ ...tool }))
+        },
+        receivedRequests,
+      })
+    })
+  })
+}
+
+/** Matches the spec's `Mcp-Name` sentinel wrapper: `=?base64?<payload>?=`. */
+const MCP_NAME_SENTINEL_PATTERN = /^=\?base64\?([A-Za-z0-9+/]*={0,2})\?=$/
+
+/**
+ * Decode a `Mcp-Name` header value if it is sentinel-wrapped (base64 over
+ * UTF-8), otherwise return it unchanged. Implemented independently of
+ * `packages/proxy/src/upstream/standard-headers.ts` on purpose — this
+ * fixture is the other side of the wire agreement, so it must not validate
+ * the encoder against itself.
+ */
+function decodeMcpNameSentinel(value: string): string {
+  const match = MCP_NAME_SENTINEL_PATTERN.exec(value)
+  return match ? Buffer.from(match[1] ?? '', 'base64').toString('utf8') : value
+}
+
+/** The name-bearing param field the spec's `Mcp-Name` header mirrors, per method. */
+const NAME_BEARING_FIELD = new Map<string, 'name' | 'uri'>([
+  ['tools/call', 'name'],
+  ['prompts/get', 'name'],
+  ['resources/read', 'uri'],
+])
+
+/**
+ * Verify the standard-headers wire agreement (issue #217) for ANY POST,
+ * internal or relayed alike: `mcp-method` must be PRESENT and equal the
+ * body's `method` — absence is itself a failure, not a lenient pass-through,
+ * so a total drop of relay stamping fails loudly rather than falling through
+ * unnoticed. `mcp-name` must be PRESENT and (after sentinel-decoding, when
+ * wrapped) byte-for-byte equal the body's name-bearing field on
+ * `tools/call`/`prompts/get`/`resources/read`; on any other method a
+ * PRESENT `mcp-name` is itself a failure ("unexpected mcp-name"), and its
+ * absence is correct. Returns a failure reason, or undefined when everything
+ * agrees.
+ *
+ * This is an OUTBOUND test double policing Helio's own stamping discipline,
+ * deliberately STRICTER than the spec (the unexpected-mcp-name rule has no
+ * spec MUST behind it). Helio's production inbound door is
+ * `transport/header-body-agreement.ts` (issue #226), which does not copy
+ * that rule and stays independent of this fixture on purpose.
+ */
+function validateMirroredStandardHeaders(
+  headers: IncomingHttpHeaders,
+  body: Record<string, unknown>,
+): string | undefined {
+  const bodyMethod = typeof body['method'] === 'string' ? body['method'] : undefined
+  const headerMethod = headers['mcp-method']
+  if (typeof headerMethod !== 'string' || headerMethod !== bodyMethod) {
+    return `missing or mismatched mcp-method header (expected ${String(bodyMethod)}, got ${String(headerMethod)})`
+  }
+
+  const nameField = bodyMethod ? NAME_BEARING_FIELD.get(bodyMethod) : undefined
+  const params = body['params']
+  const rawField =
+    nameField && typeof params === 'object' && params !== null
+      ? (params as Record<string, unknown>)[nameField]
+      : undefined
+  const expectedName = typeof rawField === 'string' ? rawField : undefined
+
+  const headerName = headers['mcp-name']
+  if (expectedName === undefined) {
+    return headerName === undefined
+      ? undefined
+      : `unexpected mcp-name header (${String(headerName)}) for a non-name-bearing request`
+  }
+  if (typeof headerName !== 'string') {
+    return `missing mcp-name header (expected ${expectedName})`
+  }
+  const decoded = decodeMcpNameSentinel(headerName)
+  if (decoded !== expectedName) {
+    return `mismatched mcp-name header (expected ${expectedName}, got ${decoded})`
+  }
+  return undefined
+}
+
+/**
+ * Full modern-conformance check for one request: the standard-headers
+ * agreement (delegated to {@link validateMirroredStandardHeaders}), the
+ * `mcp-protocol-version` header, and the `params._meta` protocol version
+ * mirror. Returns a failure reason, or undefined when everything matches.
+ */
+function validateModernRequest(
+  headers: IncomingHttpHeaders,
+  body: Record<string, unknown>,
+): string | undefined {
+  const standardHeadersMismatch = validateMirroredStandardHeaders(headers, body)
+  if (standardHeadersMismatch) return standardHeadersMismatch
+
+  if (headers['mcp-protocol-version'] !== MODERN_ONLY_PROTOCOL_VERSION) {
+    return `missing or mismatched mcp-protocol-version header (expected ${MODERN_ONLY_PROTOCOL_VERSION})`
+  }
+  const params = body['params']
+  const meta =
+    typeof params === 'object' && params !== null
+      ? (params as Record<string, unknown>)['_meta']
+      : undefined
+  const metaProtocolVersion =
+    typeof meta === 'object' && meta !== null
+      ? (meta as Record<string, unknown>)[MODERN_META_PROTOCOL_VERSION_KEY]
+      : undefined
+  if (metaProtocolVersion !== MODERN_ONLY_PROTOCOL_VERSION) {
+    return `missing or mismatched params._meta["${MODERN_META_PROTOCOL_VERSION_KEY}"] mirror`
+  }
+  return undefined
 }
 
 function closeHttpServer(server: Server): Promise<void> {

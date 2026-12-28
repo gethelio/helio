@@ -66,6 +66,8 @@ export interface CompiledMatch {
   readonly environment?: string
   /** Flattened list of metadata conditions (one entry per key+operator pair). */
   readonly metadata?: readonly MetadataCondition[]
+  /** Configured upstream names the rule is scoped to, OR within the list (issue #293). */
+  readonly upstreams?: readonly string[]
 }
 
 /** Compiled approval configuration with durations as milliseconds. */
@@ -91,6 +93,13 @@ export interface CompiledLimits {
   readonly windowMs?: number
   readonly key?: 'tool' | 'agent' | 'session' | 'sender_id'
   readonly maxSpend?: CompiledSpendLimit
+}
+
+/** Compiled tool revalidation settings with durations as milliseconds. */
+export interface CompiledToolRevalidation {
+  readonly enabled: boolean
+  readonly intervalMs: number
+  readonly maxAdvertisedTtlMs: number
 }
 
 /** Policy action types. */
@@ -159,6 +168,8 @@ export interface CompiledPolicy {
    * at the use site — conservative by default.
    */
   readonly onToolDrift?: 'block' | 'require_approval' | 'log'
+  /** Always set by compilePolicies; absent only in hand-built fixtures (treated as disabled). */
+  readonly toolRevalidation?: CompiledToolRevalidation
   readonly rules: readonly CompiledPolicyRule[]
   /** Install-time policy (issue #13 — deny_install). Undefined ⇒ observational. */
   readonly install?: CompiledInstallPolicy
@@ -216,4 +227,10 @@ export interface MatchContext {
    * request column) is merged in by the decision pipeline, not stored here twice.
    */
   readonly metadata?: Readonly<Record<string, unknown>>
+  /**
+   * The governed door's configured upstream name (issue #295). A string only on
+   * the MCP path when a name is configured; undefined on the sideband and in
+   * singular mode, so upstream-scoped rules are inert there by construction.
+   */
+  readonly upstream?: string
 }

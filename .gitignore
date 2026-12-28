@@ -19,6 +19,9 @@ coverage
 /build
 dist/
 dist
+# release SBOMs written at the root by scripts/generate-sbom.sh (prettier-dirty)
+/sbom.json
+/sbom-dashboard.json
 
 # misc
 .DS_Store
@@ -50,6 +53,10 @@ docs/.local/
 
 # generated benchmark report (machine-specific)
 docs/benchmark-results.md
+
+# recording pipeline runtime files (examples/agent-budget/demo)
+examples/agent-budget/demo/cues/
+examples/agent-budget/demo/out/
 
 # runtime-generated audit databases
 helio-audit.db
@@ -83,3 +90,7 @@ pip-delete-this-directory.txt
 
 
 .gstack/
+
+# Page snapshots written by the Playwright MCP browser tool. Untracked and
+# unformatted, so without this they break `prettier --check .` in the format gate.
+.playwright-mcp/

@@ -11,6 +11,7 @@ function makeRecord(overrides: Partial<AuditRecord> = {}): AuditRecord {
     id: 'rec-001',
     timestamp: '2025-01-15T10:00:00.000Z',
     session_id: 'sess-abc',
+    session_source: 'header',
     agent_id: null,
     environment: null,
     tool_name: 'send_email',
@@ -34,6 +35,9 @@ function makeRecord(overrides: Partial<AuditRecord> = {}): AuditRecord {
     record_kind: 'tool_call',
     origin: 'mcp',
     metadata: null,
+    protocol_version: null,
+    upstream: null,
+    config_sha256: null,
     created_at: '2025-01-15T10:00:00.100Z',
   }
   return {
@@ -176,18 +180,62 @@ describe('recordsToCsv', () => {
     expect(row).toContain('"tool,with,commas"')
   })
 
-  it('includes all 24 AuditRecord fields in headers', () => {
-    expect(CSV_HEADERS).toHaveLength(24)
-    expect(CSV_HEADERS).toContain('tool_input')
-    expect(CSV_HEADERS).toContain('block_reason')
-    expect(CSV_HEADERS).toContain('evidence_chain')
-    expect(CSV_HEADERS).toContain('upstream_response')
-    expect(CSV_HEADERS).toContain('upstream_http_status')
-    expect(CSV_HEADERS).toContain('total_duration_ms')
-    expect(CSV_HEADERS).toContain('approval_wait_ms')
-    expect(CSV_HEADERS).toContain('proxy_compute_ms')
-    expect(CSV_HEADERS).toContain('environment')
-    expect(CSV_HEADERS).toContain('matched_rule_index')
+  it('includes all 31 AuditRecord fields in headers, in a stable order', () => {
+    // Downstream consumers parse by column index, so new columns must only
+    // ever be appended, never inserted or reordered.
+    expect(CSV_HEADERS).toEqual([
+      'id',
+      'timestamp',
+      'session_id',
+      'agent_id',
+      'tool_name',
+      'tool_input',
+      'policy_decision',
+      'block_reason',
+      'matched_rule',
+      'evidence_chain',
+      'approval_status',
+      'approved_by',
+      'upstream_response',
+      'upstream_error',
+      'upstream_http_status',
+      'upstream_latency_ms',
+      'total_duration_ms',
+      'approval_wait_ms',
+      'proxy_compute_ms',
+      'flagged_destructive',
+      'dry_run',
+      'created_at',
+      'environment',
+      'matched_rule_index',
+      'record_kind',
+      'origin',
+      'metadata',
+      'session_source',
+      'protocol_version',
+      'upstream',
+      'config_sha256',
+    ])
+  })
+
+  it('serializes record_kind and origin as plain strings', () => {
+    const csv = recordsToCsv([makeRecord({ record_kind: 'install_scan', origin: 'openclaw' })])
+    const lines = csv.split('\n')
+    const headers = (lines[0] ?? '').split(',')
+    const cells = (lines[1] ?? '').split(',')
+    expect(cells[headers.indexOf('record_kind')]).toBe('install_scan')
+    expect(cells[headers.indexOf('origin')]).toBe('openclaw')
+  })
+
+  it('serializes metadata as a JSON string that round-trips', () => {
+    const csv = recordsToCsv([makeRecord({ metadata: { channel_id: 'C042' } })])
+    const lines = csv.split('\n')
+    const headers = (lines[0] ?? '').split(',')
+    const cells = (lines[1] ?? '').split(',')
+    const cell = cells[headers.indexOf('metadata')]
+    expect(cell).toBe('"{""channel_id"":""C042""}"')
+    const unescaped = (cell ?? '').slice(1, -1).replace(/""/g, '"')
+    expect(JSON.parse(unescaped)).toEqual({ channel_id: 'C042' })
   })
 
   it('serializes object fields as JSON strings', () => {
@@ -217,5 +265,60 @@ describe('recordsToCsv', () => {
     expect(lines).toHaveLength(4) // header + 3 rows
     expect(lines[2]).toContain('delete_user')
     expect(lines[3]).toContain('deny')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// upstream column (issue #292) — second-to-last since config_sha256 (issue
+// #341) took the trailing slot; protocol_version (issue #219) sits third-to-last.
+// ---------------------------------------------------------------------------
+
+describe('upstream column', () => {
+  it('keeps upstream second-to-last so positional consumers hold', () => {
+    expect(CSV_HEADERS[CSV_HEADERS.length - 2]).toBe('upstream')
+    expect(CSV_HEADERS[CSV_HEADERS.length - 3]).toBe('protocol_version')
+    // The pre-#218 prefix stays byte-stable.
+    expect(CSV_HEADERS.slice(0, 3)).toEqual(['id', 'timestamp', 'session_id'])
+  })
+
+  it('exports the upstream value in its second-to-last cell', () => {
+    const csv = recordsToCsv([makeRecord({ protocol_version: '2026-07-28', upstream: 'github' })])
+    const lines = csv.split('\n')
+    const headers = (lines[0] ?? '').split(',')
+    const cells = (lines[1] ?? '').split(',')
+    expect(headers[headers.length - 2]).toBe('upstream')
+    expect(cells[cells.length - 2]).toBe('github')
+    // protocol_version keeps exporting by name in its (now inner) cell.
+    expect(cells[headers.indexOf('protocol_version')]).toBe('2026-07-28')
+  })
+
+  it('exports an empty second-to-last cell when upstream is null', () => {
+    const csv = recordsToCsv([makeRecord({ upstream: null })])
+    const lines = csv.split('\n')
+    const headers = (lines[0] ?? '').split(',')
+    const cells = (lines[1] ?? '').split(',')
+    expect(headers[headers.length - 2]).toBe('upstream')
+    expect(cells[cells.length - 2]).toBe('')
+  })
+})
+
+describe('config_sha256 column (issue #341)', () => {
+  it('appends config_sha256 as the LAST column so positional consumers hold', () => {
+    expect(CSV_HEADERS[CSV_HEADERS.length - 1]).toBe('config_sha256')
+    expect(CSV_HEADERS[CSV_HEADERS.length - 2]).toBe('upstream')
+    expect(CSV_HEADERS).toHaveLength(31)
+  })
+
+  it('exports the hash in the trailing cell and an empty cell when null', () => {
+    const hash = 'c'.repeat(64)
+    const csv = recordsToCsv([
+      makeRecord({ config_sha256: hash }),
+      makeRecord({ config_sha256: null }),
+    ])
+    const lines = csv.split('\n')
+    const headers = (lines[0] ?? '').split(',')
+    expect(headers[headers.length - 1]).toBe('config_sha256')
+    expect((lines[1] ?? '').split(',').at(-1)).toBe(hash)
+    expect((lines[2] ?? '').split(',').at(-1)).toBe('')
   })
 })

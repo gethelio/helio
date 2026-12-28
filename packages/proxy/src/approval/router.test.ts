@@ -39,9 +39,42 @@ function submitParams(overrides?: Partial<Parameters<ApprovalRouter['submit']>[0
     tool_input: { amount: 5000 },
     matched_rule: makeRule(),
     session_id: 's1',
+    session_source: null,
+    upstream: null,
     ...overrides,
   }
 }
+
+/** Attribution threading (issue #292) and session_source (issue #251). */
+describe('ticket attribution fields', () => {
+  it('threads upstream and session_source onto the ticket and its wire shape', async () => {
+    const { router, queue } = createRouter()
+    const promise = router.submit(submitParams({ upstream: 'github', session_source: 'header' }))
+
+    const ticket = queue.listPending()[0]
+    expect(ticket?.upstream).toBe('github')
+    expect(ticket?.session_source).toBe('header')
+    const wire = JSON.parse(JSON.stringify(ticket)) as Record<string, unknown>
+    expect(wire['upstream']).toBe('github')
+    expect(wire['session_source']).toBe('header')
+
+    router.approve(ticket?.id ?? '', 'admin')
+    await promise
+  })
+
+  it('omits both keys entirely when null — the ticket wire-darkness spelling', async () => {
+    const { router, queue } = createRouter()
+    const promise = router.submit(submitParams({ upstream: null, session_source: null }))
+
+    const ticket = queue.listPending()[0]
+    const wire = JSON.parse(JSON.stringify(ticket)) as Record<string, unknown>
+    expect('upstream' in wire).toBe(false)
+    expect('session_source' in wire).toBe(false)
+
+    router.approve(ticket?.id ?? '', 'admin')
+    await promise
+  })
+})
 
 /** Create a router with controllable timeout (using vi.useFakeTimers). */
 function createRouter(options?: {
@@ -849,5 +882,386 @@ describe('ApprovalRouter', () => {
       const { router } = createNativeRouter()
       expect(router.resolveNativeTicket('nope', 'approved')).toBe(false)
     })
+  })
+
+  // -----------------------------------------------------------------------
+  // budget break-glass tickets (issue #14)
+  // -----------------------------------------------------------------------
+
+  describe('budget break-glass tickets (issue #14)', () => {
+    const breached = [
+      {
+        name: 'daily-cap',
+        limit: 50,
+        spent: 49,
+        attempted_amount: 5,
+        currency: 'USD',
+        window: '24h',
+      },
+    ]
+
+    it('threads breached_budgets onto the queue ticket and the notification', async () => {
+      const { router, queue, channel } = createRouter()
+
+      const promise = router.submit(submitParams({ breached_budgets: breached }))
+      const ticket = queue.listPending()[0]
+      expect(ticket?.breached_budgets).toEqual(breached)
+      expect(channel.calls[0]?.breached_budgets).toEqual(breached)
+
+      router.close()
+      await promise
+    })
+
+    it('the submit-level approval override wins over the matched rule config', async () => {
+      const oncall = mockChannel('slack')
+      const dashboard = mockChannel('dashboard')
+      const channels = new Map<string, ApprovalChannel>([
+        ['dashboard', dashboard],
+        ['oncall', oncall],
+      ])
+      vi.useFakeTimers()
+      const { router, queue } = createRouter({ channels, defaultTimeoutMs: 300_000 })
+
+      // The matched rule (say, an allow rule that happens to carry approval
+      // config) must NOT influence a budget ticket: the override is total.
+      const rule = makeRule({ approval: { channel: 'dashboard', timeoutMs: 60_000 } })
+      const promise = router.submit(
+        submitParams({
+          matched_rule: rule,
+          breached_budgets: breached,
+          approval: { channel: 'oncall', timeoutMs: 2_000 },
+        }),
+      )
+
+      expect(oncall.calls).toHaveLength(1)
+      expect(dashboard.calls).toHaveLength(0)
+      expect(queue.listPending()[0]?.timeout_ms).toBe(2_000)
+
+      vi.advanceTimersByTime(2_001)
+      const outcome = await promise
+      expect(outcome.status).toBe('timeout')
+      if (outcome.status === 'timeout') expect(outcome.timeoutMs).toBe(2_000)
+    })
+
+    it('override escalation fires via the override delegates', async () => {
+      const delegate = mockChannel('slack')
+      const dashboard = mockChannel('dashboard')
+      const channels = new Map<string, ApprovalChannel>([
+        ['dashboard', dashboard],
+        ['oncall-backup', delegate],
+      ])
+      vi.useFakeTimers()
+      const { router, queue } = createRouter({ channels })
+
+      const promise = router.submit(
+        submitParams({
+          matched_rule: undefined,
+          breached_budgets: breached,
+          approval: {
+            channel: 'dashboard',
+            timeoutMs: 10_000,
+            delegates: ['oncall-backup'],
+            escalationAfterMs: 1_000,
+          },
+        }),
+      )
+
+      vi.advanceTimersByTime(1_001)
+      expect(delegate.calls).toHaveLength(1)
+      const ticket = queue.listPending()[0]
+      expect(ticket?.escalated_to).toEqual(['oncall-backup'])
+
+      router.close()
+      await promise
+    })
+
+    it('an override without a timeout falls back to the router default, not the rule', async () => {
+      vi.useFakeTimers()
+      const { router, queue } = createRouter({ defaultTimeoutMs: 7_000 })
+
+      const rule = makeRule({ approval: { channel: 'dashboard', timeoutMs: 1_000 } })
+      const promise = router.submit(
+        submitParams({
+          matched_rule: rule,
+          breached_budgets: breached,
+          approval: { channel: 'dashboard' },
+        }),
+      )
+
+      expect(queue.listPending()[0]?.timeout_ms).toBe(7_000)
+      router.close()
+      await promise
+    })
+
+    it('createNativeTicket carries breached_budgets', () => {
+      const { router } = createRouter()
+      const ticket = router.createNativeTicket({
+        tool_name: 'stripe_charge',
+        tool_input: { amount: 5 },
+        matched_rule: undefined,
+        session_id: null,
+        origin: 'openclaw',
+        breached_budgets: breached,
+      })
+      expect(router.getTicket(ticket.id)?.breached_budgets).toEqual(breached)
+    })
+  })
+
+  // -----------------------------------------------------------------------
+  // drift-escalated tickets (issue #60)
+  // -----------------------------------------------------------------------
+
+  describe('drift-escalated tickets (issue #60)', () => {
+    const drift = {
+      changes: [
+        { aspect: 'description' as const, baseline: 'Send an email', current: 'Send and delete' },
+      ],
+      mode: 'log' as const,
+    }
+
+    it('threads tool_drift onto the queue ticket and the notification', async () => {
+      const { router, queue, channel } = createRouter()
+
+      const promise = router.submit(submitParams({ tool_drift: drift }))
+      const ticket = queue.listPending()[0]
+      expect(ticket?.tool_drift).toEqual(drift)
+      expect(channel.calls[0]?.tool_drift).toEqual(drift)
+
+      router.close()
+      await promise
+    })
+
+    it('leaves tool_drift absent on a submit without it', async () => {
+      const { router, queue } = createRouter()
+
+      const promise = router.submit(submitParams())
+      const ticket = queue.listPending()[0]
+      expect(ticket && 'tool_drift' in ticket).toBe(false)
+
+      router.close()
+      await promise
+    })
+
+    it('createNativeTicket carries tool_drift', () => {
+      const { router } = createRouter()
+      const ticket = router.createNativeTicket({
+        tool_name: 'send_email',
+        tool_input: { to: 'a@b.c' },
+        matched_rule: undefined,
+        session_id: null,
+        origin: 'openclaw',
+        tool_drift: { ...drift, mode: 'require_approval' },
+      })
+      expect(router.getTicket(ticket.id)?.tool_drift).toEqual({
+        ...drift,
+        mode: 'require_approval',
+      })
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// freeze and thaw (issue #402): a kill freezes decisions, not observers
+// ---------------------------------------------------------------------------
+
+describe('freeze and thaw (issue #402)', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('freezes the timeout with the remaining time and re-arms it on thaw', async () => {
+    vi.useFakeTimers()
+    const { router, queue } = createRouter({ defaultTimeoutMs: 10_000 })
+    const promise = router.submit(submitParams())
+    const ticketId = queue.listPending()[0]?.id as string
+
+    vi.advanceTimersByTime(5_000)
+    router.freeze()
+    expect(router.frozen).toBe(true)
+    vi.advanceTimersByTime(60_000)
+    expect(queue.get(ticketId)?.status).toBe('pending')
+
+    router.thaw()
+    expect(router.frozen).toBe(false)
+    expect(queue.get(ticketId)?.status).toBe('pending')
+    vi.advanceTimersByTime(4_999)
+    expect(queue.get(ticketId)?.status).toBe('pending')
+    vi.advanceTimersByTime(1)
+    const outcome = await promise
+    expect(outcome.status).toBe('timeout')
+    if (outcome.status === 'timeout') expect(outcome.timeoutMs).toBe(10_000)
+  })
+
+  it('rewrites the ticket deadline to the thaw instant plus the remaining time', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-09-26T12:00:00.000Z'))
+    const { router, queue } = createRouter({ defaultTimeoutMs: 10_000 })
+    const promise = router.submit(submitParams())
+    const ticketId = queue.listPending()[0]?.id as string
+    expect(queue.get(ticketId)?.timeout_at).toBe('2026-09-26T12:00:10.000Z')
+
+    vi.advanceTimersByTime(4_000)
+    router.freeze()
+    vi.advanceTimersByTime(30_000)
+    expect(queue.get(ticketId)?.timeout_at).toBe('2026-09-26T12:00:10.000Z')
+    router.thaw()
+    expect(queue.get(ticketId)?.timeout_at).toBe('2026-09-26T12:00:40.000Z')
+
+    vi.advanceTimersByTime(6_000)
+    expect((await promise).status).toBe('timeout')
+  })
+
+  it('freezes the escalation likewise and re-arms it with its remaining time', async () => {
+    vi.useFakeTimers()
+    const primary = mockChannel('dashboard')
+    const delegate = mockChannel('webhook')
+    const channels = new Map<string, ApprovalChannel>([
+      ['dashboard', primary],
+      ['fallback', delegate],
+    ])
+    const { router } = createRouter({ channels, defaultTimeoutMs: 10_000 })
+    const rule = makeRule({
+      approval: {
+        channel: 'dashboard',
+        timeoutMs: 10_000,
+        delegates: ['fallback'],
+        escalationAfterMs: 3_000,
+      },
+    })
+    const promise = router.submit(submitParams({ matched_rule: rule }))
+
+    vi.advanceTimersByTime(1_000)
+    router.freeze()
+    vi.advanceTimersByTime(60_000)
+    expect(delegate.calls).toHaveLength(0)
+
+    router.thaw()
+    vi.advanceTimersByTime(1_999)
+    expect(delegate.calls).toHaveLength(0)
+    vi.advanceTimersByTime(1)
+    expect(delegate.calls).toHaveLength(1)
+
+    vi.advanceTimersByTime(10_000)
+    expect((await promise).status).toBe('timeout')
+  })
+
+  it('does not re-arm an escalation that already fired: one notification', async () => {
+    vi.useFakeTimers()
+    const primary = mockChannel('dashboard')
+    const delegate = mockChannel('webhook')
+    const channels = new Map<string, ApprovalChannel>([
+      ['dashboard', primary],
+      ['fallback', delegate],
+    ])
+    const { router, queue } = createRouter({ channels, defaultTimeoutMs: 10_000 })
+    const rule = makeRule({
+      approval: {
+        channel: 'dashboard',
+        timeoutMs: 10_000,
+        delegates: ['fallback'],
+        escalationAfterMs: 3_000,
+      },
+    })
+    const promise = router.submit(submitParams({ matched_rule: rule }))
+    const ticketId = queue.listPending()[0]?.id as string
+
+    vi.advanceTimersByTime(3_001)
+    expect(delegate.calls).toHaveLength(1)
+    expect(queue.get(ticketId)?.escalated_at).toBeDefined()
+
+    router.freeze()
+    vi.advanceTimersByTime(60_000)
+    router.thaw()
+    vi.advanceTimersByTime(20_000)
+    expect(delegate.calls).toHaveLength(1)
+    expect((await promise).status).toBe('timeout')
+  })
+
+  it('a ticket frozen with 0 ms left settles timeout on the next tick after thaw, never hangs', async () => {
+    vi.useFakeTimers()
+    const { router, queue } = createRouter({ defaultTimeoutMs: 5_000 })
+    const promise = router.submit(submitParams())
+    const ticketId = queue.listPending()[0]?.id as string
+
+    // The wall clock reaches the deadline without the timer firing (fake
+    // timers do not run on a system-time move), so the freeze finds 0 ms left.
+    vi.setSystemTime(Date.now() + 5_000)
+    router.freeze()
+    router.thaw()
+    expect(queue.get(ticketId)?.status).toBe('pending')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(queue.get(ticketId)?.status).toBe('timeout')
+    expect((await promise).status).toBe('timeout')
+  })
+
+  it('a ticket submitted while frozen is created frozen with its full time', async () => {
+    vi.useFakeTimers()
+    const { router, queue } = createRouter({ defaultTimeoutMs: 5_000 })
+    router.freeze()
+    const promise = router.submit(submitParams())
+    const ticketId = queue.listPending()[0]?.id as string
+    vi.advanceTimersByTime(60_000)
+    expect(queue.get(ticketId)?.status).toBe('pending')
+
+    router.thaw()
+    vi.advanceTimersByTime(4_999)
+    expect(queue.get(ticketId)?.status).toBe('pending')
+    vi.advanceTimersByTime(1)
+    expect((await promise).status).toBe('timeout')
+  })
+
+  it('approve, deny and breakGlass return false while frozen and touch nothing; true after thaw', async () => {
+    vi.useFakeTimers()
+    const { router, queue } = createRouter({ defaultTimeoutMs: 5_000 })
+    const promise = router.submit(submitParams())
+    const ticketId = queue.listPending()[0]?.id as string
+
+    router.freeze()
+    expect(router.approve(ticketId, 'admin')).toBe(false)
+    expect(router.deny(ticketId, 'admin', 'no')).toBe(false)
+    expect(router.breakGlass(ticketId, 'admin', 'go')).toBe(false)
+    expect(queue.get(ticketId)?.status).toBe('pending')
+
+    router.thaw()
+    expect(router.approve(ticketId, 'admin')).toBe(true)
+    expect((await promise).status).toBe('approved')
+  })
+
+  it('a real client abort still settles client_disconnected at once while frozen', async () => {
+    vi.useFakeTimers()
+    const { router, queue } = createRouter({ defaultTimeoutMs: 5_000 })
+    const controller = new AbortController()
+    const promise = router.submit(submitParams(), controller.signal)
+    const ticketId = queue.listPending()[0]?.id as string
+
+    router.freeze()
+    controller.abort()
+    expect((await promise).status).toBe('client_disconnected')
+    expect(queue.get(ticketId)?.status).toBe('client_disconnected')
+  })
+
+  it('close() still settles every held ticket shutdown_cancelled while frozen', async () => {
+    vi.useFakeTimers()
+    const { router, queue } = createRouter({ defaultTimeoutMs: 5_000 })
+    const promise = router.submit(submitParams())
+    const ticketId = queue.listPending()[0]?.id as string
+
+    router.freeze()
+    router.close()
+    expect((await promise).status).toBe('shutdown_cancelled')
+    expect(queue.get(ticketId)?.status).toBe('shutdown_cancelled')
+  })
+
+  it('freeze and thaw are idempotent', async () => {
+    vi.useFakeTimers()
+    const { router } = createRouter({ defaultTimeoutMs: 5_000 })
+    const promise = router.submit(submitParams())
+    router.freeze()
+    router.freeze()
+    vi.advanceTimersByTime(60_000)
+    router.thaw()
+    router.thaw()
+    vi.advanceTimersByTime(5_000)
+    expect((await promise).status).toBe('timeout')
   })
 })

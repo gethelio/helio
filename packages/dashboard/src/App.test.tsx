@@ -49,6 +49,7 @@ vi.mock('./pages/FeedPage', () => ({ FeedPage: () => <div>Mock Feed Page</div> }
 vi.mock('./pages/ApprovalsPage', () => ({ ApprovalsPage: () => <div>Mock Approvals Page</div> }))
 vi.mock('./pages/AuditPage', () => ({ AuditPage: () => <div>Mock Audit Page</div> }))
 vi.mock('./pages/LimitsPage', () => ({ LimitsPage: () => <div>Mock Limits Page</div> }))
+vi.mock('./pages/BudgetsPage', () => ({ BudgetsPage: () => <div>Mock Budgets Page</div> }))
 vi.mock('./pages/AnalyticsPage', () => ({ AnalyticsPage: () => <div>Mock Analytics Page</div> }))
 
 describe('App auth gate', () => {
@@ -69,6 +70,13 @@ describe('App auth gate', () => {
     render(<App />)
     expect(await screen.findByText('Dashboard Locked')).toBeTruthy()
     expect(screen.getByLabelText('Dashboard secret')).toBeTruthy()
+  })
+
+  it('tells the operator to enter the secret itself, not a stored digest', async () => {
+    mockFetchAuthSession.mockResolvedValue({ auth_required: true, authenticated: false })
+    render(<App />)
+    await screen.findByText('Dashboard Locked')
+    expect(screen.getByText(/enter the secret behind it, not the config value/i)).toBeTruthy()
   })
 
   it('unlocks and renders dashboard routes after successful login', async () => {
@@ -92,6 +100,22 @@ describe('App auth gate', () => {
 
     expect(await screen.findByText('Mock Feed Page')).toBeTruthy()
     expect(mockSetCsrfToken).toHaveBeenCalledWith('csrf-token')
+  })
+
+  it('renders the budgets route for an authenticated session', async () => {
+    mockFetchAuthSession.mockResolvedValue({
+      auth_required: false,
+      authenticated: true,
+    })
+
+    window.history.pushState({}, '', '/budgets')
+    try {
+      render(<App />)
+      expect(await screen.findByText('Mock Budgets Page')).toBeTruthy()
+      expect(screen.getByText('Mock Layout')).toBeTruthy()
+    } finally {
+      window.history.pushState({}, '', '/')
+    }
   })
 
   it('locks the app when unauthorized handler fires', async () => {

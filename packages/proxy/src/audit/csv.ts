@@ -30,6 +30,15 @@ export const CSV_HEADERS = [
   'created_at',
   'environment',
   'matched_rule_index',
+  'record_kind',
+  'origin',
+  'metadata',
+  // Appended LAST (issues #218, #219, #292, #341): positional consumers of
+  // the existing columns keep working — new columns always go at the end.
+  'session_source',
+  'protocol_version',
+  'upstream',
+  'config_sha256',
 ] as const
 
 /**
@@ -60,8 +69,11 @@ export function csvEscape(value: string): string {
   return out
 }
 
+/** The header line of a CSV export. */
+export const CSV_HEADER_LINE = CSV_HEADERS.join(',')
+
 /** Convert a single audit record to a CSV row string. */
-function recordToRow(record: AuditRecord): string {
+export function recordToRow(record: AuditRecord): string {
   return CSV_HEADERS.map((h) => {
     const val: unknown = record[h]
     if (val === null || val === undefined) return ''
@@ -75,7 +87,7 @@ function recordToRow(record: AuditRecord): string {
 
 /** Convert an array of audit records to a complete CSV string (header + rows). */
 export function recordsToCsv(records: readonly AuditRecord[]): string {
-  const lines = [CSV_HEADERS.join(',')]
+  const lines = [CSV_HEADER_LINE]
   for (const r of records) {
     lines.push(recordToRow(r))
   }

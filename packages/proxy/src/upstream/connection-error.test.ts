@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { describeUnreachableUpstream } from './connection-error.js'
+import { describeUnreachableUpstream, extractErrorCode } from './connection-error.js'
 
 const URL = 'http://localhost:8080/mcp'
 
@@ -20,8 +20,25 @@ describe('describeUnreachableUpstream', () => {
     expect(result?.message).toContain('upstream.url')
   })
 
+  it('pins the full ECONNREFUSED message, naming both config forms (issue #320)', () => {
+    const result = describeUnreachableUpstream(fetchFailed('ECONNREFUSED'), URL)
+    expect(result?.message).toBe(
+      `Upstream MCP server at ${URL} is unreachable (ECONNREFUSED) — is it running? ` +
+        'Helio proxies an existing MCP server: set upstream.url (or upstreams[].url) in ' +
+        'helio.yaml to a reachable server, or start the server it points at. ' +
+        'See https://github.com/gethelio/helio/blob/main/docs/getting-started.md',
+    )
+  })
+
+  it('carries the original error as its cause, so the code stays reachable (issue #299)', () => {
+    const original = fetchFailed('ECONNREFUSED')
+    const result = describeUnreachableUpstream(original, URL)
+    expect(result?.cause).toBe(original)
+    expect(extractErrorCode(result)).toBe('ECONNREFUSED')
+  })
+
   it.each(['ENOTFOUND', 'EAI_AGAIN', 'ECONNRESET', 'EHOSTUNREACH', 'ETIMEDOUT'])(
-    'recognises %s as unreachable',
+    'recognizes %s as unreachable',
     (code) => {
       expect(describeUnreachableUpstream(fetchFailed(code), URL)).toBeInstanceOf(Error)
     },
@@ -42,5 +59,15 @@ describe('describeUnreachableUpstream', () => {
 
   it('returns null for a non-error value', () => {
     expect(describeUnreachableUpstream('boom', URL)).toBeNull()
+  })
+})
+
+describe('extractErrorCode', () => {
+  it('returns the first string code on the error or its cause chain', () => {
+    expect(extractErrorCode(Object.assign(new Error('x'), { code: 'ENOENT' }))).toBe('ENOENT')
+    expect(extractErrorCode(fetchFailed('ECONNRESET'))).toBe('ECONNRESET')
+    expect(extractErrorCode(new Error('plain'))).toBeUndefined()
+    expect(extractErrorCode(Object.assign(new Error('x'), { code: 7 }))).toBeUndefined()
+    expect(extractErrorCode(undefined)).toBeUndefined()
   })
 })

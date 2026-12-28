@@ -1,5 +1,10 @@
 import { INTERNAL_ERROR } from '../mcp/types.js'
 import type { JsonRpcResponse, McpResponse } from '../mcp/types.js'
+import {
+  DISCARDED_MESSAGE,
+  ResponseDiscardedError,
+  discardedResponseData,
+} from '../upstream/discarded-response.js'
 
 /**
  * Input for normalizing an upstream forwarding outcome into a JSON-RPC response.
@@ -86,6 +91,18 @@ function makeWrappedError(
 export function normalizeUpstreamOutcome(
   args: NormalizeUpstreamOutcomeArgs,
 ): NormalizeUpstreamOutcomeResult {
+  if (args.forwardingError instanceof ResponseDiscardedError) {
+    return {
+      httpStatus: 200,
+      wrapped: true,
+      body: makeWrappedError(
+        args.requestId,
+        DISCARDED_MESSAGE,
+        discardedResponseData(args.forwardingError),
+      ),
+    }
+  }
+
   if (args.forwardingError) {
     return {
       httpStatus: 200,
