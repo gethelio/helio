@@ -9,6 +9,8 @@ const DURATION_REGEX = /^\d+[smhd]$/
 /** Zod schema for duration strings (e.g. "300s", "5m", "1h", "90d"). */
 export const durationSchema = z.string().regex(DURATION_REGEX, {
   message: 'Duration must be a number followed by s, m, h, or d (e.g. "300s", "1h", "90d")',
+  // Later checks pass the value to parseDuration, which throws on a malformed one.
+  abort: true,
 })
 
 const DURATION_MULTIPLIERS: Record<string, number> = {
@@ -32,6 +34,51 @@ export function parseDuration(duration: string): number {
   }
   return value * multiplier
 }
+
+/** Longest delay a Node timer can hold, in milliseconds. A longer one fires after 1 ms. */
+export const MAX_TIMER_MS = 2 ** 31 - 1
+
+/** A duration that becomes the delay of a timer, as opposed to one compared with a clock. */
+const timerDurationSchema = durationSchema.refine((value) => parseDuration(value) <= MAX_TIMER_MS, {
+  message: 'Duration must be at most 596h (about 24.8 days)',
+})
+
+// ---------------------------------------------------------------------------
+// Byte sizes, e.g. "512kb", "4mb"
+// ---------------------------------------------------------------------------
+
+const BYTE_SIZE_REGEX = /^(\d+)(kb|mb)$/
+
+function byteSizeOf(value: string): number | undefined {
+  const match = BYTE_SIZE_REGEX.exec(value)
+  if (!match) return undefined
+  return Number(match[1]) * (match[2] === 'kb' ? 1_024 : 1_024 * 1_024)
+}
+
+/** Convert a validated size string (e.g. "512kb", "4mb") to bytes. */
+export function parseByteSize(size: string): number {
+  const bytes = byteSizeOf(size)
+  if (bytes === undefined) throw new Error(`Invalid size string: "${size}"`)
+  return bytes
+}
+
+const MIN_MESSAGE_BYTES = 64 * 1_024
+const MAX_MESSAGE_BYTES = 64 * 1_024 * 1_024
+
+// The limit on one message in either direction. One check for both the grammar
+// and the range, so a bad value is always exactly one issue at its path and
+// never an exception out of validation.
+const messageSizeSchema = z.string().superRefine((value, ctx) => {
+  const bytes = byteSizeOf(value)
+  if (bytes === undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      message: 'Size must be a whole number followed by kb or mb (e.g. "512kb", "4mb")',
+    })
+  } else if (bytes < MIN_MESSAGE_BYTES || bytes > MAX_MESSAGE_BYTES) {
+    ctx.addIssue({ code: 'custom', message: 'Size must be between 64kb and 64mb' })
+  }
+})
 
 // ---------------------------------------------------------------------------
 // Upstream
@@ -79,12 +126,33 @@ const upstreamObjectSchema = z
     protocol_version: protocolVersionSchema.default('auto'),
     command: z.string().optional(),
     args: z.array(z.string()).optional(),
-    connect_timeout: durationSchema.default('10s'),
-    request_timeout: durationSchema.default('30s'),
+    connect_timeout: timerDurationSchema.default('10s'),
+    request_timeout: timerDurationSchema.default('30s'),
+    /**
+     * Largest answer accepted from this upstream, after decompression. It also
+     * sets how many answer bytes Helio holds at once (see
+     * `upstream/response-budget.ts`), so raising it raises the heap Helio needs.
+     */
+    max_response: messageSizeSchema.default('8mb'),
     forward_headers: z.array(z.string().min(1)).default([]),
     headers: z.record(z.string(), z.string()).default({}),
+    env: z.record(z.string(), z.string()).optional(),
   })
   .strict()
+
+/**
+ * Options for a check that reads several fields of an object, or several
+ * entries of a list: run it only when every key below it is known. Since zod
+ * 4.5 an unrecognized key no longer stops later checks, so without this a
+ * typo such as `api_secrett` is reported twice: once as the unknown key, and
+ * once as the missing `api_secret` the operator believes is set. The config
+ * is refused either way. `when` replaces zod's own condition, that no earlier
+ * issue is an aborting one, so the first half restates it.
+ */
+const AFTER_CLEAN_KEYS = {
+  when: ({ issues }: z.core.ParsePayload): boolean =>
+    issues.every((issue) => issue.continue === true && issue.code !== 'unrecognized_keys'),
+}
 
 // Shared by the singular `upstream:` schema and every named `upstreams:` entry
 // (issue #293). Messages, paths, and check order are pinned by tests —
@@ -106,6 +174,17 @@ function upstreamEntryChecks(
       code: 'custom',
       path: ['url'],
       message: `"url" is required when transport is "${data.transport}"`,
+    })
+  }
+
+  // `env` is spawned into the stdio child; the HTTP transports have no child,
+  // and silently ignoring it would make an adopted entry's preservation claim
+  // false (issue #398), so it is refused rather than warned about.
+  if (data.transport !== 'stdio' && data.env !== undefined) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['env'],
+      message: '"env" applies only when transport is "stdio"',
     })
   }
 
@@ -147,7 +226,15 @@ function upstreamEntryChecks(
   }
 }
 
-const upstreamSchema = upstreamObjectSchema.superRefine(upstreamEntryChecks)
+/**
+ * The singular `upstream:` entry schema. Exported for `helio scan`, whose bare
+ * `--upstream <url>` target takes the entry defaults and checks without going
+ * through the root schema (issue #299).
+ */
+export const upstreamSchema = upstreamObjectSchema.superRefine(
+  upstreamEntryChecks,
+  AFTER_CLEAN_KEYS,
+)
 
 /**
  * Upstream entry names embed in mount paths, limiter keys
@@ -171,7 +258,7 @@ export const upstreamNameSchema = z
 export const namedUpstreamEntrySchema = z
   .object({ name: upstreamNameSchema, ...upstreamObjectSchema.shape })
   .strict()
-  .superRefine(upstreamEntryChecks)
+  .superRefine(upstreamEntryChecks, AFTER_CLEAN_KEYS)
 
 /** The named `upstreams:` list — non-empty, with unique entry names (issue #293). */
 export const upstreamsListSchema = z
@@ -195,7 +282,7 @@ export const upstreamsListSchema = z
       }
       seen.add(entry.name)
     }
-  })
+  }, AFTER_CLEAN_KEYS)
 
 // ---------------------------------------------------------------------------
 // Listen
@@ -215,6 +302,12 @@ const listenSchema = z
      * embedding host injects an Origin the operator needs to name.
      */
     allowed_origins: z.array(z.string().min(1)).default([]),
+    /**
+     * Largest request body accepted on the MCP doors. It also sets how many
+     * body bytes the main port holds at once (see `transport/body-gate.ts`),
+     * so raising it raises the heap Helio needs.
+     */
+    max_body: messageSizeSchema.default('4mb'),
   })
   .strict()
   .superRefine((data, ctx) => {
@@ -270,13 +363,14 @@ const listenSchema = z
         })
       }
     }
-  })
+  }, AFTER_CLEAN_KEYS)
 
 function isLoopbackHost(host: string): boolean {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1'
 }
 
-function hasDashboardApiSecret(secret: string | undefined): boolean {
+/** Whether `dashboard.api_secret` is set: the half of the approval gate `allow_open_mode` never waives. */
+export function hasDashboardApiSecret(secret: string | undefined): boolean {
   return typeof secret === 'string' && secret.length > 0
 }
 
@@ -291,7 +385,7 @@ const dashboardSchema = z
     host: z.string().default('127.0.0.1'),
     api_secret: z.string().optional(),
     allow_open_mode: z.boolean().default(false),
-    sse_heartbeat_interval: durationSchema.default('30s'),
+    sse_heartbeat_interval: timerDurationSchema.default('30s'),
   })
   .strict()
 
@@ -381,7 +475,7 @@ const sessionSchema = z
       }
       seen.add(entry.name)
     }
-  })
+  }, AFTER_CLEAN_KEYS)
 
 // ---------------------------------------------------------------------------
 // Policy rule — match conditions
@@ -400,6 +494,7 @@ const inputConditionSchema = z
   })
   .strict()
   .refine((obj) => Object.values(obj).some((v) => v !== undefined), {
+    ...AFTER_CLEAN_KEYS,
     message: 'At least one condition operator is required',
   })
 
@@ -427,6 +522,7 @@ const metadataConditionSchema = z.union([
     })
     .strict()
     .refine((obj) => Object.keys(obj).length > 0, {
+      ...AFTER_CLEAN_KEYS,
       message: 'At least one metadata condition operator is required',
     }),
 ])
@@ -464,8 +560,9 @@ const policyActionSchema = z.enum([
 const ruleApprovalSchema = z
   .object({
     channel: z.string().min(1),
-    timeout: durationSchema.optional(),
+    timeout: timerDurationSchema.optional(),
     delegates: z.array(z.string().min(1)).optional(),
+    /** Not limited to a timer's range: it is armed only when shorter than the timeout. */
     escalation_after: durationSchema.optional(),
   })
   .strict()
@@ -502,7 +599,8 @@ const feedbackSchema = z
   })
   .strict()
 
-const policyRuleSchema = z
+/** One `policies.rules` entry; exported so a generated rule can be validated on its own (issue #522). */
+export const policyRuleSchema = z
   .object({
     name: z.string().optional(),
     match: matchSchema,
@@ -559,7 +657,7 @@ const installSchema = z
 const toolRevalidationSchema = z
   .object({
     enabled: z.boolean().default(true),
-    interval: durationSchema.default('5m'),
+    interval: timerDurationSchema.default('5m'),
     // Default: `interval`, applied at compile time (undefined here means
     // "same as interval" — see PoliciesConfig compilation).
     max_advertised_ttl: durationSchema.optional(),
@@ -573,7 +671,7 @@ const toolRevalidationSchema = z
         message: 'tool_revalidation.interval must be at least 10s',
       })
     }
-  })
+  }, AFTER_CLEAN_KEYS)
 
 // ---------------------------------------------------------------------------
 // Policies
@@ -591,8 +689,9 @@ const policiesSchema = z
      * How to treat calls to a tool whose definition (annotations, schemas,
      * description) has drifted from the baseline Helio captured on first
      * sight.
-     * - "block": deny the call until the proxy is restarted (re-baselines)
-     *   or the upstream reverts. Conservative default when omitted.
+     * - "block": deny the call until an operator accepts the change
+     *   (helio baseline accept) or the upstream reverts. Conservative
+     *   default when omitted.
      * - "require_approval": escalate the call through the approval channel.
      * - "log": audit the drift; rules evaluate against both baseline and
      *   current annotations and the stricter decision wins.
@@ -600,6 +699,15 @@ const policiesSchema = z
      * don't need the field; undefined is treated as "block".
      */
     on_tool_drift: z.enum(['block', 'require_approval', 'log']).optional(),
+    /**
+     * Whether tool definition baselines persist in the audit database across
+     * restarts (issue #60). Defaults to `true` when omitted; the CLI treats
+     * `undefined` as `true`. `false` keeps baselines in memory only, so a
+     * restart re-baselines every tool as before. Startup-bound like
+     * `hot_reload`: it decides whether the store exists and a restore runs,
+     * so a change needs a restart (see the reload boundary).
+     */
+    persist_baselines: z.boolean().optional(),
     /**
      * Proxy-scheduled `tools/list` revalidation and `ttlMs` clamping (issue
      * #221). Optional; absent ⇒ compiled defaults (enabled: true, interval:
@@ -682,7 +790,10 @@ const budgetSchema = z
     limit: z.number().positive(),
     currency: z.string().min(1),
     /** A sliding duration ("1h", "7d") or "session" (a depleting pot per session key). */
-    window: z.union([durationSchema, z.literal('session')]),
+    window: z.union([durationSchema, z.literal('session')], {
+      message:
+        'Window must be "session" or a number followed by s, m, h, or d (e.g. "300s", "1h", "90d")',
+    }),
     key: z.enum(['global', 'session', 'sender_id']).default('global'),
     /**
      * What a breach does: `deny` blocks the call outright; `require_approval`
@@ -732,7 +843,7 @@ const budgetSchema = z
           'entries on their own; remove idle_ttl.',
       })
     }
-  })
+  }, AFTER_CLEAN_KEYS)
 
 // ---------------------------------------------------------------------------
 // Approval channels (discriminated union)
@@ -776,7 +887,7 @@ const approvalChannelSchema = z.discriminatedUnion('type', [
 
 const approvalSchema = z
   .object({
-    timeout: durationSchema.default('300s'),
+    timeout: timerDurationSchema.default('300s'),
     default_on_timeout: z.enum(['deny', 'allow']).default('deny'),
     channels: z.array(approvalChannelSchema).default([]),
   })
@@ -789,7 +900,12 @@ const approvalSchema = z
 const auditSchema = z
   .object({
     storage: z.enum(['sqlite']).default('sqlite'),
-    path: z.string().default('./helio-audit.db'),
+    // Trim first: better-sqlite3 trims the filename it opens, so the value
+    // Helio prints and preflights must be the value SQLite uses, and a
+    // whitespace-only path would otherwise open a temporary database and
+    // record nothing (issue #406). The order matters: min(1) runs on the
+    // trimmed value.
+    path: z.string().trim().min(1).default('./helio-audit.db'),
     retention: durationSchema.default('90d'),
     include_responses: z.boolean().default(true),
   })
@@ -901,8 +1017,9 @@ function rootConfigChecks(cfg: RootConfigSections, ctx: z.core.$RefinementCtx): 
           'dashboard.api_secret is required when any rule uses require_approval, any budget ' +
           'uses on_exceed: require_approval, or policies.flag_destructive or ' +
           'policies.on_tool_drift is "require_approval". ' +
-          'Generate one with: `openssl rand -hex 32` and set it under ' +
-          '`dashboard.api_secret` in your helio.yaml. (See docs/approvals.md.)',
+          'Run `helio secret` and set the printed digest under `dashboard.api_secret` in ' +
+          'your helio.yaml (a plaintext value is accepted but warned about at startup). ' +
+          '(See docs/approvals.md.)',
       })
     }
   }
@@ -913,8 +1030,8 @@ function rootConfigChecks(cfg: RootConfigSections, ctx: z.core.$RefinementCtx): 
       path: ['dashboard', 'api_secret'],
       message:
         'dashboard.api_secret is required when dashboard.enabled is true unless ' +
-        'dashboard.allow_open_mode is explicitly set to true. Generate one with ' +
-        '`openssl rand -hex 32` and set it under dashboard.api_secret in helio.yaml.',
+        'dashboard.allow_open_mode is explicitly set to true. Run `helio secret` and set ' +
+        'the printed digest under dashboard.api_secret in helio.yaml.',
     })
   }
 
@@ -1426,11 +1543,11 @@ function upstreamVocabularyChecks(
 const singularConfigSchema = singularConfigBase.superRefine((cfg, ctx) => {
   rootConfigChecks(cfg, ctx)
   upstreamVocabularyChecks(cfg, ctx, null)
-})
+}, AFTER_CLEAN_KEYS)
 const namedConfigSchema = namedConfigBase.superRefine((cfg, ctx) => {
   rootConfigChecks(cfg, ctx)
   upstreamVocabularyChecks(cfg, ctx, new Set(cfg.upstreams.map((entry) => entry.name)))
-})
+}, AFTER_CLEAN_KEYS)
 
 /** A fully validated and defaulted singular-mode (`upstream:`) configuration. */
 export type SingularHelioConfig = z.output<typeof singularConfigSchema>
@@ -1550,3 +1667,9 @@ export type BudgetConfig = z.infer<typeof budgetSchema>
 
 /** The `budgets` section of the config. */
 export type BudgetsConfig = readonly BudgetConfig[]
+
+/** The largest `max_response` of any configured upstream, in bytes. */
+export function largestMaxResponse(config: HelioConfig): number {
+  const upstreams = isNamedConfig(config) ? config.upstreams : [config.upstream]
+  return Math.max(...upstreams.map((upstream) => parseByteSize(upstream.max_response)))
+}

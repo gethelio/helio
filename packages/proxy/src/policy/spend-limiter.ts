@@ -11,11 +11,19 @@
 // ---------------------------------------------------------------------------
 
 import { parseRuleIndex } from './bucket-key.js'
+import { KeyCapacity } from '../util/key-capacity.js'
 
 /** Options for constructing a SpendLimiter. */
 export interface SpendLimiterOptions {
   /** Clock function for testable time. Defaults to `Date.now`. */
   readonly now?: () => number
+  /**
+   * Most keys tracked at once. Past it a call that needs a new key is refused
+   * and nothing is evicted. Default: 10,000 per 512 MiB of heap.
+   */
+  readonly maxKeys?: number
+  /** Operator log for refusals at that bound. Defaults to stderr. */
+  readonly log?: (line: string) => void
   /** Interval (ms) between cleanup sweeps. 0 disables cleanup. Default: 60000. */
   readonly cleanupIntervalMs?: number
   /** Optional callback when utilization exceeds the warning threshold. */
@@ -50,9 +58,10 @@ export interface SpendLimitResult {
   readonly resetAtMs: number
   /**
    * Set when the call was rejected for a reason other than "would exceed limit".
-   * `'invalid_amount'` indicates the amount was negative, NaN, or non-finite.
+   * `'invalid_amount'` indicates the amount was negative, NaN, or non-finite;
+   * `'capacity'` that no further key can be tracked.
    */
-  readonly reason?: 'invalid_amount'
+  readonly reason?: 'invalid_amount' | 'capacity'
 }
 
 /**
@@ -91,6 +100,7 @@ export class SpendLimiter {
   private readonly now: () => number
   private readonly onWarning: ((state: SpendLimitKeyState) => void) | undefined
   private readonly warningThreshold: number
+  private readonly capacity: KeyCapacity
   private timer: ReturnType<typeof setInterval> | null = null
   private closed = false
 
@@ -98,6 +108,16 @@ export class SpendLimiter {
     this.now = options.now ?? Date.now
     this.onWarning = options.onWarning
     this.warningThreshold = options.warningThreshold ?? 0.8
+    this.capacity = new KeyCapacity({
+      label: 'spend limits',
+      ...(options.maxKeys !== undefined && { maxKeys: options.maxKeys }),
+      ...(options.log && { log: options.log }),
+      now: this.now,
+      size: () => this.buckets.size,
+      sweep: () => {
+        this.cleanup()
+      },
+    })
 
     const intervalMs = options.cleanupIntervalMs ?? 60_000
     if (intervalMs > 0) {
@@ -118,6 +138,7 @@ export class SpendLimiter {
    * Evicts expired entries, sums remaining amounts, then checks:
    * - Under limit (currentSpend + amount <= limit): records and returns `allowed: true`
    * - Would exceed: does NOT record (rejected spends don't consume budget)
+   * - A new key while the table is full: refused with `reason: 'capacity'`
    */
   check(params: SpendLimitCheckParams): SpendLimitResult {
     const { key, amount, limit, windowMs } = params
@@ -146,6 +167,7 @@ export class SpendLimiter {
 
     let bucket = this.buckets.get(key)
     if (!bucket) {
+      if (this.capacity.isFull()) return atCapacity(params, now)
       bucket = { entries: [], limit, currency: '', windowMs }
       this.buckets.set(key, bucket)
     }
@@ -202,7 +224,7 @@ export class SpendLimiter {
    *
    * Unlike check(), this always appends the amount — even when it pushes the
    * window past the limit — because the spend it represents has already been
-   * incurred. The sideband peeks at /evaluate and commits here at /audit once
+   * incurred; a new key is tracked even when the table is full. The sideband peeks at /evaluate and commits here at /audit once
    * the external call ran (issue #12, D3).
    *
    * Throws on a negative or non-finite amount: such amounts are rejected at
@@ -289,6 +311,7 @@ export class SpendLimiter {
     }
 
     if (!bucket) {
+      if (this.capacity.isFull()) return atCapacity(params, now)
       // No bucket exists — would be allowed (first spend)
       const wouldExceed = amount > limit
       return {
@@ -476,5 +499,17 @@ export class SpendLimiter {
       this.timer = null
     }
     this.buckets.clear()
+  }
+}
+
+function atCapacity(params: SpendLimitCheckParams, now: number): SpendLimitResult {
+  const { limit, windowMs } = params
+  return {
+    allowed: false,
+    currentSpend: 0,
+    limit,
+    windowMs,
+    resetAtMs: now + windowMs,
+    reason: 'capacity',
   }
 }

@@ -112,10 +112,13 @@ describe('AuditFilterBar', () => {
 
   it('shows custom date inputs when Custom is clicked', () => {
     render(<AuditFilterBar {...defaultProps()} />)
+    expect(screen.queryByText('entered in your local time; rows show UTC')).toBeNull()
     fireEvent.click(screen.getByText('Custom'))
     const dateInputs = screen.getAllByDisplayValue('')
     // At minimum the two datetime-local inputs are present
     expect(dateInputs.length).toBeGreaterThanOrEqual(2)
+    // The inputs are the browser's local control; the hint beside them says so.
+    expect(screen.getByText('entered in your local time; rows show UTC')).toBeTruthy()
   })
 
   it('renders export button and dropdown', () => {
@@ -275,6 +278,12 @@ describe('AuditFilterBar', () => {
     expect(setFilter).toHaveBeenCalledWith('reason', 'header_mismatch')
   })
 
+  it('exposes a Tool Name Too Long block-reason option', () => {
+    renderBar()
+    const option = screen.getByRole('option', { name: 'Tool Name Too Long' })
+    expect(option.getAttribute('value')).toBe('tool_name_too_long')
+  })
+
   it('renders an origin free-text input and a record-kind select, calling setFilter (#16)', () => {
     const setFilter = vi.fn()
     renderBar({ setFilter })
@@ -282,6 +291,28 @@ describe('AuditFilterBar', () => {
     expect(setFilter).toHaveBeenCalledWith('origin', 'some_future_adapter')
     fireEvent.change(screen.getByLabelText('Record Kind'), { target: { value: 'install_scan' } })
     expect(setFilter).toHaveBeenCalledWith('record_kind', 'install_scan')
+    fireEvent.change(screen.getByLabelText('Record Kind'), { target: { value: 'policy_reload' } })
+    expect(setFilter).toHaveBeenCalledWith('record_kind', 'policy_reload')
+  })
+
+  it('exposes a Kill Switch record-kind option and applies its filter value (#402)', () => {
+    const setFilter = vi.fn()
+    renderBar({ setFilter })
+    const option = screen.getByRole('option', { name: 'Kill Switch' })
+    expect(option.getAttribute('value')).toBe('kill_switch')
+    fireEvent.change(screen.getByLabelText('Record Kind'), { target: { value: 'kill_switch' } })
+    expect(setFilter).toHaveBeenCalledWith('record_kind', 'kill_switch')
+  })
+
+  it('exposes a Simulation record-kind option and applies its filter value (#490)', () => {
+    const setFilter = vi.fn()
+    renderBar({ setFilter })
+    const option = screen.getByRole('option', { name: 'Simulation' })
+    expect(option.getAttribute('value')).toBe('policy_simulation')
+    fireEvent.change(screen.getByLabelText('Record Kind'), {
+      target: { value: 'policy_simulation' },
+    })
+    expect(setFilter).toHaveBeenCalledWith('record_kind', 'policy_simulation')
   })
 
   it('renders channel and sender free-text inputs, calling setFilter (#16)', () => {

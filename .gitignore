@@ -19,6 +19,9 @@ coverage
 /build
 dist/
 dist
+# release SBOMs written at the root by scripts/generate-sbom.sh (prettier-dirty)
+/sbom.json
+/sbom-dashboard.json
 
 # misc
 .DS_Store
@@ -50,6 +53,10 @@ docs/.local/
 
 # generated benchmark report (machine-specific)
 docs/benchmark-results.md
+
+# recording pipeline runtime files (examples/agent-budget/demo)
+examples/agent-budget/demo/cues/
+examples/agent-budget/demo/out/
 
 # runtime-generated audit databases
 helio-audit.db

@@ -9,9 +9,11 @@ audit feed. No MCP server or agent of your own is required.
 
 > **This is a demo, not a deployment.** To run Helio in its own
 > container next to a coding agent or dev container, with network
-> isolation so the agent can't bypass governance, and pointed at your
-> own MCP server, see
-> [Running Helio as a Sidecar](../docs/deployment-sidecar.md).
+> isolation so the agent cannot reach the upstream except through
+> Helio, and pointed at your own MCP server, see
+> [Running Helio as a Sidecar](../docs/deployment-sidecar.md). What
+> that isolation does and does not cover is in
+> [SECURITY.md](../SECURITY.md#process-and-filesystem-boundaries).
 
 ## Setup (one-time)
 
@@ -189,6 +191,23 @@ the volume too:
 docker compose down -v
 ```
 
+The volume rather than a host directory is deliberate. On Docker
+Desktop, opening a bind-mounted audit database from the host
+(`sqlite3`, or `helio export` run on the host) while the container
+holds it leaves the container on a stale write-ahead log, and its next
+write and shutdown checkpoint leave a file that is no longer a SQLite
+database (the next boot fails with `SQLITE_NOTADB`). That is a
+limitation of SQLite's WAL mode across a virtualized bind mount, and a
+named volume is not host-readable, so the demo never gets there. To
+read the records, export from inside the container:
+
+```bash
+docker compose exec -T helio node packages/proxy/dist/cli.js export -c /config/helio.yaml > audit.json
+```
+
+Or stop the container first. See
+[Storage Backend](../docs/audit.md#storage-backend).
+
 ## Security model
 
 By default the quickstart binds **both** published ports to
@@ -210,6 +229,8 @@ you from:
   token (which would let them read the audit feed, enumerate evidence
   state, or approve pending tickets).
 
+To halt every governed call from the host, use the dashboard API: `curl -X POST -H "Authorization: Bearer $HELIO_DASHBOARD_SECRET" http://127.0.0.1:3100/api/kill-switch` (and `DELETE` to resume). A host-side `helio kill` does not work here, because the compose file mounts the config as a single file (`./helio.docker.yaml:/config/helio.yaml:ro`) and the marker it would write beside it is invisible inside the container; the halt through the API is memory-only under that read-only mount and ends with the container. Mount the config directory, as the [sidecar guide](../docs/deployment-sidecar.md) does, for a file-based kill. See [docs/kill-switch.md](../docs/kill-switch.md).
+
 The main MCP port (3000) is the "agent edge" — anything that can
 reach it can send tool calls. Browser pages are kept off this edge:
 requests to `/mcp` or `/sse` that carry an `Origin` header are refused
@@ -221,11 +242,50 @@ browser. The dashboard sideband (3100) is the
 `/api/health`, `/api/auth/session`, and `/api/auth/logout` requires
 authentication via either:
 
-- `Authorization: Bearer <HELIO_DASHBOARD_SECRET>` (machine clients), or
+- `Authorization: Bearer <secret>` (machine clients; the secret itself,
+  even when `HELIO_DASHBOARD_SECRET` holds its digest), or
 - a dashboard session cookie established after logging in with the secret.
 
 This covers both operator reads (audit, evidence, limits) and approval
 mutations (approve / deny / break-glass).
+
+`docker/.env` lives inside the checkout. Anything that can read the
+checkout, including a coding agent working in it, can read
+`HELIO_DASHBOARD_SECRET` from that file. Past the demo, keep the env
+file outside the checkout and point Compose at it
+(`docker compose --env-file /path/outside/.env up`). The variable may
+hold either the secret or the `sha256:` digest that `helio secret`
+prints; the dashboard login and the Bearer header always take the
+secret itself.
+
+The config is bind-mounted read-only
+(`./helio.docker.yaml:/config/helio.yaml:ro`). That stops the
+container from writing its own config; it does nothing about a writer
+on the host. A process that can write `docker/helio.docker.yaml`,
+including a coding agent working in this checkout, changes policy on
+the running container through hot reload, and a `docker restart`
+loads the changed file again. That is fine for the demo. The mount is
+the single file, not its directory, so it reloads on an in-place save;
+an editor that saves by writing a temporary file and renaming it over
+the original gives the file a new inode, the running container keeps
+the old one, and the edit lands at `docker compose up --force-recreate`
+(the sidecar recipe mounts a directory, which reloads on both save
+styles). For a layout where the config and the upstream are out of the
+agent's reach and Helio is off the agent's network (the dashboard is
+unreachable by service name or address; a port published to the host
+stays reachable from containers through Docker Desktop's host
+gateway), use the [sidecar recipe](../docs/deployment-sidecar.md).
+
+To refuse a changed file instead of reloading it, uncomment the
+`HELIO_CONFIG_SHA256` line in `docker-compose.yml` and set the variable
+in `docker/.env` to the value `helio config hash -c helio.docker.yaml`
+prints (or, without a local install, `docker compose run --rm helio
+node packages/proxy/dist/cli.js config hash -c /config/helio.yaml`).
+The container then records a reload with a different hash as
+`rejected_pinned` and keeps the running policy, and refuses to start
+under a changed file, so a policy change is edit, re-pin, restart. The
+pin holds for the container you started; anything that can rewrite
+`docker/.env` and recreate the container can drop it.
 
 ## Opting in to LAN or remote access
 
@@ -260,3 +320,36 @@ OAuth, etc.).
 | `helio.docker.yaml`     | Helio config loaded by the proxy container                                                            |
 | `mcp-echo-server.mjs`   | Zero-dependency MCP echo server for the demo                                                          |
 | `.env.example`          | Template for local env vars (copy to `.env`, fill in the secret)                                      |
+
+The runtime image's `node_modules` is the production dependency tree of
+`@gethelio/proxy` as `pnpm-lock.yaml` pins it, the same tree the release
+`sbom.json` inventories; the dashboard is in the image only as the static
+bundle the proxy serves. `scripts/check-image-inventory.sh <image>` asserts
+this against a built image, and CI runs it on every build.
+
+Every release image also carries an SBOM attestation: an SPDX document
+BuildKit's syft scanner writes from the final stage's filesystem and
+attaches to the image index per platform, next to the build provenance.
+It lists everything on that filesystem, so the base image's Debian
+packages, Node, npm and its tree, and the pnpm copy corepack cached are
+in it alongside the proxy's production tree, and so are the workspace
+root manifest, which has no version and appears as `helio@UNKNOWN`,
+and any manifest syft finds inside a package's example or test
+directory. Read it with
+
+```bash
+docker buildx imagetools inspect ghcr.io/gethelio/helio:<version> \
+  --format '{{ json .SBOM }}'
+```
+
+(`--format '{{ json (index .SBOM "linux/arm64").SPDX }}'` for one
+platform). `scripts/check-image-sbom.sh <that-json>` asserts that the
+proxy's tree in it equals the lockfile's; CI runs it on every build and
+the release pipeline runs it on the pushed image before signing. The
+release signature covers the attestation manifests (`cosign sign
+--recursive`), so `cosign verify` on an attestation manifest's digest
+succeeds; `cosign verify-attestation` does not apply, because BuildKit
+stores attestations in the image index, not in cosign's own tags, and
+neither does `gh attestation verify`, which reads GitHub's attestation
+store. The release assets `sbom.json` and `sbom-dashboard.json` stay
+the CycloneDX documents of the two lockfile-pinned trees.

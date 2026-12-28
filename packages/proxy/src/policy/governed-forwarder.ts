@@ -1,4 +1,5 @@
-import { randomUUID } from 'node:crypto'
+import { requiredToolsOf } from '../evidence/grounding.js'
+import { createHash, randomUUID } from 'node:crypto'
 import type {
   McpForwarder,
   McpForwarderWithInternal,
@@ -11,10 +12,29 @@ import { isModernProtocolClaim } from '../mcp/protocol-version.js'
 import type { CompiledPolicy } from './types.js'
 import type { PolicyDecision } from './engine.js'
 import { decide } from './decision-pipeline.js'
+import type { DriftMode } from './decision-pipeline.js'
 import { ToolAnnotationCache } from './annotation-cache.js'
-import type { ToolDriftEvent, ToolCacheUpdateResult } from './annotation-cache.js'
+import { classifyPrimeFailure, listToolsInternal } from '../upstream/list-tools.js'
+import {
+  DISCARDED_MESSAGE,
+  ResponseDiscardedError,
+  discardedResponseData,
+  serializeAnswer,
+} from '../upstream/discarded-response.js'
+import { windowedLog } from '../util/windowed-log.js'
+import type { SurfaceTool } from './surface.js'
+import type {
+  ToolDriftEvent,
+  ToolCacheUpdateResult,
+  BaselineAcceptRefusal,
+} from './annotation-cache.js'
+import type { BaselinePersistence } from '../baseline/store.js'
+import { buildBaselineAcceptedRecord } from '../baseline/record.js'
+import { canonicalize } from '../util/canonical-json.js'
+import { formatUtcDay } from '../util/format-time.js'
+import { helioLogTag } from '../util/log-label.js'
 import type { AuditWriter } from '../audit/writer.js'
-import type { AuditRecord } from '../audit/types.js'
+import type { AuditRecordInput } from '../audit/types.js'
 import type { EvidenceStore } from '../evidence/store.js'
 import type { EvidenceCheckResult, DependencyCheckResult } from '../evidence/grounding.js'
 import {
@@ -29,6 +49,8 @@ import {
   buildRateLimitedFeedback,
   buildSpendLimitedFeedback,
   buildToolDriftFeedback,
+  buildKillSwitchFeedback,
+  KILL_SWITCH_MESSAGE,
   buildBudgetExceededFeedback,
   buildBudgetApprovalDeniedFeedback,
   buildBudgetApprovalTimeoutFeedback,
@@ -39,6 +61,7 @@ import type {
   ApprovalAuditContext,
   ApprovalOutcome,
   BudgetBreachContext,
+  ToolDriftContext,
 } from '../approval/types.js'
 import type { RateLimiter, RateLimitResult } from './rate-limiter.js'
 import type { SpendLimiter, SpendLimitResult } from './spend-limiter.js'
@@ -57,6 +80,7 @@ import {
 } from './session-gate.js'
 import { buildSessionUnresolvedFeedback } from '../feedback/self-repair.js'
 import { DEFAULT_SESSION_IDENTITY } from '../mcp/session-resolver.js'
+import { MAX_TOOL_NAME_LENGTH, TOOL_NAME_TOO_LONG } from '../mcp/tool-name.js'
 import type { CompiledSessionIdentity } from '../mcp/session-resolver.js'
 
 /**
@@ -100,6 +124,20 @@ export interface GovernedForwarderOptions {
    * #294) passes each entry's name.
    */
   upstreamName?: string
+  /**
+   * The kill switch (issue #402), read per call: while `killed`, every
+   * tools/call is refused with the `kill_switch` self-repair body before any
+   * evaluation, under global dry-run too; every other method passes through.
+   */
+  killSwitch?: { readonly killed: boolean }
+  /**
+   * The persisted baseline store (issue #60). When set, `restoreBaselines()`
+   * reloads this door's rows at boot, every applied list persists first-sight
+   * baselines and confirms unchanged ones, and `acceptBaseline()` replaces a
+   * row. Unset under `policies.persist_baselines: false`: baselines then live
+   * in memory only, as before.
+   */
+  baselineStore?: BaselinePersistence
 }
 
 /**
@@ -190,6 +228,7 @@ function budgetChainBlock(
     limit: entry.budget.limit,
     remaining: entry.remaining,
     currency: entry.budget.currency,
+    ...(entry.reason ? { reason: entry.reason } : {}),
     ...(kind ? { kind } : {}),
     ...(entry.stale ? { stale: true } : {}),
   }
@@ -203,6 +242,63 @@ export interface AnnotationCachePrimeResult {
   readonly toolsCached: number
   /** Failure reason when success is false. */
   readonly reason?: string
+  /**
+   * The persistence counts (issue #60), set only when a baseline store is
+   * attached: the primed line prints them. A result without them prints the
+   * memory-only line.
+   */
+  readonly persisted?: boolean
+  /** Present tools whose baseline was restored from the store. */
+  readonly restored?: number
+  /** Tools baselined for the first time by this prime. */
+  readonly baselinedNow?: number
+  /** Present tools currently drifted from their baseline. */
+  readonly drifted?: number
+}
+
+/** The outcome of {@link GovernedForwarder.acceptBaseline}. */
+/** One baseline of a door as {@link GovernedForwarder.listBaselines} reports it (issue #60). */
+export interface BaselineListEntry {
+  readonly tool: string
+  readonly upstream: string | null
+  /** Hex SHA-256 of the canonical JSON the store and the accept body carry as `fingerprint`. */
+  readonly fingerprint_sha256: string
+  readonly first_seen: string | null
+  readonly last_confirmed: string | null
+  readonly accepted_at: string | null
+  readonly accepted_by: string | null
+  /** Reloaded from disk and not since accepted. */
+  readonly restored: boolean
+  /** Named by the most recent tools/list. */
+  readonly present: boolean
+  /** The current definition differs from the baseline. */
+  readonly drifted: boolean
+}
+
+/** The outcome of {@link GovernedForwarder.listBaselines}. */
+export interface BaselineListOutcome {
+  /** A live list has applied on this door. */
+  readonly primed: boolean
+  /** A baseline store is attached (`policies.persist_baselines`). */
+  readonly persisted: boolean
+  readonly baselines: readonly BaselineListEntry[]
+}
+
+export type AcceptBaselineOutcome =
+  | { readonly ok: false; readonly reason: 'door_not_primed' | BaselineAcceptRefusal }
+  | {
+      readonly ok: true
+      readonly tool: string
+      readonly upstream: string | null
+      readonly previous_fingerprint: string
+      readonly fingerprint: string
+      readonly persisted: boolean
+      readonly audit_record_id: string | null
+    }
+
+/** An applied list plus, when persistence failed, why. */
+type AppliedToolDefinitionUpdate = ToolCacheUpdateResult & {
+  readonly persistenceError?: string
 }
 
 /**
@@ -225,7 +321,14 @@ export class GovernedForwarder implements McpForwarder {
   private readonly spendLimiter: SpendLimiter | undefined
   private readonly budgetEngine: BudgetEngine | undefined
   private readonly upstreamName: string | undefined
+  private readonly killSwitch: { readonly killed: boolean } | undefined
+  private readonly baselineStore: BaselinePersistence | undefined
   private readonly annotationCache = new ToolAnnotationCache()
+  private readonly logUnbaselined = windowedLog()
+  /** When each baseline was first seen, from the store's rows or this process's inserts. */
+  private readonly baselineFirstSeen = new Map<string, string>()
+  /** True once a live tools/list has been applied to this door. */
+  private livePrimed = false
   private agentKeyWarned = false
   private senderKeyWarned = false
 
@@ -240,9 +343,12 @@ export class GovernedForwarder implements McpForwarder {
     this.spendLimiter = options?.spendLimiter
     this.budgetEngine = options?.budgetEngine
     this.upstreamName = options?.upstreamName
+    this.killSwitch = options?.killSwitch
+    this.baselineStore = options?.baselineStore
     this.session = options?.session ?? DEFAULT_SESSION_IDENTITY
     if (this.evidenceStore) {
       this.evidenceStore.setAllowedEvidenceKeys(collectAllowedEvidenceKeys(policy))
+      this.evidenceStore.setRequiredTools(requiredToolsOf(policy))
     }
   }
 
@@ -265,6 +371,7 @@ export class GovernedForwarder implements McpForwarder {
     this.policy = policy
     if (this.evidenceStore) {
       this.evidenceStore.setAllowedEvidenceKeys(collectAllowedEvidenceKeys(policy))
+      this.evidenceStore.setRequiredTools(requiredToolsOf(policy))
     }
 
     if (this.rateLimiter) {
@@ -320,50 +427,188 @@ export class GovernedForwarder implements McpForwarder {
    * than as a sessionless call that they would reject with HTTP 400.
    */
   async primeAnnotationCache(): Promise<AnnotationCachePrimeResult> {
-    const syntheticToolsList: McpRequest = {
-      jsonrpc: '2.0',
-      id: 'helio-prime-annotations',
-      method: 'tools/list',
-    }
     const internal: McpForwarderWithInternal = this.inner
 
     try {
-      const result =
-        typeof internal.forwardInternal === 'function'
-          ? await internal.forwardInternal(syntheticToolsList)
-          : await this.inner.forward(syntheticToolsList)
-      // An HTTP error is never a usable tools/list, even if the error body
-      // happens to contain a result.tools-shaped payload.
-      if (result.response.status >= 400) {
-        internal.resetInternalSession?.()
+      // The list step is shared with `helio scan`; it resets the internal
+      // session itself on an HTTP error or a throw (issue #299).
+      const listed = await listToolsInternal(this.inner)
+      if (!listed.ok) {
         return {
           success: false,
           toolsCached: this.annotationCache.size,
-          reason: classifyPrimeFailure(result.response),
+          reason: listed.reason,
         }
       }
-      const update = this.applyToolDefinitionUpdate(result.response.body, undefined)
+      const update = this.applyToolDefinitionUpdate(listed.response.body, undefined)
       if (!update.updated) {
-        internal.resetInternalSession?.()
+        if (update.persistenceError === undefined) internal.resetInternalSession?.()
         return {
           success: false,
           toolsCached: this.annotationCache.size,
-          reason: classifyPrimeFailure(result.response),
+          reason:
+            update.persistenceError === undefined
+              ? classifyPrimeFailure(listed.response)
+              : `baseline persistence failed: ${update.persistenceError}`,
         }
       }
-      return { success: true, toolsCached: this.annotationCache.size }
+      if (!this.baselineStore) {
+        return { success: true, toolsCached: this.annotationCache.size }
+      }
+      const tools = this.annotationCache.snapshotTools()
+      return {
+        success: true,
+        toolsCached: this.annotationCache.size,
+        persisted: true,
+        restored: tools.filter((tool) => this.annotationCache.isRestored(tool.name)).length,
+        baselinedNow: update.baselined.length,
+        drifted: tools.filter((tool) => tool.drifted).length,
+      }
     } catch (error) {
       // A prime that throws (timeout, network error, expired-session retry
-      // exhausted) leaves the inner forwarder's internal session in an
-      // unknown state — self-heal by dropping it so the next attempt
-      // re-probes from scratch instead of retrying against whatever caused
-      // this failure.
-      internal.resetInternalSession?.()
+      // exhausted) has already had the inner forwarder's internal session
+      // dropped by the list step, so the next attempt re-probes from scratch.
       return {
         success: false,
         toolsCached: this.annotationCache.size,
         reason: error instanceof Error ? error.message : String(error),
       }
+    }
+  }
+
+  /**
+   * This door's primed surface for the authority report (issue #396): the
+   * configured upstream name and one snapshot per tool in the cache's most
+   * recent list. Empty before the first successful prime. Every entry is a
+   * fresh object; nothing references the cache (see `snapshotTools`).
+   */
+  snapshotSurface(): {
+    readonly upstream: string | undefined
+    readonly tools: readonly SurfaceTool[]
+  } {
+    return { upstream: this.upstreamName, tools: this.annotationCache.snapshotTools() }
+  }
+
+  /**
+   * This door's baselines for `helio baseline list` (issue #60): the cache's
+   * flags joined to the store's rows by tool name. On a persisted door every
+   * row is restored at boot and a failed insert drops its names from the
+   * cache, so no row lacks a cache entry; without a store the cache lists
+   * alone with null instants. `primed` is false until a live list applied.
+   */
+  listBaselines(): BaselineListOutcome {
+    const rows = this.baselineStore?.load(this.upstreamName) ?? []
+    const rowByTool = new Map(rows.map((row) => [row.tool, row]))
+    const baselines = this.annotationCache.snapshotBaselines().map((entry) => {
+      const row = rowByTool.get(entry.name)
+      return {
+        tool: entry.name,
+        upstream: this.upstreamName ?? null,
+        fingerprint_sha256: createHash('sha256').update(entry.fingerprint).digest('hex'),
+        first_seen: row?.first_seen ?? null,
+        last_confirmed: row?.last_confirmed ?? null,
+        accepted_at: row?.accepted_at ?? null,
+        accepted_by: row?.accepted_by ?? null,
+        restored: entry.restored,
+        present: entry.present,
+        drifted: entry.drifted,
+      }
+    })
+    return { primed: this.livePrimed, persisted: this.baselineStore !== undefined, baselines }
+  }
+
+  /**
+   * Reload this door's persisted baselines into the cache (issue #60), before
+   * the prime loop starts. Restored entries are inert until a live list names
+   * them; the first list then compares against them and reports a definition
+   * that changed while Helio was down as drift. Returns the number restored;
+   * zero without a store.
+   */
+  restoreBaselines(): number {
+    if (!this.baselineStore) return 0
+    const rows = this.baselineStore.load(this.upstreamName)
+    for (const row of rows) this.baselineFirstSeen.set(row.tool, row.first_seen)
+    const stored = this.baselineStore.count?.(this.upstreamName) ?? rows.length
+    const restored = this.annotationCache.restore(
+      rows.map((row) => ({
+        name: row.tool,
+        get definition() {
+          return row.definition
+        },
+      })),
+      { omitted: stored > rows.length },
+    )
+    if (restored < stored) {
+      // eslint-disable-next-line no-console -- Intentional operational warning
+      console.error(
+        `${helioLogTag(this.upstreamName)} Helio has ${String(stored)} stored tool baselines for ` +
+          `${this.upstreamName ?? 'the upstream'}, more stored tool baselines than it keeps. It ` +
+          `loaded the first ${String(restored)} seen, and handles calls to any other tool as ` +
+          'drift (policies.on_tool_drift).',
+      )
+    }
+    return restored
+  }
+
+  /**
+   * Accept a drifted tool's current definition as its baseline (issue #60,
+   * `helio baseline accept`). No `await` sits between the steps: the checks,
+   * the store's replace (a throw leaves memory untouched), the cache's
+   * promotion and one immediate `baseline_accepted` audit record. Two
+   * operators therefore serialize, and no list can land between memory and
+   * disk. Refused on a door that has never applied a live list.
+   */
+  acceptBaseline(tool: string, actor: string): AcceptBaselineOutcome {
+    if (!this.livePrimed) return { ok: false, reason: 'door_not_primed' }
+    const check = this.annotationCache.peekAccept(tool)
+    if (!check.ok) return check
+    const definition = check.current
+    const fingerprint = canonicalize(definition)
+    const at = new Date().toISOString()
+    if (this.baselineStore) {
+      this.baselineStore.replace(this.upstreamName, tool, {
+        definition,
+        fingerprint,
+        acceptedBy: actor,
+        at,
+      })
+    }
+    const accepted = this.annotationCache.accept(tool)
+    // peekAccept already answered ok on the same tick; the guard keeps the
+    // discriminated union honest without a cast.
+    if (!accepted.ok) return accepted
+    const persisted = this.baselineStore !== undefined
+    const firstSeen = persisted ? (this.baselineFirstSeen.get(tool) ?? at) : null
+    if (persisted) this.baselineFirstSeen.set(tool, firstSeen ?? at)
+    const upstream = this.upstreamName ?? null
+    let auditRecordId: string | null = null
+    if (this.auditWriter) {
+      auditRecordId = randomUUID()
+      this.auditWriter.pushImmediate(
+        buildBaselineAcceptedRecord({
+          tool,
+          upstream,
+          environment: this.environment ?? null,
+          changes: accepted.changes,
+          accepted: {
+            by: actor,
+            previous_fingerprint: accepted.previousFingerprint,
+            fingerprint: accepted.fingerprint,
+            first_seen: firstSeen,
+            persisted,
+          },
+        }),
+        auditRecordId,
+      )
+    }
+    return {
+      ok: true,
+      tool,
+      upstream,
+      previous_fingerprint: accepted.previousFingerprint,
+      fingerprint: accepted.fingerprint,
+      persisted,
+      audit_record_id: auditRecordId,
     }
   }
 
@@ -378,8 +623,11 @@ export class GovernedForwarder implements McpForwarder {
 
     // Intercept tools/list responses to diff tool definitions
     if (request.method === 'tools/list') {
+      // First, because the diff below walks the definitions as deep as they go.
+      const serialized = serializeAnswer(result.response.body)
       this.applyToolDefinitionUpdate(result.response.body, request.session)
-      this.clampCacheHints(result.response.body)
+      const clamped = this.clampCacheHints(result.response.body)
+      return clamped ? result : { ...result, serialized }
     }
 
     return result
@@ -397,17 +645,20 @@ export class GovernedForwarder implements McpForwarder {
    * `tools/list` view is not caller-varying, so it has no basis to alter a
    * scope hint the upstream set. No-op when tool revalidation is disabled
    * (including hand-built `CompiledPolicy` fixtures that omit the field).
+   * Returns whether the body was changed.
    */
-  private clampCacheHints(responseBody: unknown): void {
+  private clampCacheHints(responseBody: unknown): boolean {
     const rv = this.policy.toolRevalidation
-    if (!rv?.enabled) return
-    if (typeof responseBody !== 'object' || responseBody === null) return
+    if (!rv?.enabled) return false
+    if (typeof responseBody !== 'object' || responseBody === null) return false
     const result = (responseBody as Record<string, unknown>)['result']
-    if (typeof result !== 'object' || result === null) return
+    if (typeof result !== 'object' || result === null) return false
     const r = result as Record<string, unknown>
     if (typeof r['ttlMs'] === 'number' && r['ttlMs'] > rv.maxAdvertisedTtlMs) {
       r['ttlMs'] = rv.maxAdvertisedTtlMs
+      return true
     }
+    return false
   }
 
   /**
@@ -419,24 +670,85 @@ export class GovernedForwarder implements McpForwarder {
   private applyToolDefinitionUpdate(
     responseBody: unknown,
     session: McpRequest['session'],
-  ): ToolCacheUpdateResult {
+  ): AppliedToolDefinitionUpdate {
     const update = this.annotationCache.update(responseBody)
     if (!update.updated) return update
+    this.livePrimed = true
+    if (update.unbaselined > 0) {
+      this.logUnbaselined(
+        () =>
+          `${helioLogTag(this.upstreamName)} ${String(update.unbaselined)} listed tools have no ` +
+          'baseline: Helio keeps 10,000 tools and 4 MiB of definitions per upstream. Calls to ' +
+          'them are handled as drift (policies.on_tool_drift).',
+      )
+    }
 
+    const tag = helioLogTag(this.upstreamName)
+    const acceptCommand = `helio baseline accept "%s"${this.upstreamName ? ` --upstream ${this.upstreamName}` : ''}`
     for (const drift of update.drifted) {
       const aspects = drift.changes.map((change) => change.aspect).join(', ')
+      const firstSeen = this.baselineFirstSeen.get(drift.toolName)
+      const since =
+        this.annotationCache.isRestored(drift.toolName) && firstSeen !== undefined
+          ? `since its persisted baseline (first seen ${formatUtcDay(firstSeen)})`
+          : 'since its baseline'
       // eslint-disable-next-line no-console -- Intentional operational warning
       console.error(
-        `[helio] Tool definition drift detected: "${drift.toolName}" changed (${aspects}) after baseline — calls governed by policies.on_tool_drift (${this.policy.onToolDrift ?? 'block'})`,
+        `${tag} Tool definition drift detected: "${drift.toolName}" changed (${aspects}) ${since}, ` +
+          `calls governed by policies.on_tool_drift (${this.policy.onToolDrift ?? 'block'}); ` +
+          `accept the change with: ${acceptCommand.replace('%s', drift.toolName)}`,
       )
       this.writeDriftAuditRecord(drift, session, 'tool_drift')
     }
     for (const toolName of update.reverted) {
       // eslint-disable-next-line no-console -- Intentional operational warning
       console.error(
-        `[helio] Tool definition drift cleared: "${toolName}" returned to its baseline definition`,
+        `${tag} Tool definition drift cleared: "${toolName}" returned to its baseline definition`,
       )
       this.writeDriftAuditRecord({ toolName, changes: [] }, session, 'tool_drift_reverted')
+    }
+    return this.persistToolDefinitionUpdate(update)
+  }
+
+  /**
+   * Persist an applied list (issue #60): insert the first-sight baselines in
+   * one transaction, then confirm the unchanged ones. A failed insert is not
+   * fail-open like an audit write, because a baseline is the control every
+   * later call is judged against: the new names are rolled out of the cache
+   * so the door stays fail-closed on them, and the update reports failure so
+   * the prime loop retries. A failed confirmation only lags `last_confirmed`.
+   */
+  private persistToolDefinitionUpdate(update: ToolCacheUpdateResult): AppliedToolDefinitionUpdate {
+    const store = this.baselineStore
+    if (!store) return update
+    const door = this.upstreamName ?? 'the upstream'
+    const tag = helioLogTag(this.upstreamName)
+    const at = new Date().toISOString()
+    if (update.baselined.length > 0) {
+      try {
+        store.insertNew(this.upstreamName, this.annotationCache.baselineRows(update.baselined), at)
+        for (const tool of update.baselined) {
+          if (!this.baselineFirstSeen.has(tool)) this.baselineFirstSeen.set(tool, at)
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        this.annotationCache.forgetBaselines(update.baselined)
+        // eslint-disable-next-line no-console -- Intentional operational warning
+        console.error(
+          `${tag} Tool baseline persistence failed for ${door}: ${message}; the new definitions ` +
+            'were not baselined and the door stays fail-closed until the write succeeds',
+        )
+        return { ...update, updated: false, persistenceError: message }
+      }
+    }
+    if (update.confirmed.length > 0) {
+      try {
+        store.confirm(this.upstreamName, update.confirmed, at)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        // eslint-disable-next-line no-console -- Intentional operational warning
+        console.error(`${tag} Tool baseline confirmation failed for ${door}: ${message}`)
+      }
     }
     return update
   }
@@ -518,13 +830,31 @@ export class GovernedForwarder implements McpForwarder {
     // governance bypass that #132 closes. Reject with invalid-params and write
     // a distinct audit record so the trail stays complete.
     if (!toolName) {
-      return this.rejectNamelessToolsCall(request, params, timestamp, startTime)
+      return this.rejectUnusableToolName(request, params, timestamp, startTime, {
+        message: 'tools/call requires a string params.name',
+        reason: 'missing_tool_name',
+        recordedName: '<nameless>',
+      })
+    }
+    if (toolName.length > MAX_TOOL_NAME_LENGTH) {
+      return this.rejectUnusableToolName(request, params, timestamp, startTime, {
+        message: `tools/call params.name is longer than ${String(MAX_TOOL_NAME_LENGTH)} characters`,
+        reason: 'tool_name_too_long',
+        recordedName: TOOL_NAME_TOO_LONG,
+      })
     }
 
     const toolArguments =
       params?.['arguments'] && typeof params['arguments'] === 'object'
         ? (params['arguments'] as Record<string, unknown>)
         : undefined
+
+    // The kill switch (issue #402): refused after the name is known (the row
+    // needs it) and before any evaluation, so no rule, limiter, budget or
+    // approval runs while an operator has halted the proxy.
+    if (this.killSwitch?.killed) {
+      return this.rejectKilledToolsCall(request, toolName, toolArguments, timestamp, startTime)
+    }
 
     const {
       decision,
@@ -580,7 +910,14 @@ export class GovernedForwarder implements McpForwarder {
         // synchronous so peek → record has no interleaving point.
         const gate =
           decision.action === 'require_approval' && this.approvalRouter
-            ? await this.handleApproval(request, decision, toolName, toolArguments)
+            ? await this.handleApproval(
+                request,
+                decision,
+                toolName,
+                toolArguments,
+                driftEvent,
+                driftMode,
+              )
             : this.resolveActionGate(request, decision, toolName, toolArguments, {
                 sessionBlocked,
                 evidenceBlocked,
@@ -615,6 +952,8 @@ export class GovernedForwarder implements McpForwarder {
               toolName,
               toolArguments,
               budgetGate,
+              driftEvent,
+              driftMode,
             )
             budgetApproval = held.audit
             approvalWaitMs += held.waitMs
@@ -658,17 +997,28 @@ export class GovernedForwarder implements McpForwarder {
             } else {
               gate.commitRuleLimit?.()
               forwarded = true
-              result = await this.inner.forward(request)
+              const answer = await this.inner.forward(request)
+              // Here and not in the route: an answer that cannot be relayed
+              // must still leave a row, because the tool ran.
+              result = { ...answer, serialized: serializeAnswer(answer.response.body) }
             }
           }
         }
       }
     } catch (error) {
       forwardingError = error instanceof Error ? error : new Error(String(error))
-      result = makeErrorResult(request, INTERNAL_ERROR, 'upstream forwarding failed', {
-        failure_class: 'upstream_forward_error',
-        failure_reason: forwardingError.message,
-      })
+      result =
+        forwardingError instanceof ResponseDiscardedError
+          ? makeErrorResult(
+              request,
+              INTERNAL_ERROR,
+              DISCARDED_MESSAGE,
+              discardedResponseData(forwardingError),
+            )
+          : makeErrorResult(request, INTERNAL_ERROR, 'upstream forwarding failed', {
+              failure_class: 'upstream_forward_error',
+              failure_reason: forwardingError.message,
+            })
     }
 
     // Post-forward bookkeeping is isolated: counters and the upstream call
@@ -743,6 +1093,8 @@ export class GovernedForwarder implements McpForwarder {
     toolName: string,
     toolArguments: Record<string, unknown> | undefined,
     gate: Extract<BudgetGateResult, { kind: 'approval' }>,
+    driftEvent: ToolDriftEvent | undefined,
+    driftMode: DriftMode,
   ): Promise<{
     proceed: boolean
     result?: ForwardResult
@@ -763,6 +1115,7 @@ export class GovernedForwarder implements McpForwarder {
         upstream: this.upstreamName ?? null,
         breached_budgets: gate.breachContexts,
         approval: gate.approval,
+        ...ticketDriftContext(driftEvent, driftMode),
       },
       request.signal,
     )
@@ -971,8 +1324,10 @@ export class GovernedForwarder implements McpForwarder {
     // A single deny-breach (or invalid amount) denies the call outright —
     // the money gate forbids what a break-glass approver would be asked to
     // allow, so no ticket is raised for the require_approval breaches either.
+    // Nor for a pot that cannot be tracked: approving one would not make room.
     const anyHardDeny =
-      failures.length > 0 || breaches.some((entry) => entry.budget.onExceed === 'deny')
+      failures.length > 0 ||
+      breaches.some((entry) => entry.budget.onExceed === 'deny' || entry.reason === 'capacity')
 
     // Breach events fire here, the moment the gate's outcome is a fact:
     // every breach-carrying path below either denies the call or raises the
@@ -980,7 +1335,8 @@ export class GovernedForwarder implements McpForwarder {
     // (handleDryRun peeks on its own). Invalid-amount failures never emit —
     // an unreadable amount is an input error with no truthful
     // attempted_amount, not a breach.
-    if (breaches.length > 0) engine.reportBreaches(breaches)
+    const overspent = breaches.filter((entry) => entry.reason !== 'capacity')
+    if (overspent.length > 0) engine.reportBreaches(overspent)
 
     if (anyHardDeny) {
       if (failures.length > 0) {
@@ -996,7 +1352,9 @@ export class GovernedForwarder implements McpForwarder {
       const message =
         failures.length > 0
           ? `Budget denied: invalid amount for ${failures.map((f) => `"${f.budget.name}"`).join(', ')}`
-          : `Budget exceeded: ${breaches.map((entry) => `"${entry.budget.name}"`).join(', ')}`
+          : overspent.length > 0
+            ? `Budget exceeded: ${overspent.map((entry) => `"${entry.budget.name}"`).join(', ')}`
+            : `Budget cannot track another key: ${breaches.map((entry) => `"${entry.budget.name}"`).join(', ')}`
       return {
         kind: 'blocked',
         result: makeErrorResult(request, POLICY_DENIED, message, { ...feedback }),
@@ -1095,7 +1453,7 @@ export class GovernedForwarder implements McpForwarder {
   }
 
   /**
-   * Reject a `tools/call` that carries no usable tool name and record it.
+   * Reject a `tools/call` whose tool name is missing or too long, and record it.
    *
    * The rejection is its own audit shape, not a governed decision: no rule was
    * evaluated, so it is written directly (like {@link writeDriftAuditRecord})
@@ -1105,18 +1463,22 @@ export class GovernedForwarder implements McpForwarder {
    * `tool_input` so an investigator can see exactly what a lenient upstream
    * could have keyed off.
    */
-  private rejectNamelessToolsCall(
+  private rejectUnusableToolName(
     request: McpRequest,
     params: unknown,
     timestamp: string,
     startTime: number,
+    refusal: {
+      readonly message: string
+      readonly reason: 'missing_tool_name' | 'tool_name_too_long'
+      /** The reserved `tool_name` the row carries in place of a real one. */
+      readonly recordedName: string
+    },
   ): ForwardResult {
-    const result = makeErrorResult(
-      request,
-      INVALID_PARAMS,
-      'tools/call requires a string params.name',
-      { blocked: true, reason: 'missing_tool_name' },
-    )
+    const result = makeErrorResult(request, INVALID_PARAMS, refusal.message, {
+      blocked: true,
+      reason: refusal.reason,
+    })
 
     if (this.auditWriter) {
       // Preserve the raw params losslessly and unambiguously: always nest the
@@ -1133,10 +1495,63 @@ export class GovernedForwarder implements McpForwarder {
         session_source: request.session?.source ?? null,
         agent_id: null,
         environment: this.environment ?? null,
-        tool_name: '<nameless>',
+        tool_name: refusal.recordedName,
         tool_input: toolInput,
         policy_decision: 'rejected',
-        block_reason: 'missing_tool_name',
+        block_reason: refusal.reason,
+        matched_rule: null,
+        matched_rule_index: null,
+        evidence_chain: null,
+        approval_status: null,
+        approved_by: null,
+        upstream_response: null,
+        upstream_error: null,
+        upstream_http_status: null,
+        upstream_latency_ms: null,
+        total_duration_ms: performance.now() - startTime,
+        approval_wait_ms: 0,
+        proxy_compute_ms: performance.now() - startTime,
+        flagged_destructive: false,
+        dry_run: false,
+        record_kind: 'tool_call',
+        origin: 'mcp',
+        metadata: null,
+        protocol_version: request.protocolVersion ?? null,
+        upstream: this.upstreamName ?? null,
+      })
+    }
+
+    return result
+  }
+
+  /**
+   * Refuse a governed call while the kill switch is active (issue #402):
+   * the same HTTP 200 JSON-RPC error a policy denial answers, with the
+   * `kill_switch` self-repair body, and a row under the real tool name so
+   * the trail counts every refused call. `dry_run: false` whatever the
+   * policy says: a kill blocks under global dry-run too.
+   */
+  private rejectKilledToolsCall(
+    request: McpRequest,
+    toolName: string,
+    toolArguments: Record<string, unknown> | undefined,
+    timestamp: string,
+    startTime: number,
+  ): ForwardResult {
+    const feedback = buildKillSwitchFeedback()
+    const result = makeErrorResult(request, POLICY_DENIED, KILL_SWITCH_MESSAGE, { ...feedback })
+
+    if (this.auditWriter) {
+      this.auditWriter.pushImmediate({
+        timestamp,
+        session_id: request.session?.id ?? null,
+        session_source: request.session?.source ?? null,
+        agent_id: null,
+        environment: this.environment ?? null,
+        tool_name: toolName,
+        tool_input: toolArguments ?? {},
+        policy_decision: 'deny',
+        block_reason: 'kill_switch',
         matched_rule: null,
         matched_rule_index: null,
         evidence_chain: null,
@@ -1167,6 +1582,8 @@ export class GovernedForwarder implements McpForwarder {
     decision: PolicyDecision,
     toolName: string,
     toolArguments: Record<string, unknown> | undefined,
+    driftEvent: ToolDriftEvent | undefined,
+    driftMode: DriftMode,
   ): Promise<ActionGateResult> {
     // Caller guarantees this.approvalRouter is defined
     const router = this.approvalRouter as ApprovalRouter
@@ -1180,6 +1597,7 @@ export class GovernedForwarder implements McpForwarder {
         session_id: request.session?.id ?? null,
         session_source: request.session?.source ?? null,
         upstream: this.upstreamName ?? null,
+        ...ticketDriftContext(driftEvent, driftMode),
       },
       request.signal,
     )
@@ -1327,7 +1745,10 @@ export class GovernedForwarder implements McpForwarder {
 
     if (!rateLimitResult.allowed) {
       const feedback = buildRateLimitedFeedback(decision, rateLimitResult)
-      const message = matchedRule.feedback?.message ?? `Rate limit exceeded for ${key}`
+      const message =
+        rateLimitResult.reason === 'capacity'
+          ? 'Rate limit cannot track another key'
+          : (matchedRule.feedback?.message ?? `Rate limit exceeded for ${key}`)
       return {
         proceed: false,
         result: makeErrorResult(request, POLICY_DENIED, message, { ...feedback }),
@@ -1439,8 +1860,10 @@ export class GovernedForwarder implements McpForwarder {
       const message =
         spendLimitResult.reason === 'invalid_amount'
           ? `Spend limit denied: invalid amount for field "${maxSpend.field}"`
-          : (decision.matchedRule.feedback?.message ??
-            `Spend limit exceeded for ${key} (${maxSpend.currency})`)
+          : spendLimitResult.reason === 'capacity'
+            ? 'Spend limit cannot track another key'
+            : (decision.matchedRule.feedback?.message ??
+              `Spend limit exceeded for ${key} (${maxSpend.currency})`)
       return {
         proceed: false,
         result: makeErrorResult(request, POLICY_DENIED, message, { ...feedback }),
@@ -1788,6 +2211,7 @@ export class GovernedForwarder implements McpForwarder {
           limit: rateLimitResult.limit,
           window_ms: rateLimitResult.windowMs,
           reset_at_ms: rateLimitResult.resetAtMs,
+          ...(rateLimitResult.reason ? { reason: rateLimitResult.reason } : {}),
         },
       }
     }
@@ -1835,7 +2259,7 @@ export class GovernedForwarder implements McpForwarder {
       }
     }
 
-    const record: Omit<AuditRecord, 'id' | 'created_at'> = {
+    const record: AuditRecordInput = {
       timestamp,
       session_id: request.session?.id ?? null,
       session_source: request.session?.source ?? null,
@@ -1877,9 +2301,9 @@ export class GovernedForwarder implements McpForwarder {
     const isEnforcementDecision =
       !isDryRun && (!forwarded || approvalOutcome !== undefined || budgetApproval !== undefined)
     if (isEnforcementDecision) {
-      this.auditWriter.pushImmediate(record, auditRecordId)
+      this.auditWriter.pushImmediate(record, auditRecordId, result.serialized)
     } else {
-      this.auditWriter.push(record, auditRecordId)
+      this.auditWriter.push(record, auditRecordId, result.serialized)
     }
   }
 
@@ -1888,7 +2312,9 @@ export class GovernedForwarder implements McpForwarder {
     return makeErrorResult(
       request,
       POLICY_DENIED,
-      `Tool definition drift: "${drift.toolName}" changed after baseline`,
+      lacksBaseline(drift)
+        ? `Tool "${drift.toolName}" has no baseline`
+        : `Tool definition drift: "${drift.toolName}" changed after baseline`,
       { ...feedback },
     )
   }
@@ -2064,34 +2490,34 @@ function approvedByOf(outcome: ApprovalOutcome | undefined): string | null {
   return outcome && 'resolvedBy' in outcome ? outcome.resolvedBy : null
 }
 
+/** Whether the tool was never baselined, rather than changed since. */
+function lacksBaseline(drift: ToolDriftEvent): boolean {
+  return drift.changes.some((change) => change.aspect === 'no_baseline')
+}
+
+/** A drift mode that can reach an approval ticket: `block` denies first. */
+function isTicketDriftMode(mode: DriftMode): mode is ToolDriftContext['mode'] {
+  return mode !== 'block'
+}
+
+/**
+ * The drift context a submit site attaches to its ticket (issue #60): the
+ * event the DECISION saw, never a fresh cache read, so the budget ticket
+ * that follows a held rule ticket carries the same changes even when a
+ * tools/list landed in between. Empty when the tool is not drifted.
+ */
+function ticketDriftContext(
+  driftEvent: ToolDriftEvent | undefined,
+  driftMode: DriftMode,
+): { readonly tool_drift?: ToolDriftContext } {
+  if (!driftEvent || !isTicketDriftMode(driftMode)) return {}
+  return { tool_drift: { changes: driftEvent.changes, mode: driftMode } }
+}
+
 /** Check if a ForwardResult contains a JSON-RPC error response. */
 function hasJsonRpcError(result: ForwardResult): boolean {
   const body = result.response.body as Record<string, unknown> | undefined
   return body?.['error'] !== undefined
-}
-
-/** Produce an actionable reason when a prime tools/list response is unusable. */
-function classifyPrimeFailure(response: McpResponse): string {
-  if (response.status >= 400) {
-    return `upstream returned HTTP ${String(response.status)} to tools/list (session/initialize may be required)`
-  }
-  const rawBody = response.body
-  if (typeof rawBody !== 'object' || rawBody === null) {
-    return `upstream tools/list returned a non-JSON body (content-type ${response.headers['content-type'] ?? 'unknown'})`
-  }
-  const body = rawBody as Record<string, unknown>
-  const error = body['error']
-  if (typeof error === 'string') {
-    // Non-conforming upstreams sometimes return a bare string error.
-    return `upstream tools/list returned a JSON-RPC error: ${error}`
-  }
-  if (error !== null && typeof error === 'object') {
-    const message = (error as Record<string, unknown>)['message']
-    if (typeof message === 'string') {
-      return `upstream tools/list returned a JSON-RPC error: ${message}`
-    }
-  }
-  return 'upstream tools/list response was missing result.tools'
 }
 
 function extractBlockReason(result: ForwardResult): string | null {

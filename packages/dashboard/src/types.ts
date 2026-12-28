@@ -40,15 +40,16 @@ export interface AuditRecord {
   readonly agent_id: string | null
   readonly environment: string | null
   readonly tool_name: string
-  readonly tool_input: Record<string, unknown>
+  /** Absent, like `evidence_chain` and `upstream_response`, when `body_omitted_bytes` is set. */
+  readonly tool_input?: Record<string, unknown>
   readonly policy_decision: string
   readonly block_reason: string | null
   readonly matched_rule: string | null
   readonly matched_rule_index: number | null
-  readonly evidence_chain: Record<string, unknown> | null
+  readonly evidence_chain?: Record<string, unknown> | null
   readonly approval_status: string | null
   readonly approved_by: string | null
-  readonly upstream_response: unknown
+  readonly upstream_response?: unknown
   readonly upstream_error: string | null
   readonly upstream_http_status: number | null
   readonly upstream_latency_ms: number | null
@@ -58,9 +59,19 @@ export interface AuditRecord {
   readonly flagged_destructive: boolean
   readonly dry_run: boolean
   readonly created_at: string
-  readonly record_kind: 'tool_call' | 'drift_event' | 'install_scan' | 'evaluation_expired'
+  readonly record_kind:
+    | 'tool_call'
+    | 'drift_event'
+    | 'install_scan'
+    | 'evaluation_expired'
+    | 'policy_reload'
+    | 'kill_switch'
+    | 'policy_simulation'
+    | 'policy_generation'
   readonly origin: string
   readonly metadata: Record<string, unknown> | null
+  /** Stored size of the three body fields, when they were too large to send. */
+  readonly body_omitted_bytes?: number
 }
 
 export interface AuditListResponse {
@@ -100,6 +111,27 @@ export interface BudgetBreachContext {
   readonly window: string
 }
 
+/**
+ * One changed aspect of a tool definition on a drift-escalated ticket
+ * (issue #60). A side the tool gained or dropped is missing from the wire
+ * object (never null); a JSON `null` side is a value.
+ */
+export interface ToolDriftChange {
+  readonly aspect: string
+  readonly baseline?: unknown
+  readonly current?: unknown
+}
+
+/**
+ * The drift context on a ticket raised for a drifted tool (issue #60).
+ * `mode` is the CALL's `on_tool_drift` mode, identical on every ticket the
+ * call raises; which gate holds this ticket is read from its other fields.
+ */
+export interface ToolDriftContext {
+  readonly changes: readonly ToolDriftChange[]
+  readonly mode: 'require_approval' | 'log'
+}
+
 export interface ApprovalTicket {
   readonly id: string
   readonly tool_name: string
@@ -117,6 +149,8 @@ export interface ApprovalTicket {
   readonly timeout_ms: number
   /** Present on break-glass (budget) tickets: the overages one approval covers. */
   readonly breached_budgets?: readonly BudgetBreachContext[]
+  /** Present when the tool was drifted at submit time (issue #60). */
+  readonly tool_drift?: ToolDriftContext
   readonly status: ApprovalStatus
   readonly resolved_at?: string
   readonly resolved_by?: string
@@ -248,6 +282,36 @@ export interface AnalyticsResponse {
   readonly top_tools: readonly ToolCount[]
   readonly approval_rate: number | null
   readonly per_hour: readonly TimeBucket[]
+}
+
+// -- Policy status (issue #396) ---------------------------------------------
+
+/** The readiness block of `GET /api/policy/status`: recent activity against the floor. */
+export interface PolicyStatusReadiness {
+  readonly ready: boolean
+  /** True when the loaded policy enforces something; the banner never shows then. */
+  readonly suppressed: boolean
+  readonly calls_in_window: number
+  readonly tool_doors_called_in_window: number
+  /** The earliest persisted tool call within retention, or null on an empty store. */
+  readonly first_seen: string | null
+  readonly thresholds: { readonly min_calls: number; readonly min_tool_doors: number }
+}
+
+/**
+ * `GET /api/policy/status`, schema version 1. The dashboard reads the window
+ * and the readiness block; the other blocks are the CLI's and are typed
+ * loosely here on purpose.
+ */
+export interface PolicyStatusResponse {
+  readonly schema_version: number
+  readonly generated_at: string
+  readonly window: string
+  readonly policy: Readonly<Record<string, unknown>>
+  readonly surface: Readonly<Record<string, unknown>>
+  readonly coverage: Readonly<Record<string, unknown>>
+  readonly persisted: Readonly<Record<string, unknown>>
+  readonly readiness: PolicyStatusReadiness
 }
 
 // -- Evidence ----------------------------------------------------------------

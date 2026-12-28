@@ -13,15 +13,15 @@ The governance API lives on the **SDK sideband** — the local server on `127.0.
 
 ## Why this exists, and what it does not promise
 
-Helio's headline guarantee is **structural** enforcement: an agent speaking MCP physically cannot reach a tool except through the proxy. Hook-based frameworks run their tools in-process, so there is nothing to proxy — the framework's hook dispatcher is the enforcement point, and Helio supplies the decision. This is the standard policy-decision-point / policy-enforcement-point split.
+Helio's strongest grade is **structural** enforcement: on the stdio MCP path Helio owns the child process it spawned, so nothing on that path routes around it; what a co-located process can still do is stated in [SECURITY.md](../SECURITY.md#process-and-filesystem-boundaries). Hook-based frameworks run their tools in-process, so there is nothing to proxy; the framework's hook dispatcher is the enforcement point, and Helio supplies the decision. This is the standard policy-decision-point / policy-enforcement-point split.
 
 Helio classifies every governed call by **enforcement grade**. The audit `origin` column separates host-enforced calls (the adapter's origin string) from proxy-path calls (`mcp`); whether an `mcp` record was structural or network is a property of the deployment's upstream transport, not something the record captures:
 
-| Grade           | Path                     | Guarantee                                                          |
-| --------------- | ------------------------ | ------------------------------------------------------------------ |
-| `structural`    | stdio MCP                | Helio owns the only path to the tool.                              |
-| `network`       | HTTP MCP                 | Structural given the operator controls egress.                     |
-| `host-enforced` | hook adapters (this API) | Enforcement by the host framework's hook gate; decisions by Helio. |
+| Grade           | Path                     | What holds                                                                                                              |
+| --------------- | ------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `structural`    | stdio MCP                | Helio owns the child process it spawned; a co-located process that can run the same command line is outside this grade. |
+| `network`       | HTTP MCP                 | Structural given the operator controls egress.                                                                          |
+| `host-enforced` | hook adapters (this API) | Enforcement by the host framework's hook gate; decisions by Helio.                                                      |
 
 The host-enforced grade is **cooperative**: it works only if the adapter faithfully calls `/evaluate`, honors the decision, and reports `/audit`. A malicious in-process skill that bypasses the hook is outside what this API can prevent (`/install-scan` exists to gate exactly that vector). Helio does not market the hook path as proxy-grade, and neither should you.
 
@@ -40,6 +40,8 @@ An adapter built on this API **MUST**:
 The governance routes require `Authorization: Bearer <HELIO_ADAPTER_TOKEN>`. This is a **separate token** from the SDK's `HELIO_SDK_TOKEN`: an SDK client cannot drive policy decisions, and an adapter cannot call the SDK's `POST /evidence`/`/context` routes. The adapter's evidence access is deliberately narrow: it may attach evidence to a call it is auditing, via the optional `evidence` field on `POST /audit` (success-only, bound to that evaluation's own session/tool, subject to the policy allowlist — see [Populating evidence](#populating-evidence)); it cannot write arbitrary evidence to arbitrary sessions. Both tokens are generated per boot unless set in the environment; a generated token is printed to stderr on start, while an environment-provided one is acknowledged without its value. Requests carrying an `Origin` header are refused (browser-forgery guard), and bodies over 1 MiB are rejected with 413.
 
 If you embed `GovernanceService` directly (instead of running `helio start`), wire an `ApprovalRouter` whenever the policy can emit `require_approval` (explicit rules, `flag_destructive: require_approval`, or `on_tool_drift: require_approval`), otherwise construction and hot-reload fail closed by throwing `GovernanceConfigError` (exported from `@gethelio/proxy`).
+
+The annotation cache keeps its own copy of each `tool` definition it baselines: a library embedder that mutates the object it passed after `evaluate()` returns does not change the baseline later calls are judged against. Adapter-origin baselines stay per-process: unlike the MCP doors' baselines, which [persist in the audit database](./policies.md#baselines-across-restarts), a restart re-baselines them, and `helio baseline accept` does not reach them; persisting them is tracked separately.
 
 ## `POST /evaluate`
 
@@ -71,13 +73,15 @@ If you embed `GovernanceService` directly (instead of running `helio start`), wi
   "approval": { "id": "…", "timeout_ms": 300000, "resolve_path": "/approval/…/resolve" }, // require_approval only
   "limits": { "rate": { } },             // present when a limiter-backed limit rule or a budget matched (rate | spend | budgets)
   "dry_run": { "would_forward": true, "evidence_satisfied": true, "limits_ok": true }, // dry_run only — limits_ok covers the matched rule limit AND budgets
-  "tool_drift": { "changes": [ ] }       // present when the drift gate fired
+  "tool_drift": { "changes": [ ] }       // present when the tool is drifted, in every on_tool_drift mode
 }
 ```
 
 The `decision` is an **outcome**, not Helio's internal rule action: a `rate_limit` rule that still has headroom returns `"allow"` with a `limits.rate` block; only when the bucket is exhausted does it return `"rate_limited"`. There is no `modify` decision — argument rewriting has no engine support today.
 
 The sideband door follows the same [`session.on_unresolved`](./configuration.md#session) policy as the MCP door: a call that omits `session_id` while a `key: session` rate limit, spend limit, or budget is engaged is denied under the default `deny` mode — the wire `decision` stays `"deny"`, with `reason` and `feedback` overridden to name the identity strategies that were tried, and the audit record carries `block_reason: "session_unresolved"`. Under `anonymous` such calls pool into the shared `unknown` bucket (pre-0.12 behavior). Dry-run never denies for this: the `dry_run` block reports `would_forward: false`, `limits_ok: false`, and a named `session_unresolved: true` field instead. Under dry-run the same resolution happens as a pure simulation: a matched `rate_limit`/`spend_limit` rule that clears evidence is peeked — never consumed, never reserving sender-key capacity — its snapshot appears in `limits.rate` / `limits.spend`, and `dry_run.would_forward` / `limits_ok` combine the rule limit with the budget peeks (an unreadable spend amount simulates as `limits.spend.reason: "invalid_amount"`). Both paths report `limits` only when the proxy's rate and spend limiters are wired: `helio start` always wires them, so the qualification bites only a direct embedder that constructs `GovernanceService` without one — there, a matched limit rule resolves as an allow (or a would-forward simulation) carrying no snapshot.
+
+While an operator's [kill switch](./kill-switch.md) is active, `POST /evaluate` answers `decision: "deny"`, `reason: "kill_switch"`, `matched_rule: null` and a `feedback` block, before any rule, limit, budget or cache is touched, under dry-run too; the audit record carries `block_reason: "kill_switch"`, never `policy_denied`, and a later `/audit` for that evaluation answers `already_finalized`. `POST /install-scan` refuses the same way (its record keeps `record_kind: install_scan`), and `POST /approval/:id/resolve` answers `409 { "error": "kill_switch_active" }` while every native ticket's deadline is held; on resume the deadlines continue with the time they had left.
 
 **Errors:** `400` validation / invalid JSON, `401` wrong-or-missing adapter token, `403` Origin header, `413` oversized `metadata`/`tool_input`/body, `400 reserved_metadata_key` (a reserved column key — currently `agent_id` — was passed inside `metadata`; use the top-level field), `400 origin_limit_exceeded` / `400 tool_baseline_limit` / `503 evaluation_backlog_full` / `503 limit_capacity_exhausted` (memory/cardinality budgets — see below), `503 governance_unavailable` (sideband running without the service). Unhandled server faults return `500 { "error": "Internal server error" }`; adapters must fail closed on any 5xx.
 
@@ -119,7 +123,7 @@ A breach of an `on_exceed: deny` budget returns `decision: "budget_exceeded"` �
   "status": "success" | "error" | "not_executed",
   "error": "…",            // optional, when status == "error"
   "duration_ms": 412,      // optional
-  "result": { },           // optional outcome summary
+  "result": { },           // optional outcome summary; stored as the row's upstream_response, summarized under include_responses: false
   "actual_amount": 0.42,   // optional, finite ≥0 — true post-execution spend; overrides the arg-derived amount
   "evidence": [            // optional — see "Populating evidence" below
     { "evidence_key": "recipient", "evidence_data": { "to": "a@b.com" }, "ttl_seconds": 300 }
@@ -136,7 +140,7 @@ A breach of an `on_exceed: deny` budget returns `decision: "budget_exceeded"` �
 }
 ```
 
-Counters are consumed here (not at `/evaluate`), and only when the call actually ran (`success`/`error`, not `not_executed`). `/audit` is **idempotent on `evaluation_id`**: an identical replay returns `200 { already_finalized: true }` with no double-consumption, so a network retry after a lost response is safe. Finalized ids are remembered for one `sdk.evaluation_ttl` after finalization; past that window a replay gets `404 evaluation_unknown`. A different payload under the same id is an adapter bug → `409 evaluation_conflict`.
+Counters are consumed here (not at `/evaluate`), and only when the call actually ran (`success`/`error`, not `not_executed`). `/audit` is **idempotent on `evaluation_id`**: an identical replay returns `200 { already_finalized: true }` with no double-consumption, so a network retry after a lost response is safe. Finalized ids are remembered for one `sdk.evaluation_ttl` after finalization, the latest 50,000 of them; after that a replay gets `404 evaluation_unknown`. Nothing is counted twice either way. A different payload under the same id is an adapter bug → `409 evaluation_conflict`.
 
 **Decision finalization.** `deny`, `rate_limited`, `spend_limited`, `budget_exceeded`, and `dry_run` are **terminal at `/evaluate`** — their audit record is written immediately, so completeness never depends on the adapter calling `/audit`. A later `/audit` for such an evaluation returns `200 { finalized_by: "evaluate" }` and accepts any payload, so adapters may audit unconditionally (within the same one-TTL window).
 
@@ -146,11 +150,13 @@ Counters are consumed here (not at `/evaluate`), and only when the call actually
 
 The optional `evidence` array lets an adapter ground a call's outcome — e.g. recording the recipient a `send` tool actually resolved — so a later [evidence-grounded rule](./policies.md) (`evidence.requires`) can enforce on it. This is the **only** way the adapter token writes evidence; the SDK-scoped `POST /evidence` route is not available to it (see [Authentication](#authentication)). Each entry is `{ evidence_key, evidence_data, ttl_seconds? }`. The proxy binds the write to the **pending evaluation's own** `session_id` and `tool_name` — an adapter cannot target another session — and stores it via the same evidence store the SDK path uses.
 
+The store keeps its own copy of `evidence_data`: a library embedder that mutates the object it passed after `audit()` returns does not change the stored evidence.
+
 Rules:
 
 - **Success-only.** Evidence is written only when `status: "success"`. On `error`/`not_executed` it is ignored (a failed tool must not ground later calls).
 - **First-finalize-only.** Evidence is written once, on the first `/audit`; idempotent replays never re-write (no TTL reset).
-- **Every per-entry failure is soft — never request-fatal.** The audit always finalizes `201`; per-entry outcomes are reported in the response `evidence` array as `{ evidence_key, stored, reason? }`. Reasons: `key_not_in_policy_allowlist` (the key is not named by any `evidence.requires` rule), `too_large` (`evidence_data` over 64 KiB), `too_many` (more than 16 entries — the excess is dropped), `no_session` (the evaluation had no `session_id`), `evidence_unavailable` (this deployment runs governance without an evidence store), `closed` (the store is shutting down). **A rejected key still finalizes the audit with `201`** — the only signal is the per-entry outcome — and its evidence is not stored, so a later grounded `/evaluate` will fail closed. Make sure every key you populate is named by an `evidence.requires` rule.
+- **Every per-entry failure is soft — never request-fatal.** The audit always finalizes `201`; per-entry outcomes are reported in the response `evidence` array as `{ evidence_key, stored, reason? }`. Reasons: `key_not_in_policy_allowlist` (the key is not named by any `evidence.requires` rule), `too_large` (`evidence_data` over 64 KiB), `too_many` (more than 16 entries — the excess is dropped), `no_session` (the evaluation had no `session_id`), `evidence_unavailable` (this deployment runs governance without an evidence store), `session_full` (the session already holds 2 MiB of state), `closed` (the store is shutting down). **A rejected key still finalizes the audit with `201`** — the only signal is the per-entry outcome — and its evidence is not stored, so a later grounded `/evaluate` will fail closed. Make sure every key you populate is named by an `evidence.requires` rule.
 - **Idempotency.** Evidence is part of the `/audit` idempotency hash (order-independent): an identical retry replays cleanly, but the same `evaluation_id` with divergent evidence is `409 evaluation_conflict`.
 
 **Other responses:** `404 evaluation_unknown`, `404 evaluation_expired` (the decision aged out — see below), `409 approval_unresolved` (resolve the approval first; **retryable** with short backoff).
@@ -164,16 +170,18 @@ Rules:
 
 A token-bearing adapter is in the threat model, so several caller-controlled growth vectors are bounded. Breaches fail closed (the call is refused, never silently dropped):
 
-| Budget                          | Limit           | On breach                                                                 |
-| ------------------------------- | --------------- | ------------------------------------------------------------------------- |
-| Distinct origins                | 32              | `400 origin_limit_exceeded`                                               |
-| Baselined tools per origin      | 1,024           | `400 tool_baseline_limit` (first-seen only; existing tools keep updating) |
-| `tool_input` (serialized)       | 64 KiB          | `413`                                                                     |
-| `metadata` (serialized)         | 4 KiB           | `413`                                                                     |
-| Pending evaluations             | 10,000 / 64 MiB | `503 evaluation_backlog_full`                                             |
-| Distinct `sender_id` limit keys | 50,000          | `503 limit_capacity_exhausted`                                            |
+| Budget                          | Limit                                    | On breach                                                                       |
+| ------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------------- |
+| Distinct origins                | 32                                       | `400 origin_limit_exceeded`                                                     |
+| Baselined tools per origin      | 1,024                                    | `400 tool_baseline_limit` (first-seen only; existing tools keep updating)       |
+| Tool definitions, all origins   | 4 MiB                                    | `400 tool_baseline_limit` (first-seen only)                                     |
+| `tool_input` (serialized)       | 64 KiB                                   | `413`                                                                           |
+| `metadata` (serialized)         | 4 KiB                                    | `413`                                                                           |
+| Pending evaluations             | 10,000 / 8 MiB of arguments and metadata | `503 evaluation_backlog_full`                                                   |
+| Finished evaluations remembered | 50,000                                   | none: the oldest is forgotten, and a replay of it gets `404 evaluation_unknown` |
+| Distinct `sender_id` limit keys | 10,000 per 512 MiB of heap               | `503 limit_capacity_exhausted`                                                  |
 
-The `sender_id` budget is a **reservation registry**: because `sender_id` is caller-minted, a new sender key is reserved at `/evaluate` (pre-execution, so it can fail closed) and released once its limiter or budget bucket empties. It is scoped to sender-derived keys only — `sender:*` rule-limit keys and `budget:<name>:sender:*` budget buckets — so a flood of sender ids can never starve the structural MCP path's `tool`/`session` limits. A sender that exercises several sender-keyed rules or budgets holds one slot per exercised bucket.
+The `sender_id` budget is a **reservation registry**: because `sender_id` is caller-minted, a new sender key is reserved at `/evaluate` (pre-execution, so it can fail closed) and released once its limiter or budget bucket empties. It is scoped to sender-derived keys only — `sender:*` rule-limit keys and `budget:<name>:sender:*` budget buckets — and the registry admits as many as one limiter can hold. Sender keys and session keys are tracked in the same tables, so senders that fill one also keep new sessions out of it until their windows pass; keys already tracked, `tool` keys included, are unaffected (see [When a limit cannot track another key](./policies.md#when-a-limit-cannot-track-another-key)). A sender that exercises several sender-keyed rules or budgets holds one slot per exercised bucket.
 
 ## `POST /install-scan`
 
@@ -210,7 +218,7 @@ The resolution does **not** write the audit record; the subsequent `/audit` does
 
 When one or more `on_exceed: require_approval` budgets breach (issue #14), the sideband raises **exactly one merged native ticket per call, always in the standard `approval` block** — the response never contains a second approval block, and there is no separate budget-approval wire shape. The one resolution decides everything the call gated:
 
-- **Merged ticket** (a `require_approval` rule AND breached budgets): one ticket carries both contexts — the rule fields plus `breached_budgets` (visible on the dashboard and the approvals REST API; native tickets never notify channels, so no webhook fires. The block is not part of the `/evaluate` response). Its timeout comes from the RULE's approval config. Approving resolves both gates; denying resolves both as denied.
+- **Merged ticket** (a `require_approval` rule AND breached budgets): one ticket carries both contexts, the rule fields plus `breached_budgets` (visible on the dashboard and the approvals REST API; native tickets never notify channels, so no webhook fires. The block is not part of the `/evaluate` response). Its timeout comes from the RULE's approval config. Approving resolves both gates; denying resolves both as denied. A native ticket also carries `tool_drift` (the response's `changes` plus the call's `on_tool_drift` `mode`) whenever the `/evaluate` response did; see [drift-escalated tickets](./approvals.md#drift-escalated-tickets) for how to read the hold on it.
 - **Budget-only ticket** (the rule allowed; only the money gate objected): the ticket's timeout comes from the first breached budget's `approval` config (config order), falling back to the global `approval.timeout`.
 
 This merged single-decision contract is the sideband's deliberate interpretation of the execution order: the one-round-trip `/evaluate` contract cannot sequence the rule gate and the money gate as separate pre-execution phases (the host, not Helio, is the enforcement point and executes after the single resolution), so merging is the only single-round-trip semantics that keeps the budget gate enforced. The MCP door, which can sequence gates in time, keeps two sequential human decisions instead. This asymmetry is intentional and regression-tested. If a future adapter needs separate approvers for the policy gate vs the money gate, that ships as an additive capability-declared extension, never as a change to this default.
@@ -223,7 +231,7 @@ Commit semantics at `/audit` (on top of the [decision-finalization rules](#post-
 
 Sideband activity shares the audit schema with the MCP path, plus three columns (also used by the dashboard):
 
-- `record_kind` — `tool_call` | `drift_event` | `install_scan` | `evaluation_expired`.
+- `record_kind` — `tool_call` | `drift_event` | `install_scan` | `evaluation_expired` | `policy_reload` (a config reload attempt the proxy records about itself; see [Policy Reload Records](./audit.md#policy-reload-records)).
 - `origin` — `mcp` for the proxy path, or the adapter origin string.
 - `metadata` — the adapter-supplied context object, stored as sent (well-known match keys: `channel_id`, `sender_id`, `sender_name`, `conversation_id`). `agent_id` is **not** carried here — it has its own column and is rejected if placed in `metadata`.
 

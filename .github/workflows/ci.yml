@@ -16,7 +16,7 @@ permissions:
 jobs:
   secret-scan:
     name: Secret Scan
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
 
     steps:
@@ -30,7 +30,7 @@ jobs:
 
   ci:
     name: Docs, Audit, Lint, Typecheck, Build & Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
 
     steps:
@@ -112,6 +112,17 @@ jobs:
           fi
           echo "::notice title=Dependency audit skipped::No dependency manifest or install input changed in this PR (package.json / pnpm-lock.yaml / pnpm-workspace.yaml / .npmrc / .pnpmfile.* / patches/). The full-tree audit is enforced on main, on release, and by the daily Security Audit workflow."
 
+      # The release SBOMs' generator and guard run on every push and
+      # pull request so a pnpm or manifest change that breaks them is
+      # red here, not at the next tag (the proxy's asset shipped empty
+      # for three releases while nothing ran it, issue #349). Written
+      # to the runner's temp directory: the documents are prettier-dirty
+      # and `pnpm format:check` scans the workspace below.
+      - name: Generate and check the SBOMs
+        run: |
+          scripts/generate-sbom.sh proxy "$RUNNER_TEMP/sbom.json"
+          scripts/generate-sbom.sh dashboard "$RUNNER_TEMP/sbom-dashboard.json"
+
       - name: Build
         run: pnpm build
 
@@ -119,6 +130,21 @@ jobs:
       # sample through the built CLI (dist/cli.js + bundled dashboard assets).
       - name: Docs drift + config samples check
         run: pnpm docs:check:ci
+
+      # The CI example docs/policy-simulate.md documents, re-proven on every
+      # run from this build: seed the sample corpus and replay its current
+      # epoch against its own policy, exit 2 on any changed decision. The page's
+      # snippet is reviewed by hand; this step proves the run. Written to the
+      # runner's temp directory: the seed writes a README and a config that
+      # `pnpm format:check` would otherwise scan.
+      - name: Run the documented policy simulation example
+        run: |
+          node packages/proxy/dist/cli.js init --demo "$RUNNER_TEMP/helio-demo"
+          cd "$RUNNER_TEMP/helio-demo"
+          node "$GITHUB_WORKSPACE/packages/proxy/dist/cli.js" policy simulate --demo --fail-on-change
+
+      - name: No-telemetry guard
+        run: pnpm check:no-telemetry
 
       - name: Lint
         run: pnpm lint
@@ -153,15 +179,36 @@ jobs:
 
   docker:
     name: Docker Build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
+
+    # A registry on localhost for the SBOM attestation check below: BuildKit
+    # attaches attestations to a pushed image, not to one loaded into the
+    # daemon, and imagetools reads them back from a registry.
+    services:
+      registry:
+        image: registry:3
+        ports:
+          - 5000:5000
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: '.nvmrc'
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          # The builder runs in a container; host networking lets it reach
+          # the registry service on localhost:5000.
+          driver-opts: network=host
 
       - name: Build Docker image
         uses: docker/build-push-action@v6
@@ -173,6 +220,36 @@ jobs:
           tags: helio:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # The image must hold exactly the proxy's production tree from the
+      # lockfile, the tree the release sbom.json inventories (issue #366:
+      # the dashboard's tree and the deps stage's dev store rode along
+      # unnoticed). Reads the lockfile only; nothing is installed here.
+      - name: Assert the image holds the proxy's production tree and no other package
+        run: scripts/check-image-inventory.sh helio:ci
+
+      # The same build once more, cached, with the SBOM attestation the
+      # release build attaches, pushed to the registry service so it can be
+      # read back the way a consumer reads it from ghcr.io. The guard
+      # asserts the attestation's proxy tree equals the lockfile's (issue
+      # #368); a scanner change that drops or invents a package fails here,
+      # not at the tag.
+      - name: Build the image with its SBOM attestation into the local registry
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: true
+          tags: localhost:5000/helio:ci
+          provenance: mode=max
+          sbom: 'generator=docker/buildkit-syft-scanner:1.12.0'
+          cache-from: type=gha
+
+      - name: Assert the image's SBOM attestation lists the proxy's production tree
+        run: |
+          docker buildx imagetools inspect localhost:5000/helio:ci \
+            --format '{{ json .SBOM }}' > "$RUNNER_TEMP/image-sbom.json"
+          scripts/check-image-sbom.sh "$RUNNER_TEMP/image-sbom.json"
 
       - name: Validate the demo config
         working-directory: docker

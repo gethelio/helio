@@ -1,4 +1,5 @@
-import { parseDuration } from './config/schema.js'
+import { parseByteSize, parseDuration } from './config/schema.js'
+import type { ResponseBudget } from './upstream/response-budget.js'
 import { helioLogTag } from './util/log-label.js'
 import { SseUpstreamForwarder, StreamableHttpForwarder } from './upstream/index.js'
 import { StdioForwarder } from './transport/stdio-wrapper.js'
@@ -8,6 +9,17 @@ import type { McpForwarder } from './mcp/types.js'
 export interface BuiltForwarder {
   readonly forwarder: McpForwarder
   readonly close?: () => Promise<void>
+}
+
+export interface CreateForwarderOptions {
+  /**
+   * Aborts the connect window (issue #299): the SSE endpoint wait and the
+   * stdio spawn. `helio start` passes none; `helio scan` passes the signal
+   * its SIGINT handler fires while the forwarder is still being built.
+   */
+  readonly signal?: AbortSignal
+  /** Answer bytes in flight, shared by every upstream and door. Default: this forwarder's own. */
+  readonly responseBudget?: ResponseBudget
 }
 
 /**
@@ -20,7 +32,12 @@ export interface BuiltForwarder {
 export async function createForwarderFromConfig(
   config: Pick<SingularHelioConfig, 'upstream'>,
   upstreamName?: string,
+  options: CreateForwarderOptions = {},
 ): Promise<BuiltForwarder> {
+  const limits = {
+    maxResponseBytes: parseByteSize(config.upstream.max_response),
+    responseBudget: options.responseBudget,
+  }
   switch (config.upstream.transport) {
     case 'streamable-http': {
       // connect() is a no-op (upstream sessions are established lazily), so
@@ -30,6 +47,7 @@ export async function createForwarderFromConfig(
         url: config.upstream.url as string,
         headers: config.upstream.headers,
         requestTimeoutMs: parseDuration(config.upstream.request_timeout),
+        ...limits,
         protocolVersion: config.upstream.protocol_version,
         upstreamName,
       })
@@ -51,18 +69,21 @@ export async function createForwarderFromConfig(
         headers: config.upstream.headers,
         connectTimeoutMs: parseDuration(config.upstream.connect_timeout),
         requestTimeoutMs: parseDuration(config.upstream.request_timeout),
+        ...limits,
       })
-      await sse.connect()
+      await sse.connect(options.signal)
       return { forwarder: sse, close: () => sse.close() }
     }
     case 'stdio': {
       const stdio = new StdioForwarder({
         command: config.upstream.command as string,
         args: config.upstream.args,
+        env: config.upstream.env,
         requestTimeoutMs: parseDuration(config.upstream.request_timeout),
+        ...limits,
         upstreamName,
       })
-      await stdio.start()
+      await stdio.start(options.signal)
       return { forwarder: stdio, close: () => stdio.close() }
     }
   }

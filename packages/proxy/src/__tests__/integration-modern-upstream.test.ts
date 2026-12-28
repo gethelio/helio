@@ -46,6 +46,7 @@ describe('2026-07-28-only ("modern-only") upstream', () => {
         url: `http://127.0.0.1:${String(upstream.port)}/mcp`,
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
       },
       policies: policiesConfig,
     })
@@ -67,7 +68,7 @@ describe('2026-07-28-only ("modern-only") upstream', () => {
         auditWriter,
       },
     )
-    proxy = startOnDynamicPort(createApp(config, governedForwarder))
+    proxy = await startOnDynamicPort(createApp(config, governedForwarder))
     proxyUrl = `http://127.0.0.1:${String(proxy.port)}/mcp`
   })
 

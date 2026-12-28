@@ -3,12 +3,15 @@ import type { z } from 'zod'
 import {
   helioConfigSchema,
   durationSchema,
+  parseByteSize,
   parseDuration,
   upstreamNameSchema,
+  upstreamSchema,
   namedUpstreamEntrySchema,
   upstreamsListSchema,
   isSingularConfig,
   isNamedConfig,
+  largestMaxResponse,
 } from './schema.js'
 import type { HelioConfig } from './schema.js'
 
@@ -45,6 +48,154 @@ describe('durationSchema', () => {
 
   it.each(['abc', '300', 's300', '', '300x', '1.5h', '-5s', '10 s'])('rejects "%s"', (val) => {
     expect(durationSchema.safeParse(val).success).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Every duration setting: malformed values, and values too long for a timer
+// (issues #543 and #558)
+// ---------------------------------------------------------------------------
+
+describe('duration settings', () => {
+  const upstream = { url: 'http://localhost:8080/sse', transport: 'sse' }
+  // With the dashboard off, the routing checks parse the approval durations too.
+  const viaSlack = {
+    dashboard: { enabled: false, api_secret: 'test-secret' },
+    approval: {
+      channels: [{ type: 'slack', bot_token: 't', signing_secret: 's', channel: '#c' }],
+    },
+  }
+  const withRule = (rule: Record<string, unknown>, approval: Record<string, unknown> = {}) =>
+    minimalConfig({
+      ...viaSlack,
+      approval: { ...viaSlack.approval, ...approval },
+      policies: { rules: [{ match: { tool: 'x' }, ...rule }] },
+    })
+  const withBudget = (budget: Record<string, unknown>) =>
+    minimalConfig({
+      ...viaSlack,
+      budgets: [
+        {
+          name: 'b',
+          limit: 1,
+          currency: 'USD',
+          window: '1h',
+          contributors: [{ match: { tool: 'x' }, field: '$.amount' }],
+          ...budget,
+        },
+      ],
+    })
+  const breakGlass = (approval: Record<string, unknown>) =>
+    withBudget({ on_exceed: 'require_approval', approval: { channel: 'slack', ...approval } })
+  const named = (entry: Record<string, unknown>) => ({
+    version: '1',
+    upstreams: [{ name: 'a', ...upstream, ...entry }],
+    dashboard: { enabled: false },
+  })
+  const requireApproval = { action: 'require_approval' }
+
+  /** Settings whose value becomes the delay of a timer. */
+  const timers: [path: string, config: (value: string) => unknown][] = [
+    [
+      'upstream.connect_timeout',
+      (v) => minimalConfig({ upstream: { ...upstream, connect_timeout: v } }),
+    ],
+    [
+      'upstream.request_timeout',
+      (v) => minimalConfig({ upstream: { ...upstream, request_timeout: v } }),
+    ],
+    ['upstreams.0.connect_timeout', (v) => named({ connect_timeout: v })],
+    ['upstreams.0.request_timeout', (v) => named({ request_timeout: v })],
+    [
+      'dashboard.sse_heartbeat_interval',
+      (v) => minimalConfig({ dashboard: { enabled: false, sse_heartbeat_interval: v } }),
+    ],
+    [
+      'policies.tool_revalidation.interval',
+      (v) => minimalConfig({ policies: { tool_revalidation: { interval: v } } }),
+    ],
+    [
+      'approval.timeout',
+      (v) =>
+        withRule(
+          { ...requireApproval, approval: { channel: 'slack', escalation_after: '1s' } },
+          { timeout: v },
+        ),
+    ],
+    [
+      'policies.rules.0.approval.timeout',
+      (v) =>
+        withRule({
+          ...requireApproval,
+          approval: { channel: 'slack', timeout: v, escalation_after: '1s' },
+        }),
+    ],
+    ['budgets.0.approval.timeout', (v) => breakGlass({ timeout: v, escalation_after: '1s' })],
+  ]
+
+  /** Settings that are only compared with a clock, so any length is fine. */
+  const windows: typeof timers = [
+    ['audit.retention', (v) => minimalConfig({ audit: { retention: v } })],
+    ['sdk.evaluation_ttl', (v) => minimalConfig({ sdk: { evaluation_ttl: v } })],
+    [
+      'policies.tool_revalidation.max_advertised_ttl',
+      (v) => minimalConfig({ policies: { tool_revalidation: { max_advertised_ttl: v } } }),
+    ],
+    [
+      'policies.rules.0.limits.window',
+      (v) => withRule({ action: 'rate_limit', limits: { max_calls: 1, window: v } }),
+    ],
+    [
+      'policies.rules.0.limits.max_spend.window',
+      (v) =>
+        withRule({
+          action: 'spend_limit',
+          limits: { max_spend: { field: '$.amount', limit: 1, currency: 'USD', window: v } },
+        }),
+    ],
+    ['budgets.0.idle_ttl', (v) => withBudget({ window: 'session', key: 'session', idle_ttl: v })],
+    ['budgets.0.window', (v) => withBudget({ window: v })],
+  ]
+
+  const escalations: typeof timers = [
+    [
+      'policies.rules.0.approval.escalation_after',
+      (v) => withRule({ ...requireApproval, approval: { channel: 'slack', escalation_after: v } }),
+    ],
+    ['budgets.0.approval.escalation_after', (v) => breakGlass({ escalation_after: v })],
+  ]
+
+  const issuesOf = (config: unknown): string[] =>
+    helioConfigSchema
+      .safeParse(config)
+      .error?.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`) ?? []
+
+  it.each(timers)('%s takes 596h and refuses anything longer, by name', (path, config) => {
+    expect(issuesOf(config('596h'))).toEqual([])
+    for (const tooLong of ['597h', '30d', '50d', `${'9'.repeat(400)}d`]) {
+      expect(issuesOf(config(tooLong))).toEqual([
+        `${path}: Duration must be at most 596h (about 24.8 days)`,
+      ])
+    }
+  })
+
+  it.each(windows)('%s takes 90d', (_path, config) => {
+    expect(issuesOf(config('90d'))).toEqual([])
+  })
+
+  it.each([...timers, ...escalations, ...windows.filter(([path]) => path !== 'budgets.0.window')])(
+    '%s names itself and the format when the value is malformed',
+    (path, config) => {
+      expect(issuesOf(config('zz'))).toEqual([
+        `${path}: Duration must be a number followed by s, m, h, or d (e.g. "300s", "1h", "90d")`,
+      ])
+    },
+  )
+
+  it('budgets.0.window also names its other form when the value is malformed', () => {
+    expect(issuesOf(withBudget({ window: 'zz' }))).toEqual([
+      'budgets.0.window: Window must be "session" or a number followed by s, m, h, or d (e.g. "300s", "1h", "90d")',
+    ])
   })
 })
 
@@ -235,10 +386,11 @@ describe('helioConfigSchema', () => {
           protocol_version: 'auto',
           connect_timeout: '10s',
           request_timeout: '30s',
+          max_response: '8mb',
           forward_headers: [],
           headers: {},
         },
-        listen: { port: 3000, host: '127.0.0.1', allowed_origins: [] },
+        listen: { port: 3000, host: '127.0.0.1', allowed_origins: [], max_body: '4mb' },
         session: {
           identity: [{ source: 'header', name: 'x-helio-session-id' }, { source: 'legacy_header' }],
           on_unresolved: 'deny',
@@ -405,6 +557,7 @@ describe('helioConfigSchema', () => {
         'protocol_version',
         'connect_timeout',
         'request_timeout',
+        'max_response',
         'forward_headers',
         'headers',
       ])
@@ -412,6 +565,7 @@ describe('helioConfigSchema', () => {
       expect(result.data.protocol_version).toBe('auto')
       expect(result.data.connect_timeout).toBe('10s')
       expect(result.data.request_timeout).toBe('30s')
+      expect(result.data.max_response).toBe('8mb')
       expect(result.data.forward_headers).toEqual([])
       expect(result.data.headers).toEqual({})
     })
@@ -716,6 +870,51 @@ describe('helioConfigSchema', () => {
         }),
       )
       expect(result.success).toBe(true)
+    })
+
+    it('accepts env on a stdio entry as a string map (issue #398)', () => {
+      const result = helioConfigSchema.safeParse(
+        namedMinimal({
+          upstreams: [
+            {
+              name: 'files',
+              transport: 'stdio',
+              command: 'node',
+              env: { FILES_ROOT: '/tmp', API_KEY: '${API_KEY}' },
+            },
+          ],
+        }),
+      )
+      expect(result.success).toBe(true)
+      if (!result.success || !isNamedConfig(result.data)) return
+      expect(result.data.upstreams[0]?.env).toEqual({ FILES_ROOT: '/tmp', API_KEY: '${API_KEY}' })
+    })
+
+    it('refuses env on a non-stdio entry, naming the transport rule (issue #398)', () => {
+      const result = helioConfigSchema.safeParse(
+        namedMinimal({
+          upstreams: [{ name: 'github', url: 'http://localhost:8081/mcp', env: { X: 'y' } }],
+        }),
+      )
+      expect(result.success).toBe(false)
+      if (result.success) return
+      expect(result.error.issues.map((i) => ({ path: i.path, message: i.message }))).toStrictEqual([
+        {
+          path: ['upstreams', 0, 'env'],
+          message: '"env" applies only when transport is "stdio"',
+        },
+      ])
+    })
+
+    it('refuses a non-string env value on a stdio entry (issue #398)', () => {
+      const result = helioConfigSchema.safeParse(
+        namedMinimal({
+          upstreams: [{ name: 'files', transport: 'stdio', command: 'node', env: { PORT: 8080 } }],
+        }),
+      )
+      expect(result.success).toBe(false)
+      if (result.success) return
+      expect(result.error.issues[0]?.path).toEqual(['upstreams', 0, 'env', 'PORT'])
     })
 
     it('forwards the named sse missing-url issue with its full path (issue #313)', () => {
@@ -1422,6 +1621,30 @@ describe('helioConfigSchema', () => {
       expect(result.success).toBe(true)
     })
 
+    it('accepts env on a singular stdio upstream (issue #398)', () => {
+      const result = helioConfigSchema.safeParse(
+        minimalConfig({
+          upstream: { transport: 'stdio', command: 'node', env: { FILES_ROOT: '/tmp' } },
+        }),
+      )
+      expect(result.success).toBe(true)
+      if (!result.success || !isSingularConfig(result.data)) return
+      expect(result.data.upstream.env).toEqual({ FILES_ROOT: '/tmp' })
+    })
+
+    it('refuses env on a singular non-stdio upstream at path upstream.env (issue #398)', () => {
+      const result = helioConfigSchema.safeParse(
+        minimalConfig({
+          upstream: { url: 'http://localhost:8080', transport: 'sse', env: { X: 'y' } },
+        }),
+      )
+      expect(result.success).toBe(false)
+      if (result.success) return
+      expect(result.error.issues.map((i) => ({ path: i.path, message: i.message }))).toStrictEqual([
+        { path: ['upstream', 'env'], message: '"env" applies only when transport is "stdio"' },
+      ])
+    })
+
     it('reports the missing command, not url, for a stdio upstream with neither (issue #313)', () => {
       const result = helioConfigSchema.safeParse(
         minimalConfig({ upstream: { transport: 'stdio' } }),
@@ -1782,6 +2005,94 @@ describe('helioConfigSchema', () => {
       if (result.success) return
       expect(result.error.issues[0]?.path).toEqual(['listen', 'allowed_origins', 0])
     })
+  })
+
+  // -------------------------------------------------------------------------
+  // listen.max_body
+  // -------------------------------------------------------------------------
+
+  describe('listen.max_body', () => {
+    it('defaults to 4mb', () => {
+      const result = helioConfigSchema.safeParse(minimalConfig())
+      expect(result.success).toBe(true)
+      if (!result.success) return
+      expect(result.data.listen.max_body).toBe('4mb')
+    })
+
+    it.each([
+      ['64kb', 65_536],
+      ['512kb', 524_288],
+      ['4mb', 4_194_304],
+      ['64mb', 67_108_864],
+    ])('accepts %s', (size, bytes) => {
+      const result = helioConfigSchema.safeParse(minimalConfig({ listen: { max_body: size } }))
+      expect(result.success).toBe(true)
+      if (!result.success) return
+      expect(result.data.listen.max_body).toBe(size)
+      expect(parseByteSize(size)).toBe(bytes)
+    })
+
+    it.each(['63kb', '65mb', '0mb', '4MB', '4', '-1mb', '1.5mb', ' 4mb', '4gb', '', 4, null])(
+      'refuses %j with one issue at its own path, beside an unrelated error',
+      (size) => {
+        const result = helioConfigSchema.safeParse(
+          minimalConfig({ listen: { max_body: size }, audit: { retention: 'soon' } }),
+        )
+        expect(result.success).toBe(false)
+        if (result.success) return
+        const paths = result.error.issues.map((issue) => issue.path.join('.'))
+        expect(paths.filter((path) => path === 'listen.max_body')).toHaveLength(1)
+        expect(paths).toContain('audit.retention')
+      },
+    )
+
+    it('names the accepted range when the size is out of it', () => {
+      const result = helioConfigSchema.safeParse(minimalConfig({ listen: { max_body: '65mb' } }))
+      expect(result.success).toBe(false)
+      if (result.success) return
+      expect(result.error.issues[0]?.message).toContain('between 64kb and 64mb')
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // upstream.max_response
+  // -------------------------------------------------------------------------
+
+  describe('upstream.max_response', () => {
+    const upstream = (max_response?: unknown) => ({
+      url: 'http://localhost:8080/mcp',
+      ...(max_response !== undefined && { max_response }),
+    })
+
+    it('defaults to 8mb, on a named upstream too', () => {
+      const one = helioConfigSchema.parse(minimalConfig({ upstream: upstream() }))
+      expect(largestMaxResponse(one)).toBe(8 * 1_024 * 1_024)
+      const { upstream: _single, ...rest } = minimalConfig()
+      const named = helioConfigSchema.parse({
+        ...rest,
+        upstreams: [
+          { name: 'a', ...upstream('64kb') },
+          { name: 'b', ...upstream() },
+        ],
+      })
+      expect(largestMaxResponse(named)).toBe(8 * 1_024 * 1_024)
+    })
+
+    it.each(['64kb', '512kb', '8mb', '64mb'])('accepts %s', (size) => {
+      const config = helioConfigSchema.parse(minimalConfig({ upstream: upstream(size) }))
+      expect(largestMaxResponse(config)).toBe(parseByteSize(size))
+    })
+
+    it.each(['63kb', '65mb', '0mb', '8MB', '8', '1.5mb', '', 8, null])(
+      'refuses %j with one issue at its own path',
+      (size) => {
+        const result = helioConfigSchema.safeParse(minimalConfig({ upstream: upstream(size) }))
+        expect(result.success).toBe(false)
+        if (result.success) return
+        const paths = result.error.issues.map((issue) => issue.path.join('.'))
+        expect(paths).toEqual(['upstream.max_response'])
+      },
+    )
   })
 
   // -------------------------------------------------------------------------
@@ -2431,7 +2742,7 @@ describe('helioConfigSchema', () => {
       expect(result.success).toBe(true)
     })
 
-    it('error message mentions openssl rand -hex 32 hint', () => {
+    it('error message points at helio secret', () => {
       const result = helioConfigSchema.safeParse(
         minimalConfig({ policies: { flag_destructive: 'require_approval' } }),
       )
@@ -2440,7 +2751,7 @@ describe('helioConfigSchema', () => {
       const msg = result.error.issues.find(
         (i) => i.path.join('.') === 'dashboard.api_secret',
       )?.message
-      expect(msg).toContain('openssl rand -hex 32')
+      expect(msg).toContain('helio secret')
     })
   })
 
@@ -2484,6 +2795,33 @@ describe('helioConfigSchema', () => {
       const result = helioConfigSchema.safeParse(minimalConfig())
       expect(result.success).toBe(true)
       if (result.success) expect(result.data.policies.on_tool_drift).toBeUndefined()
+    })
+  })
+
+  // -------------------------------------------------------------------------
+  // Policies: persist_baselines (issue #60)
+  // -------------------------------------------------------------------------
+
+  describe('policies.persist_baselines', () => {
+    it.each([true, false])('accepts %s', (value) => {
+      const result = helioConfigSchema.safeParse(
+        minimalConfig({ policies: { persist_baselines: value } }),
+      )
+      expect(result.success).toBe(true)
+      if (result.success) expect(result.data.policies.persist_baselines).toBe(value)
+    })
+
+    it('is optional and stays undefined when absent (the CLI reads undefined as true)', () => {
+      const result = helioConfigSchema.safeParse(minimalConfig())
+      expect(result.success).toBe(true)
+      if (result.success) expect(result.data.policies.persist_baselines).toBeUndefined()
+    })
+
+    it('rejects a string', () => {
+      const result = helioConfigSchema.safeParse(
+        minimalConfig({ policies: { persist_baselines: 'false' } }),
+      )
+      expect(result.success).toBe(false)
     })
   })
 
@@ -3404,6 +3742,44 @@ describe('helioConfigSchema', () => {
     })
   })
 
+  describe('audit.path (issue #406)', () => {
+    const tooSmall = 'Too small: expected string to have >=1 characters'
+
+    it('rejects an empty audit.path', () => {
+      const result = helioConfigSchema.safeParse(minimalConfig({ audit: { path: '' } }))
+      expect(result.success).toBe(false)
+      if (result.success) return
+      expect(result.error.issues[0]?.path).toEqual(['audit', 'path'])
+      expect(result.error.issues[0]?.message).toBe(tooSmall)
+    })
+
+    it('rejects a whitespace-only audit.path', () => {
+      // better-sqlite3 trims the filename it opens, so three spaces would be
+      // an anonymous, temporary database: the schema trims before min(1).
+      const result = helioConfigSchema.safeParse(minimalConfig({ audit: { path: '   ' } }))
+      expect(result.success).toBe(false)
+      if (result.success) return
+      expect(result.error.issues[0]?.path).toEqual(['audit', 'path'])
+      expect(result.error.issues[0]?.message).toBe(tooSmall)
+    })
+
+    it('trims a padded audit.path to what SQLite opens', () => {
+      const result = helioConfigSchema.safeParse(
+        minimalConfig({ audit: { path: ' ./padded.db ' } }),
+      )
+      expect(result.success).toBe(true)
+      if (!result.success) return
+      expect(result.data.audit.path).toBe('./padded.db')
+    })
+
+    it('keeps the default when audit.path is omitted', () => {
+      const result = helioConfigSchema.safeParse(minimalConfig({ audit: {} }))
+      expect(result.success).toBe(true)
+      if (!result.success) return
+      expect(result.data.audit.path).toBe('./helio-audit.db')
+    })
+  })
+
   describe('unknown top-level keys (issue #167)', () => {
     it('rejects a top-level rules: key, naming it', () => {
       const result = helioConfigSchema.safeParse(
@@ -3642,5 +4018,112 @@ describe('helioConfigSchema', () => {
       expect(paths).toContain('audit')
       expect(paths).toContain('sdk')
     })
+
+    // One row per object-level or list-level check in schema.ts. Each config
+    // carries an unknown key plus a value that check rejects, so a row fails
+    // if its check runs on an object whose keys are not clean. A typo on its
+    // own would not: most of these checks have nothing to report about one.
+    const ruleMatching = (match: Record<string, unknown>) => ({
+      policies: { rules: [{ name: 'r', match: { tool: 'a', ...match }, action: 'allow' }] },
+    })
+    const namedConfig = (
+      upstreams: readonly unknown[],
+      dashboard: unknown = { enabled: false },
+    ) => ({
+      version: '1',
+      upstreams,
+      dashboard,
+    })
+    const url = 'http://localhost:8080'
+
+    it.each<[site: string, path: string, config: unknown]>([
+      ['upstream', 'upstream', minimalConfig({ upstream: { transport: 'stdio', zz: 1 } })],
+      ['upstreams entry', 'upstreams.0', namedConfig([{ name: 'a', transport: 'stdio', zz: 1 }])],
+      [
+        'upstreams list',
+        'upstreams.0',
+        namedConfig([
+          { name: 'a', url, zz: 1 },
+          { name: 'a', url },
+        ]),
+      ],
+      ['listen', 'listen', minimalConfig({ listen: { allowed_origins: ['*'], zz: 1 } })],
+      [
+        'session',
+        'session',
+        minimalConfig({
+          session: {
+            identity: [
+              { source: 'header', name: 'x-a' },
+              { source: 'header', name: 'x-a' },
+            ],
+            zz: 1,
+          },
+        }),
+      ],
+      [
+        'input condition',
+        'policies.rules.0.match.input.$.a',
+        minimalConfig(ruleMatching({ input: { '$.a': { zz: 1 } } })),
+      ],
+      [
+        'metadata condition',
+        'policies.rules.0.match.metadata.a',
+        minimalConfig(ruleMatching({ metadata: { a: { zz: 1 } } })),
+      ],
+      [
+        'tool_revalidation',
+        'policies.tool_revalidation',
+        minimalConfig({ policies: { tool_revalidation: { interval: '1s', zz: 1 } } }),
+      ],
+      [
+        'budget',
+        'budgets.0',
+        minimalConfig({
+          budgets: [
+            {
+              name: 'b',
+              limit: 1,
+              currency: 'USD',
+              window: '1h',
+              idle_ttl: '1h',
+              contributors: [{ match: { tool: 'a' }, field: '$.a' }],
+              zz: 1,
+            },
+          ],
+        }),
+      ],
+      ['root, singular', 'dashboard', minimalConfig({ dashboard: { enabled: true, zz: 1 } })],
+      ['root, named', 'dashboard', namedConfig([{ name: 'a', url }], { enabled: true, zz: 1 })],
+    ])('reports only the unknown key when the %s check would also fail', (_site, path, config) => {
+      const result = helioConfigSchema.safeParse(config)
+      expect(result.success).toBe(false)
+      if (result.success) return
+      expect(result.error.issues.map((i) => [i.code, i.path.join('.')])).toEqual([
+        ['unrecognized_keys', path],
+      ])
+    })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// upstreamSchema (issue #299): the singular entry schema, exported so a bare
+// `helio scan --upstream <url>` target takes the same defaults and checks as a
+// configured upstream without going through the root schema.
+// ---------------------------------------------------------------------------
+
+describe('upstreamSchema (issue #299)', () => {
+  it('parses a bare url with the entry defaults', () => {
+    const entry = upstreamSchema.parse({ url: 'http://127.0.0.1:8080/mcp' })
+    expect(entry.transport).toBe('streamable-http')
+    expect(entry.request_timeout).toBe('30s')
+    expect(entry.connect_timeout).toBe('10s')
+    expect(entry.protocol_version).toBe('auto')
+    expect(entry.headers).toEqual({})
+  })
+
+  it('applies the shared entry checks', () => {
+    const result = upstreamSchema.safeParse({ transport: 'stdio' })
+    expect(result.success).toBe(false)
   })
 })

@@ -119,6 +119,20 @@ describe('streamable-http transport', () => {
     expect(forwarder.calls[0]?.signal).toBeUndefined()
   })
 
+  it('shortens a long method in the failed-notification log line', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const app = mountRoute(createThrowingForwarder())
+
+    await postMcp(app, { jsonrpc: '2.0', method: 'm'.repeat(5_000) })
+
+    await vi.waitFor(() => {
+      expect(errorSpy).toHaveBeenCalledWith(
+        `[helio] Upstream notification forward failed (${'m'.repeat(256)}… (truncated)): upstream exploded`,
+      )
+    })
+    errorSpy.mockRestore()
+  })
+
   it('returns 202 for notifications even when upstream forwarding fails', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const forwarder = createThrowingForwarder()

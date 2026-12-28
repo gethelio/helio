@@ -66,6 +66,13 @@ export function checkEvidence(
   }
 }
 
+/** Every tool name some rule `requires`, for {@link EvidenceStore.setRequiredTools}. */
+export function requiredToolsOf(policy: {
+  readonly rules: ReadonlyArray<{ readonly requires?: readonly string[] }>
+}): string[] {
+  return policy.rules.flatMap((rule) => rule.requires ?? [])
+}
+
 /** Options controlling how `checkDependencies` interprets tool call outcomes. */
 export interface CheckDependenciesOptions {
   /**

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { basename, join } from 'node:path'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { z } from 'zod'
@@ -9,10 +9,12 @@ import { cors } from 'hono/cors'
 import { serveStatic } from '@hono/node-server/serve-static'
 import type { HttpBindings } from '@hono/node-server'
 import { streamSSE } from 'hono/streaming'
+import { MAX_TIMER_MS } from '../config/schema.js'
 import { VERSION } from '../version.js'
 import type { AuditStore } from '../audit/store.js'
+import { createBodyGate, plainRefusal } from '../transport/body-gate.js'
 import { EXPORT_MAX_RECORDS, LIST_MAX_PAGE_SIZE } from '../audit/store.js'
-import { recordsToCsv } from '../audit/csv.js'
+import { csvChunks, jsonChunks, textStream } from './export-stream.js'
 import type { ApprovalRouter } from '../approval/router.js'
 import type { ApprovalQueue } from '../approval/queue.js'
 import { createApprovalApp } from '../approval/api.js'
@@ -27,6 +29,11 @@ import type { AdapterLivenessEntry } from '../sideband/governance-service.js'
 import type { BudgetState } from '../budget/engine.js'
 import type { BudgetEventsPage } from '../budget/ledger.js'
 import { budgetEventsToCsv } from '../budget/csv.js'
+import { DEFAULT_STATUS_WINDOW, parseStatusWindow } from '../policy/status.js'
+import type { PolicyStatusReport } from '../policy/status.js'
+import { markerNote, removeMarker, writeMarker } from '../kill-switch/marker.js'
+import type { KillSwitch } from '../kill-switch/state.js'
+import type { AcceptBaselineOutcome, BaselineListEntry } from '../policy/governed-forwarder.js'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -61,7 +68,70 @@ export interface DashboardAppDeps {
     listEvents(name: string, page: { limit: number; offset: number }): BudgetEventsPage
     listEventsForExport(name: string, limit: number): BudgetEventsPage
   }
+  /**
+   * The authority report for `GET /api/policy/status` (issue #396), assembled
+   * by `helio start` over its primed surface, the loaded policy and the audit
+   * store at request time. Absent (direct embedders, tests without it), the
+   * endpoint answers 503 and says so rather than serving an empty report:
+   * the surface lives only in the running proxy.
+   */
+  readonly policyStatus?: { report(window: string): PolicyStatusReport }
+  /**
+   * The kill switch (issue #402) for `POST` and `DELETE /api/kill-switch`:
+   * the process's state object and the marker path beside its config.
+   * Absent (direct embedders, tests without it), both verbs answer 503.
+   */
+  readonly killSwitch?: { readonly state: KillSwitch; readonly markerPath: string }
+  /**
+   * Tool baseline acceptance (issue #60) for `POST /api/baselines/accept`:
+   * `helio start` resolves the door by upstream name and calls its
+   * forwarder's `acceptBaseline`. Absent (direct embedders, tests without
+   * it), the route answers 503.
+   */
+  readonly baselines?: {
+    accept(input: {
+      readonly tool: string
+      readonly upstream?: string
+      readonly actor: string
+    }): BaselineAcceptOutcome
+    /**
+     * `GET /api/baselines` (issue #60, `helio baseline list`): every door,
+     * or the one named; `helio start` answers from each door's forwarder.
+     */
+    list(input: { readonly upstream?: string }): BaselineListOutcome
+  }
 }
+
+/**
+ * What the `baselines` dependency answers: the door's outcome, or
+ * `unknown_upstream` when no door matches the request (a name that is not
+ * configured, or any name on a single-upstream config).
+ */
+export type BaselineAcceptOutcome =
+  | AcceptBaselineOutcome
+  | { readonly ok: false; readonly reason: 'unknown_upstream' }
+
+/** One door's baselines as `GET /api/baselines` reports them (issue #60). */
+export interface BaselineListDoor {
+  /** The configured upstream name; null on a single-upstream config. */
+  readonly upstream: string | null
+  /** A live list has applied on this door. */
+  readonly primed: boolean
+  readonly baselines: readonly BaselineListEntry[]
+}
+
+/**
+ * What the `baselines.list` dependency answers: every door asked for, with
+ * the process-wide `policies.persist_baselines` value, or `unknown_upstream`
+ * when no door matches the name.
+ */
+export type BaselineListOutcome =
+  | {
+      readonly ok: true
+      readonly persist_baselines: boolean
+      readonly doors: readonly BaselineListDoor[]
+    }
+  | { readonly ok: false; readonly reason: 'unknown_upstream' }
 
 /** Options for the dashboard API. */
 export interface DashboardAppOptions {
@@ -96,6 +166,51 @@ export interface DashboardAppLifecycle {
 interface DashboardAuthState {
   mode: 'bearer' | 'session'
   csrfToken?: string
+}
+
+/** The optional body of `POST /api/kill-switch` (issue #402). */
+const killSwitchBodySchema = z.object({
+  actor: z.string().min(1).max(200).optional(),
+})
+
+/** The body of `POST /api/baselines/accept` (issue #60). */
+const baselineAcceptBodySchema = z
+  .object({
+    tool: z.string().min(1),
+    upstream: z.string().min(1).optional(),
+    actor: z.string().min(1).max(200).optional(),
+  })
+  .strict()
+
+/** The HTTP status and the one-sentence suggestion of each refusal. */
+const BASELINE_ACCEPT_REFUSALS: Record<
+  Exclude<BaselineAcceptOutcome, { ok: true }>['reason'],
+  { readonly status: 404 | 409; readonly suggestion: string }
+> = {
+  unknown_upstream: {
+    status: 404,
+    suggestion:
+      'no upstream matches: pass --upstream <name> on a named-upstreams config, drop it on a single-upstream config',
+  },
+  unknown_tool: {
+    status: 404,
+    suggestion: 'the tool is not in the current tools/list of that upstream',
+  },
+  door_not_primed: {
+    status: 409,
+    suggestion: 'the upstream has not primed yet; retry once "Annotation cache primed" has printed',
+  },
+  not_drifted: { status: 409, suggestion: 'the tool is not drifted; nothing to accept' },
+  ambiguous_definition: {
+    status: 409,
+    suggestion:
+      'the upstream lists the tool more than once; Helio cannot accept an ambiguous definition, fix the upstream',
+  },
+  baseline_limit: {
+    status: 409,
+    suggestion:
+      'the current definition does not fit the 4 MiB of definitions Helio baselines per upstream; shorten it on the upstream',
+  },
 }
 
 const optionalQueryString = z.preprocess(
@@ -192,12 +307,24 @@ const analyticsQuerySchema = z.object({
   upstream: optionalQueryString,
 })
 
+/** The window is validated by `parseStatusWindow` so an empty value is refused, not defaulted. */
+const policyStatusQuerySchema = z.object({
+  window: z.string().optional(),
+})
+
+/** An empty `upstream` is refused, not read as "every door". */
+const baselineListQuerySchema = z.object({
+  upstream: z.string().trim().min(1).optional(),
+})
+
 const authSessionBodySchema = z.object({
   secret: z.string(),
 })
 
 const SESSION_COOKIE = 'helio_session'
 const SESSION_TTL_MS = 8 * 60 * 60 * 1_000
+/** The largest body any dashboard route takes is a secret, a name or a reason. */
+const DASHBOARD_MAX_BODY_BYTES = 64 * 1_024
 
 function parseCookieValue(cookieHeader: string | undefined, key: string): string | undefined {
   if (!cookieHeader) return undefined
@@ -322,10 +449,16 @@ export function createDashboardAppWithLifecycle(
     eventBus,
     adapterLiveness,
     budgets,
+    policyStatus,
+    killSwitch,
+    baselines,
   } = deps
   const apiSecret = options?.apiSecret
   const sessionStore = apiSecret
-    ? new DashboardSessionStore({ secret: apiSecret, ttlMs: SESSION_TTL_MS })
+    ? new DashboardSessionStore({
+        signingKey: randomBytes(32).toString('hex'),
+        ttlMs: SESSION_TTL_MS,
+      })
     : undefined
 
   const app = new Hono<{ Variables: { auth?: DashboardAuthState } }>()
@@ -361,6 +494,18 @@ export function createDashboardAppWithLifecycle(
         }
         return null
       },
+    }),
+  )
+
+  // Ahead of auth: login reads a body before any credential is checked, and a
+  // web page the operator visits can post to it. In open mode the same is true
+  // of the approval routes.
+  app.use(
+    '*',
+    createBodyGate({
+      maxBytes: DASHBOARD_MAX_BODY_BYTES,
+      label: 'the dashboard',
+      refusalBody: plainRefusal,
     }),
   )
 
@@ -549,28 +694,24 @@ export function createDashboardAppWithLifecycle(
       session_source: query.session_source,
     }
 
-    const result = auditStore.listForExport(filters, limit)
-
-    if (format === 'csv') {
-      const csv = recordsToCsv(result.records)
-      return new Response(csv, {
-        headers: {
-          'content-type': 'text/csv; charset=utf-8',
-          'content-disposition': 'attachment; filename="helio-audit-export.csv"',
-        },
-      })
-    }
-
-    return new Response(JSON.stringify(result.records, null, 2), {
-      headers: {
-        'content-type': 'application/json',
-        'content-disposition': 'attachment; filename="helio-audit-export.json"',
-      },
-    })
+    const records = auditStore.iterateForExport(filters, limit)
+    return format === 'csv'
+      ? new Response(textStream(csvChunks(records)), {
+          headers: {
+            'content-type': 'text/csv; charset=utf-8',
+            'content-disposition': 'attachment; filename="helio-audit-export.csv"',
+          },
+        })
+      : new Response(textStream(jsonChunks(records)), {
+          headers: {
+            'content-type': 'application/json',
+            'content-disposition': 'attachment; filename="helio-audit-export.json"',
+          },
+        })
   })
 
   app.get('/api/audit/:id', (c) => {
-    const record = auditStore.get(c.req.param('id'))
+    const record = auditStore.getBounded(c.req.param('id'))
     if (!record) {
       return c.json({ error: 'Record not found' }, 404)
     }
@@ -721,6 +862,195 @@ export function createDashboardAppWithLifecycle(
   })
 
   // -------------------------------------------------------------------------
+  // Policy status: the authority surface, coverage and persisted window
+  // (issue #396). Raw-shape, auth required like analytics.
+  // -------------------------------------------------------------------------
+
+  app.get('/api/policy/status', (c) => {
+    if (!policyStatus) {
+      return c.json({ error: 'policy status is not available in this process' }, 503)
+    }
+    const query = policyStatusQuerySchema.parse(c.req.query())
+    const window = query.window ?? DEFAULT_STATUS_WINDOW
+    const parsed = parseStatusWindow(window)
+    if (!parsed.ok) return c.json({ error: parsed.error }, 400)
+    return c.json(policyStatus.report(window))
+  })
+
+  // -------------------------------------------------------------------------
+  // Kill switch (issue #402): POST kills, DELETE resumes. Both sit under the
+  // /api/* bearer-or-cookie and CSRF middleware above. Open mode refuses both
+  // before any write or unlink, naming the marker's basename: the operator
+  // is on the box, and the path is not for a body that may be pasted around.
+  // -------------------------------------------------------------------------
+
+  const killSwitchUnavailable = { error: 'kill switch is not available in this process' }
+  const killSwitchRequiresSecret = (markerPath: string) => ({
+    error: 'kill_switch_requires_secret',
+    marker: basename(markerPath),
+    suggestion:
+      'run helio kill -c <config> or helio resume -c <config>, or create and delete the marker file by hand',
+  })
+
+  app.post('/api/kill-switch', async (c) => {
+    if (!killSwitch) return c.json(killSwitchUnavailable, 503)
+    if (!apiSecret) return c.json(killSwitchRequiresSecret(killSwitch.markerPath), 403)
+
+    // The body is optional: `{ actor }` names who pulled the switch; the
+    // credential's mode stands in when the body gives none.
+    let actorFromBody: string | undefined
+    const raw = await c.req.text()
+    if (raw.length > 0) {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        return c.json({ error: 'Invalid JSON' }, 400)
+      }
+      const result = killSwitchBodySchema.safeParse(parsed)
+      if (!result.success) {
+        return c.json({ error: 'Validation error', details: formatZodErrors(result.error) }, 400)
+      }
+      actorFromBody = result.data.actor
+    }
+    const actor = actorFromBody ?? c.get('auth')?.mode ?? 'api'
+
+    const { state, markerPath } = killSwitch
+    if (state.killed) {
+      const snapshot = state.snapshot()
+      return c.json(
+        { killed: true, changed: false, durable: snapshot.durable, since: snapshot.since },
+        200,
+      )
+    }
+    // The write itself is the test of whether this process can write the
+    // config directory. Written first: a kill that wrote the file is a FILE
+    // hold like any other, so helio resume, a hand deletion and DELETE lift
+    // it identically; only a failed write takes the memory hold.
+    const written = writeMarker(markerPath, markerNote(actor, new Date()))
+    if (written.ok) {
+      state.setFileHold(true, { surface: 'api', actor, atBoot: false })
+      return c.json(
+        { killed: true, changed: true, durable: true, since: state.snapshot().since },
+        200,
+      )
+    }
+    state.setMemoryHold(true, 'api', { actor, atBoot: false })
+    return c.json(
+      {
+        killed: true,
+        changed: true,
+        durable: false,
+        since: state.snapshot().since,
+        note:
+          `this process cannot write the marker beside the config (${written.code}), so this ` +
+          'halt is memory-only and ends with the process; run helio kill -c <config> where the ' +
+          'config directory is writable',
+      },
+      200,
+    )
+  })
+
+  app.delete('/api/kill-switch', (c) => {
+    if (!killSwitch) return c.json(killSwitchUnavailable, 503)
+    if (!apiSecret) return c.json(killSwitchRequiresSecret(killSwitch.markerPath), 403)
+
+    const { state, markerPath } = killSwitch
+    if (!state.killed) return c.json({ killed: false, changed: false }, 200)
+    // The file is the state: the holds clear only once the marker is gone.
+    // A failed unlink changes nothing, or the next poll would halt again.
+    const removed = removeMarker(markerPath)
+    if (!removed.ok) {
+      return c.json(
+        {
+          error: 'marker_unlink_failed',
+          killed: true,
+          code: removed.code,
+          suggestion:
+            'run helio resume -c <config> where the config directory is writable, or delete the marker by hand',
+        },
+        409,
+      )
+    }
+    const actor = c.get('auth')?.mode ?? 'api'
+    state.setFileHold(false, { surface: 'api', actor, atBoot: false })
+    state.setMemoryHold(false, 'api', { actor, atBoot: false })
+    return c.json({ killed: false, changed: true }, 200)
+  })
+
+  // -------------------------------------------------------------------------
+  // Tool baselines (issue #60)
+  // -------------------------------------------------------------------------
+
+  // A read: it serves in open mode like the policy status route, and under
+  // a secret the `/api/*` middleware admits a bearer or a cookie session
+  // (GET is exempt from the CSRF guard). The query form, not a path
+  // parameter, so a per-upstream status surface can embed a door object.
+  app.get('/api/baselines', (c) => {
+    if (!baselines) return c.json({ error: 'baselines are not available in this process' }, 503)
+    const query = baselineListQuerySchema.safeParse(c.req.query())
+    if (!query.success) {
+      return c.json({ error: 'Validation error', details: formatZodErrors(query.error) }, 400)
+    }
+    const outcome = baselines.list(
+      query.data.upstream === undefined ? {} : { upstream: query.data.upstream },
+    )
+    if (!outcome.ok) {
+      const refusal = BASELINE_ACCEPT_REFUSALS[outcome.reason]
+      return c.json({ error: outcome.reason, suggestion: refusal.suggestion }, refusal.status)
+    }
+    return c.json({ persist_baselines: outcome.persist_baselines, doors: outcome.doors }, 200)
+  })
+
+  app.post('/api/baselines/accept', async (c) => {
+    if (!baselines) return c.json({ error: 'baselines are not available in this process' }, 503)
+    // Open mode is refused before anything else, as for the kill switch: an
+    // acceptance replaces the control every later call is judged against.
+    if (!apiSecret) {
+      return c.json(
+        {
+          error: 'baseline_accept_requires_secret',
+          suggestion:
+            'set dashboard.api_secret and restart, then run helio baseline accept <tool> -c <config>',
+        },
+        403,
+      )
+    }
+    let parsed: unknown
+    try {
+      parsed = await c.req.json()
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400)
+    }
+    const body = baselineAcceptBodySchema.safeParse(parsed)
+    if (!body.success) {
+      return c.json({ error: 'Validation error', details: formatZodErrors(body.error) }, 400)
+    }
+    const actor = body.data.actor ?? c.get('auth')?.mode ?? 'api'
+    const outcome = baselines.accept({
+      tool: body.data.tool,
+      ...(body.data.upstream === undefined ? {} : { upstream: body.data.upstream }),
+      actor,
+    })
+    if (!outcome.ok) {
+      const refusal = BASELINE_ACCEPT_REFUSALS[outcome.reason]
+      return c.json({ error: outcome.reason, suggestion: refusal.suggestion }, refusal.status)
+    }
+    return c.json(
+      {
+        accepted: true,
+        tool: outcome.tool,
+        upstream: outcome.upstream,
+        previous_fingerprint: outcome.previous_fingerprint,
+        fingerprint: outcome.fingerprint,
+        persisted: outcome.persisted,
+        audit_record_id: outcome.audit_record_id,
+      },
+      200,
+    )
+  })
+
+  // -------------------------------------------------------------------------
   // Evidence — session evidence state
   // -------------------------------------------------------------------------
 
@@ -755,7 +1085,8 @@ export function createDashboardAppWithLifecycle(
 
   const heartbeatMs = Math.max(options?.sseHeartbeatMs ?? 30_000, 1_000)
   const staleThresholdMs = heartbeatMs * 3
-  const sweepIntervalMs = options?.sweepIntervalMs ?? Math.max(heartbeatMs * 2, 10_000)
+  const sweepIntervalMs =
+    options?.sweepIntervalMs ?? Math.min(Math.max(heartbeatMs * 2, 10_000), MAX_TIMER_MS)
   const maxSseConnections = options?.maxSseConnections ?? MAX_SSE_CONNECTIONS
 
   let sweepInterval: NodeJS.Timeout | undefined
@@ -847,35 +1178,41 @@ export function createDashboardAppWithLifecycle(
         ;(c.env as Partial<HttpBindings> | undefined)?.outgoing?.destroy()
       }
 
-      // Belt for the cap check above: unreachable under hono@4.12.34,
-      // where streamSSE runs this callback synchronously up to its first
-      // await (helper/streaming/sse.js:29-31, :62) — the initial heartbeat
-      // write below, AFTER this set — so no interleaved request can be
-      // admitted between the outer check and this registration. It guards
-      // a future Hono that defers the callback, where two requests could
-      // pass the outer check before either registers. The loser already
-      // carries SSE headers (set before the callback runs, sse.js:58-62),
-      // so it cannot become a 503 — close it immediately by returning; do
-      // NOT hold the stream open, which would occupy the very resource
-      // being refused and invite a reconnect storm. Degrade chain: one
-      // immediately-closed empty 200 stream → one EventSource retry → the
-      // outer check's terminal 503.
+      // Belt for the cap check above: unreachable while hono's streamSSE
+      // runs this callback synchronously up to its first await — the
+      // initial heartbeat write below, AFTER this set — so no interleaved
+      // request can be admitted between the outer check and this
+      // registration. It guards a future Hono that defers the callback,
+      // where two requests could pass the outer check before either
+      // registers. The loser already carries SSE headers (streamSSE sets
+      // them before the callback runs), so it cannot become a 503 — close
+      // it immediately by returning; do NOT hold the stream open, which
+      // would occupy the very resource being refused and invite a reconnect
+      // storm. Degrade chain: one immediately-closed empty 200 stream → one
+      // EventSource retry → the outer check's terminal 503.
       if (activeConnections.size >= maxSseConnections) return
 
       activeConnections.set(connId, { cleanup, sever, lastWrite: Date.now() })
 
+      // Registered before the first await: a client that cancels ahead of the
+      // initial write aborts the stream while the handler is suspended there,
+      // and hono does not replay an abort to a listener added later.
+      stream.onAbort(cleanup)
+
       // Send initial heartbeat. The catch is a belt: unreachable for
-      // disconnects under hono@4.12.34, whose StreamingApi.write swallows
-      // writer failures (utils/stream.js:36-45 resolves regardless). Kept
-      // for a future hono that surfaces rejections: cleanup() must run
-      // BEFORE streamSSE's finally { stream.close() }, so the map entry
-      // cannot outlive the stream.
+      // disconnects while hono's StreamingApi.write swallows writer
+      // failures (it resolves regardless). Kept for a future hono that
+      // surfaces rejections: cleanup() must run BEFORE streamSSE's
+      // finally { stream.close() }, so the map entry cannot outlive the
+      // stream.
       try {
         await stream.writeSSE({ data: '', event: 'heartbeat' })
       } catch {
         cleanup()
         return
       }
+      // Cleaned up while the write was pending: subscribing now would leak.
+      if (!activeConnections.has(connId)) return
 
       // Subscribe to all dashboard events
       const unsubscribe = eventBus.onAny((eventType, data) => {
@@ -890,14 +1227,13 @@ export function createDashboardAppWithLifecycle(
             if (conn) conn.lastWrite = Date.now()
           })
           .catch(() => {
-            // Belt: unreachable for disconnects under hono@4.12.34, whose
-            // StreamingApi.write swallows writer failures
-            // (utils/stream.js:36-45 resolves regardless); disconnects
-            // surface via onAbort, and dead-but-unaborted clients make
-            // writes pend for the sweeper. Kept so a future hono that
-            // surfaces rejections still cleans up — and so a surfaced
-            // rejection on this void chain can never become an unhandled
-            // rejection.
+            // Belt: unreachable for disconnects while hono's
+            // StreamingApi.write swallows writer failures (it resolves
+            // regardless); disconnects surface via onAbort, and
+            // dead-but-unaborted clients make writes pend for the sweeper.
+            // Kept so a future hono that surfaces rejections still cleans
+            // up — and so a surfaced rejection on this void chain can never
+            // become an unhandled rejection.
             cleanup()
           })
       })
@@ -912,23 +1248,19 @@ export function createDashboardAppWithLifecycle(
             if (conn) conn.lastWrite = Date.now()
           })
           .catch(() => {
-            // Belt: unreachable for disconnects under hono@4.12.34, whose
-            // StreamingApi.write swallows writer failures
-            // (utils/stream.js:36-45 resolves regardless); disconnects
-            // surface via onAbort, and dead-but-unaborted clients make
-            // writes pend for the sweeper. Kept so a future hono that
-            // surfaces rejections still cleans up — and so a surfaced
-            // rejection on this void chain can never become an unhandled
-            // rejection.
+            // Belt: unreachable for disconnects while hono's
+            // StreamingApi.write swallows writer failures (it resolves
+            // regardless); disconnects surface via onAbort, and
+            // dead-but-unaborted clients make writes pend for the sweeper.
+            // Kept so a future hono that surfaces rejections still cleans
+            // up — and so a surfaced rejection on this void chain can never
+            // become an unhandled rejection.
             cleanup()
           })
       }, heartbeatMs)
       stopHeartbeat = () => {
         clearInterval(heartbeat)
       }
-
-      // Clean up on client disconnect
-      stream.onAbort(cleanup)
 
       // Hold the stream open indefinitely
       await holdOpen

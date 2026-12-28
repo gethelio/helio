@@ -15,6 +15,7 @@
 import { matchInput, resolvePath } from '../policy/matchers.js'
 import type { GatedCharges, GatedSession } from '../policy/session-gate.js'
 import type { CompiledBudget } from './types.js'
+import { KeyCapacity } from '../util/key-capacity.js'
 
 /** Everything the engine needs about one tool call to resolve its charges. */
 export interface BudgetChargeContext {
@@ -63,6 +64,8 @@ export interface BudgetChargeFailure {
   readonly budget: CompiledBudget
   readonly bucketKey: string
   readonly reason: 'invalid_amount'
+  /** The budget's config generation at resolve time, as on a charge. */
+  readonly generation: number
   /** REAL accrued spend on the bucket the charge would have hit. */
   readonly spent: number
   readonly remaining: number
@@ -93,6 +96,12 @@ export interface BudgetPeekEntry {
    * generation, but the reset pot was not touched.
    */
   readonly stale?: true
+  /**
+   * Set when the charge is refused because it needs a new pot and no further
+   * one can be tracked. It is no breach: nothing was spent, and approving it
+   * could not make room.
+   */
+  readonly reason?: 'capacity'
 }
 
 /** Metadata recorded with every committed charge of one call. */
@@ -173,6 +182,22 @@ export interface BudgetReplayEvent {
   readonly timestamp_ms: number
 }
 
+/**
+ * An upper bound on the two replay reads (issue #488). A row whose audit
+ * record is stamped at or after `iso` is left out; a row with no audit
+ * record (a null or dangling `audit_record_id`) is kept while its own
+ * `timestamp_ms` is below `endMs`, unbounded when `endMs` is absent. The
+ * live `hydrate()` never passes one; a policy simulation parked on a config
+ * epoch's first row does, so the calls it is about to replay are not loaded
+ * into the pot as well.
+ */
+export interface BudgetReplayUntil {
+  /** The ISO 8601 instant of the epoch's first audit row. */
+  readonly iso: string
+  /** The epoch's end in epoch milliseconds, the bound on rows with no audit record. */
+  readonly endMs?: number
+}
+
 /** One rebuilt session pot: post-watermark lifetime sum + last activity. */
 export interface BudgetReplayBucket {
   readonly bucket_key: string
@@ -206,17 +231,28 @@ export interface BudgetPersistence extends BudgetLedgerSink {
    * be re-minted for a different pot.
    */
   maxEventEpoch(budgetName: string): number
-  /** MUST return rows in ascending `timestamp_ms` order (ties by insert order). */
+  /**
+   * MUST return rows in ascending `timestamp_ms` order (ties by insert
+   * order). `until`, when given, bounds the rows by their committing call
+   * (see {@link BudgetReplayUntil}); an implementer may ignore it only if it
+   * never serves a replay.
+   */
   replayDurationEvents(
     budgetName: string,
     epoch: number,
     sinceMs: number,
+    until?: BudgetReplayUntil,
   ): readonly BudgetReplayEvent[]
   /**
    * Every bucket of the epoch with its post-watermark sum and last activity.
-   * Liveness policy (idle-TTL) is the engine's job, not the store's.
+   * Liveness policy (idle-TTL) is the engine's job, not the store's. `until`
+   * bounds the rows as it does for the duration read.
    */
-  replaySessionBuckets(budgetName: string, epoch: number): readonly BudgetReplayBucket[]
+  replaySessionBuckets(
+    budgetName: string,
+    epoch: number,
+    until?: BudgetReplayUntil,
+  ): readonly BudgetReplayBucket[]
   /** Upsert the idle-GC watermark for one session bucket. */
   recordBucketGc(budgetName: string, bucketKey: string, gcAfterMs: number): void
 }
@@ -298,6 +334,14 @@ export interface BudgetEngineOptions {
   readonly budgets?: readonly CompiledBudget[]
   /** Clock function for testable time. Defaults to `Date.now`. */
   readonly now?: () => number
+  /**
+   * Most pots tracked at once, over every budget. Past it a charge that needs
+   * a new pot is refused and none is evicted. Pots loaded from the ledger are
+   * always kept. Default: 10,000 per 512 MiB of heap.
+   */
+  readonly maxKeys?: number
+  /** Operator log for refusals at that bound. Defaults to stderr. */
+  readonly log?: (line: string) => void
   /** Interval (ms) between GC sweeps. 0 disables the timer. Default: 60000. */
   readonly cleanupIntervalMs?: number
   /** Durable sink; defaults to a no-op (state resets on restart). */
@@ -325,6 +369,7 @@ export class BudgetEngine {
   /** budget name → config generation; bumped whenever the pot resets. */
   private readonly generations = new Map<string, number>()
   private readonly now: () => number
+  private readonly capacity: KeyCapacity
   private readonly ledger: BudgetLedgerSink
   /** The sink again, when it carries the full persistence contract. */
   private readonly persistence: BudgetPersistence | null
@@ -336,6 +381,20 @@ export class BudgetEngine {
 
   constructor(options: BudgetEngineOptions = {}) {
     this.now = options.now ?? Date.now
+    this.capacity = new KeyCapacity({
+      label: 'budgets',
+      ...(options.maxKeys !== undefined && { maxKeys: options.maxKeys }),
+      ...(options.log && { log: options.log }),
+      now: this.now,
+      size: () => {
+        let pots = 0
+        for (const buckets of this.state.values()) pots += buckets.size
+        return pots
+      },
+      sweep: () => {
+        this.gc()
+      },
+    })
     this.ledger = options.ledger ?? NOOP_LEDGER
     this.persistence = isBudgetPersistence(this.ledger) ? this.ledger : null
     this.onCommit = options.onCommit
@@ -414,6 +473,7 @@ export class BudgetEngine {
           budget,
           bucketKey,
           reason: 'invalid_amount',
+          generation: this.generations.get(budget.name) ?? 0,
           spent,
           remaining: Math.max(0, budget.limit - spent),
           // null is reserved for session pots on the wire; an empty duration
@@ -446,7 +506,13 @@ export class BudgetEngine {
    * cannot peek budget state without having run the session engagement check.
    */
   peekAll(charges: GatedCharges): { allowed: boolean; entries: BudgetPeekEntry[] } {
-    const entries = charges.map((charge) => this.snapshot(charge))
+    const entries = charges.map((charge): BudgetPeekEntry => {
+      const entry = this.snapshot(charge)
+      const tracked = this.state.get(charge.budget.name)?.has(charge.bucketKey) === true
+      return tracked || !this.capacity.isFull()
+        ? entry
+        : { ...entry, allowed: false, reason: 'capacity' }
+    })
     return { allowed: entries.every((entry) => entry.allowed), entries }
   }
 
@@ -855,22 +921,8 @@ export class BudgetEngine {
     return Math.max(memory, disk) + 1
   }
 
-  /**
-   * The key format is part of the ON-DISK contract: hydrate rebuilds buckets
-   * from `budget_events.bucket_key` verbatim, so renaming any segment here
-   * would strand every persisted bucket of an unchanged tuple as an
-   * unreachable ghost (displayed, never charged). Changing the format
-   * requires folding a format version into the epoch decision.
-   */
   private bucketKey(budget: CompiledBudget, ctx: BudgetChargeContext): string {
-    switch (budget.key) {
-      case 'session':
-        return `budget:${budget.name}:session:${ctx.sessionId ?? 'unknown'}`
-      case 'sender_id':
-        return `budget:${budget.name}:sender:${ctx.senderId ?? 'unknown'}`
-      case 'global':
-        return `budget:${budget.name}:global`
-    }
+    return budgetBucketKey(budget.name, budget.key, ctx)
   }
 
   private bucketFor(name: string, key: string): BudgetBucket {
@@ -947,6 +999,35 @@ export class BudgetEngine {
       resetAtMs,
       upstream: charge.upstream ?? null,
     }
+  }
+}
+
+/**
+ * The bucket a charge lands in, as the ledger stores it. The key format is
+ * part of the ON-DISK contract: hydrate rebuilds buckets from
+ * `budget_events.bucket_key` verbatim, so renaming any segment here would
+ * strand every persisted bucket of an unchanged tuple as an unreachable
+ * ghost (displayed, never charged). Changing the format requires folding a
+ * format version into the epoch decision. Exported so a writer that seeds
+ * ledger rows (the demo corpus, issue #397) keys them the way the engine
+ * charges them; a row keyed otherwise hydrates into a pot no door charges.
+ *
+ * @param name - The budget's configured name.
+ * @param key - The budget's scope (`global`, `session` or `sender_id`).
+ * @param ctx - The gate-minted session id and the sender id of the charge; both null on a global key.
+ */
+export function budgetBucketKey(
+  name: string,
+  key: CompiledBudget['key'],
+  ctx: Pick<BudgetChargeContext, 'sessionId' | 'senderId'>,
+): string {
+  switch (key) {
+    case 'session':
+      return `budget:${name}:session:${ctx.sessionId ?? 'unknown'}`
+    case 'sender_id':
+      return `budget:${name}:sender:${ctx.senderId ?? 'unknown'}`
+    case 'global':
+      return `budget:${name}:global`
   }
 }
 

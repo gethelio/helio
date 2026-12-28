@@ -1,27 +1,62 @@
 packages:
   - 'packages/*'
 
-# Transitive security pins, exact per the version-pinning policy in
-# DEPENDENCIES.md. A pinned version can itself age into a later advisory, so
-# every entry has to move when the audit gate names it (axios in #188,
-# fast-uri and postcss in #194).
+# Transitive security overrides per the policy in DEPENDENCIES.md. A bare
+# version is an exact pin: ip-address because express-rate-limit depends on
+# exactly 10.1.0; path-to-regexp, axios and follow-redirects are the older
+# bare-pin shape that #198 tracks, whose parents declare caret ranges. A
+# ranged entry self-retires where the parent range already admits the fix.
+# Either kind can itself age into a later advisory, so every entry has to
+# move when the audit gate names it (axios in #188, fast-uri and postcss in
+# #194).
 overrides:
   path-to-regexp: 8.4.2
-  axios: 1.18.1
-  fast-uri: 3.1.5 # GHSA-4c8g-83qw-93j6, GHSA-v2hh-gcrm-f6hx, GHSA-7p8r-x3mc-p8w7
-  follow-redirects: 1.16.0
-  # Both brace-expansion advisories at once: GHSA-mh99-v99m-4gvg (patched 1.1.17
-  # / 5.0.8) and GHSA-rgw5-rvv9-x895, which bypasses that mitigation (patched
-  # 1.1.18 / 5.0.9). The 1.x line has a patch now, so it is no longer an ignore.
-  'brace-expansion@<1.1.18': 1.1.18
-  'brace-expansion@>=3.0.0 <5.0.9': 5.0.9
+  # Eight high axios advisories. Seven are patched 1.21.0: GHSA-6746-99mh-37fc
+  # (uncaught exception in fetch signal cleanup), GHSA-96x6-9jq2-jqcp (Node
+  # adapter forwards credentials to a subdomain), GHSA-wwgw-vggh-5g74 (proxy:
+  # false bypassed by Node's proxy agent), GHSA-g987-ghpm-49w8 (NO_PROXY misses
+  # equivalent host forms), GHSA-2m9r-3c99-8x45 and GHSA-hxh7-q3v4-r388 (denial
+  # of service in form serialization) and GHSA-r7r7-378m-mqq3 (rate limiting
+  # starves the event loop). GHSA-vwp8-gcp6-rrjw (Node adapter reads proxy
+  # variables from a polluted Object.prototype) is patched 1.22.0. pnpm audit
+  # listed only the first when this pin moved; the rest are on the axios
+  # repository. GHSA-5gxj-9r28-x6r4 (medium, fetch adapter) has no patched
+  # version. The one path is @slack/web-api's HTTP transport, which the proxy
+  # uses only under a configured Slack channel and which runs on the Node HTTP
+  # adapter; an exact pin per the policy above.
+  axios: 1.22.0
+  # fast-uri host confusion and SSRF via IDN canonicalization, IPv6
+  # normalization, percent-decoding, scheme handling, port authority
+  # injection in serialize(), and IP-literal bracket confusion
+  # (GHSA-5jgf-p345-68v8, GHSA-f65p-4m7j-42xc, GHSA-fph4-wmhf-6fwf,
+  # GHSA-jqff-g426-hqxp, all patched 3.1.6; GHSA-qw65-cvwx-89v3 and
+  # GHSA-58mr-gqgx-xq4g, patched 3.1.7), on top of the three the 3.1.5
+  # pin covered (GHSA-4c8g-83qw-93j6, GHSA-v2hh-gcrm-f6hx,
+  # GHSA-7p8r-x3mc-p8w7). Dev-only path through @modelcontextprotocol/sdk
+  # and ajv, whose ^3.0.1 already admits the fix; the ranged override
+  # carries it and self-retires once natural resolution reaches 3.1.7 or
+  # later.
+  'fast-uri@<3.1.7': 3.1.7
+  # Three follow-redirects advisories that let credential headers follow a
+  # cross-origin redirect: GHSA-q3jh-wrc6-jgq8 and GHSA-8r9p-f939-6h3c (patched
+  # 1.16.1) and GHSA-mrwp-f3q8-3g9p (patched 1.16.2). Reached only through
+  # axios, so on the same Slack path; an exact pin per the policy above.
+  follow-redirects: 1.16.2
+  # Four brace-expansion advisories on the same two lines: GHSA-mh99-v99m-4gvg
+  # (patched 1.1.17 / 5.0.8), GHSA-rgw5-rvv9-x895, which bypasses that
+  # mitigation (patched 1.1.18 / 5.0.9), then GHSA-6j4f-fj2g-mc7p (stack
+  # exhaustion in parseCommaParts, patched 1.1.19 / 5.0.10) and
+  # GHSA-qhr7-859c-m2p7 (the same on another path, patched 1.1.20 / 5.0.11).
+  # Every path is dev-only through minimatch under eslint and
+  # typescript-eslint. The 1.x line has a patch, so it is no longer an ignore.
+  'brace-expansion@<1.1.20': 1.1.20
+  'brace-expansion@>=3.0.0 <5.0.11': 5.0.11
   'form-data@>=4.0.0 <4.0.6': 4.0.6
   # nanoid custom-generator infinite loop when size is zero
   # (GHSA-2v37-7h3g-55p8, patched 3.3.18; dev-only paths, postcss via
-  # tsup/vite/vitest). postcss's ^3.3.17 admits the fix, but pnpm has no
-  # scoped transitive refresh (update is direct-only, dedupe cannot fetch),
-  # so the ranged override carries it; the range self-retires once natural
-  # resolution reaches 3.3.18.
+  # tsup/vite/vitest). postcss's ^3.3.17 admits the fix; the ranged
+  # override carries it and self-retires once natural resolution reaches
+  # 3.3.18 or later.
   'nanoid@<3.3.18': 3.3.18
   # express-rate-limit (via @modelcontextprotocol/sdk) depends on an EXACT
   # ip-address 10.1.0, so no range resolution can reach the fix.
@@ -31,10 +66,31 @@ overrides:
   # both patched 4.28.7). Every path is a dev-only transitive through
   # @babel/core, whose @babel/helper-compilation-targets declares
   # ^4.24.0, a range that already admits the fix. The lockfile was
-  # simply pinned at 4.28.2, and pnpm has no scoped transitive refresh,
-  # so the ranged override carries it; the range self-retires once
-  # natural resolution reaches 4.28.7 or later.
+  # simply pinned at 4.28.2, so the ranged override carries it; the
+  # range self-retires once natural resolution reaches 4.28.7 or later.
   'browserslist@<4.28.7': 4.28.8
+  # source-map-js event-loop denial of service (GHSA-68fv-2mgg-jv7q,
+  # patched 1.2.2). Every path is dev-only: @tailwindcss/node under the
+  # dashboard's @tailwindcss/vite, css-tree under jsdom (vitest in both
+  # packages), and postcss under vite (dashboard) and tsup (proxy). Every
+  # parent range (^1.2.1) admits the fix, but a named refresh moves
+  # @tailwindcss/node and css-tree while the installed postcss@8.5.26
+  # keeps its dependency source-map-js: ^1.2.1 resolved at 1.2.1, so the
+  # ranged override carries it; the range self-retires once natural
+  # resolution reaches 1.2.2 or later (postcss@8.5.29 already wants
+  # ^1.2.2).
+  'source-map-js@<1.2.2': 1.2.2
+  # undici: four high advisories patched 7.30.1 (GHSA-xjj6-f33q-929c,
+  # GHSA-4w7w-5xrc-9h26, GHSA-2m5v-pch6-74hx, GHSA-qrxm-fqhp-jwvm) and eight
+  # more that affect 7.30.1 itself, one patched 7.30.2 (GHSA-mqg3-3v4r-cm32)
+  # and seven patched 7.30.4 (GHSA-fgj4-8x8v-fqhm, GHSA-h5rf-4xrf-76mc,
+  # GHSA-5p8q-mfqp-v63m, GHSA-mf4q-95qj-5v8f, GHSA-8gc2-q8ww-ghwg,
+  # GHSA-w33r-f3gw-3gch, GHSA-v75p-g438-v7rr). pnpm audit listed only the first
+  # four when this moved; the rest are on the undici repository. They cover
+  # denial of service, cache poisoning and TLS validation bypass. The only path
+  # is dev-only, jsdom under the dashboard's tests; the ranged override carries
+  # the lift and self-retires once natural resolution reaches 7.30.4 or later.
+  'undici@>=7.0.0 <7.30.4': 7.30.4
 
 # pnpm 11 reads settings from this file only; the package.json "pnpm" field
 # is ignored. The GHSA below is triaged and tracked (esbuild dev-server: #64).

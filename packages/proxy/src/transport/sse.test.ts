@@ -254,6 +254,24 @@ describe('SSE transport', () => {
     errorSpy.mockRestore()
   })
 
+  it('shortens a long method in the failed-notification log line', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const app = mountRoute(createThrowingForwarder())
+    const events = await readSseEvents(await app.request('/sse'), 1)
+
+    await postSse(app, extractSessionId(events[0]?.data ?? ''), {
+      jsonrpc: '2.0',
+      method: 'm'.repeat(5_000),
+    })
+
+    await vi.waitFor(() => {
+      expect(errorSpy).toHaveBeenCalledWith(
+        `[helio] Upstream notification forward failed (${'m'.repeat(256)}… (truncated)): upstream exploded`,
+      )
+    })
+    errorSpy.mockRestore()
+  })
+
   it('POST with unknown sessionId returns 404', async () => {
     const forwarder = createMockForwarder(okResponse)
     const app = mountRoute(forwarder)
@@ -656,6 +674,23 @@ describe('SSE transport — concurrent session cap (issue #232)', () => {
       .map((call) => String(call[0]))
       .filter((line) => line.includes('at session cap'))
   }
+
+  it('a HEAD request does not hold a session slot (issue #542)', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const app = mountRoute(createMockForwarder(okResponse), { maxConcurrentSessions: 1 })
+
+    const head = await app.request('/sse', { method: 'HEAD' })
+    expect(head.status).toBe(200)
+
+    // The slot comes back when the canceled stream rejects the pending
+    // endpoint write, a few microtasks after the HEAD response.
+    await vi.waitFor(async () => {
+      const stream = await app.request('/sse')
+      expect(stream.status).toBe(200)
+      await stream.body?.cancel()
+    })
+    errorSpy.mockRestore()
+  })
 
   it('admits streams up to the cap and refuses past it without minting', async () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})

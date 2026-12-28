@@ -23,13 +23,16 @@ import type {
   CompiledInstallRule,
 } from '../policy/types.js'
 import { decide } from '../policy/decision-pipeline.js'
-import { ToolAnnotationCache } from '../policy/annotation-cache.js'
+import { DefinitionBudget, ToolAnnotationCache } from '../policy/annotation-cache.js'
+import type { SurfaceTool } from '../policy/surface.js'
 import type { ToolDriftChange } from '../policy/annotation-cache.js'
 import { resolvePath, matchMetadata } from '../policy/matchers.js'
 import { canonicalize } from '../util/canonical-json.js'
+import { snapshotValue } from '../util/snapshot.js'
+import { KILL_SWITCH_MESSAGE, buildKillSwitchFeedback } from '../feedback/self-repair.js'
 import type { EvidenceStore } from '../evidence/store.js'
 import type { AuditWriter } from '../audit/writer.js'
-import type { AuditRecord } from '../audit/types.js'
+import type { AuditRecord, AuditRecordInput } from '../audit/types.js'
 import type { ApprovalRouter, NativeResolution } from '../approval/router.js'
 import type {
   ApprovalAuditContext,
@@ -55,6 +58,9 @@ import type { FrozenBudgetPlan } from '../policy/session-gate.js'
 import { DEFAULT_SESSION_IDENTITY } from '../mcp/session-resolver.js'
 import type { CompiledSessionIdentity } from '../mcp/session-resolver.js'
 import { GovernanceConfigError } from './errors.js'
+import { requiredToolsOf } from '../evidence/grounding.js'
+import { HeldValue } from '../util/held-value.js'
+import { capacitySuggestion, limiterKeyCapacity } from '../util/key-capacity.js'
 
 // ---------------------------------------------------------------------------
 // Memory budgets (issue #12) — constants in v1, tunable later without contract change
@@ -64,11 +70,11 @@ const MAX_ORIGINS = 32
 const MAX_TOOLS_PER_ORIGIN = 1_024
 const MAX_TOOL_INPUT_BYTES = 64 * 1_024
 const MAX_PENDING_COUNT = 10_000
-const MAX_PENDING_BYTES = 64 * 1_024 * 1_024
-// Distinct sender_id (caller-controlled) limit keys held in the shared limiters.
-// Capped here in the service (NOT in the limiters) so the evaluate/audit split can
-// reserve pre-execution and the MCP door is never gated (issue #13).
-const MAX_SENDER_KEYS = 50_000
+const MAX_PENDING_BYTES = 8 * 1_024 * 1_024
+// Finished evaluations remembered for idempotent replays. One forgotten early
+// answers a replay with `evaluation_unknown`, and nothing is counted twice:
+// its pending entry is gone.
+const MAX_TOMBSTONES = 50_000
 // Optional /audit evidence payload (issue #11). Caps are enforced in
 // populateEvidence (NOT route validation) so an over-cap entry soft-drops
 // without discarding the audit row for a call that already ran.
@@ -208,8 +214,9 @@ interface PendingEvaluation {
   readonly agentId: string | null
   readonly sessionId: string | null
   readonly toolName: string
-  readonly toolInput: Record<string, unknown>
-  readonly metadata: Record<string, unknown> | null
+  /** Held as text: an adapter chooses how long an evaluation stays pending. */
+  readonly toolInput: HeldValue
+  readonly metadata: HeldValue
   readonly action: PolicyAction
   readonly matchedRuleName: string | null
   readonly matchedRuleIndex: number | null
@@ -253,8 +260,13 @@ interface PendingEvaluation {
   }
   readonly timestampIso: string
   readonly createdAtMs: number
-  readonly evaluationExpiresAtMs: number
-  readonly ticketTimeoutAtMs: number | undefined
+  /**
+   * Both instants are mutable by one writer: a kill switch's thaw shifts
+   * them by the length of the halt (issue #402), so a held evaluation and
+   * its ticket continue with the time they had left.
+   */
+  evaluationExpiresAtMs: number
+  ticketTimeoutAtMs: number | undefined
   readonly bytes: number
 }
 
@@ -304,10 +316,23 @@ export interface GovernanceServiceOptions {
   readonly sweepIntervalMs?: number
   /** Max pending evaluations (count). Default 10,000. Overridable for tests. */
   readonly maxPending?: number
-  /** Max pending-evaluation footprint (serialized bytes). Default 64 MiB. */
+  /** Max pending-evaluation footprint (serialized bytes). Default 8 MiB. */
   readonly maxPendingBytes?: number
-  /** Max distinct sender_id limit keys (issue #13). Default 50,000. Overridable for tests. */
+  /**
+   * Max distinct sender_id limit keys (issue #13). Reserved here, before the
+   * call runs, and not only in the limiters, so the evaluate/audit split can
+   * refuse in time. Default: as many keys as one limiter holds.
+   */
   readonly maxSenderKeys?: number
+  /** Max finished evaluations remembered. Default 50,000. Overridable for tests. */
+  readonly maxTombstones?: number
+  /**
+   * The kill switch (issue #402), read per call: while `killed`, `evaluate`
+   * and `installScan` refuse with `decision: deny, reason: kill_switch`
+   * before any cache, registry or budget is touched. A service constructed
+   * under a kill starts frozen, matching the router.
+   */
+  readonly killSwitch?: { readonly killed: boolean }
 }
 
 // ---------------------------------------------------------------------------
@@ -330,6 +355,7 @@ export class GovernanceService {
   private readonly maxPending: number
   private readonly maxPendingBytes: number
   private readonly maxSenderKeys: number
+  private readonly maxTombstones: number
 
   /** Distinct sender_id limit keys with live state (reservation registry, issue #13). */
   private readonly senderKeys = new Set<string>()
@@ -343,11 +369,19 @@ export class GovernanceService {
   private readonly pending = new Map<string, PendingEvaluation>()
   private readonly tombstones = new Map<string, Tombstone>()
   private readonly caches = new Map<string, ToolAnnotationCache>()
+  /** One bound for every origin: an adapter chooses how many it names. */
+  private readonly definitionBudgets = {
+    baselineBudget: new DefinitionBudget(),
+    driftBudget: new DefinitionBudget(),
+  }
   /** Native approval ticket id → its pending evaluation id, for on-access
    * deadline enforcement on the resolve path. */
   private readonly ticketToEvaluation = new Map<string, string>()
   private pendingBytes = 0
   private sweepTimer: ReturnType<typeof setInterval> | null = null
+  private readonly killSwitch: { readonly killed: boolean } | undefined
+  private frozenState = false
+  private frozenAtMs = 0
   private closed = false
 
   constructor(options: GovernanceServiceOptions) {
@@ -365,8 +399,11 @@ export class GovernanceService {
     this.now = options.now ?? Date.now
     this.maxPending = options.maxPending ?? MAX_PENDING_COUNT
     this.maxPendingBytes = options.maxPendingBytes ?? MAX_PENDING_BYTES
-    this.maxSenderKeys = options.maxSenderKeys ?? MAX_SENDER_KEYS
+    this.maxSenderKeys = options.maxSenderKeys ?? limiterKeyCapacity()
+    this.maxTombstones = options.maxTombstones ?? MAX_TOMBSTONES
+    this.killSwitch = options.killSwitch
     this.assertApprovalRouter(this.policy)
+    this.evidenceStore?.setRequiredTools(requiredToolsOf(this.policy))
 
     const sweepMs = options.sweepIntervalMs ?? SWEEP_INTERVAL_MS
     if (sweepMs > 0) {
@@ -375,12 +412,16 @@ export class GovernanceService {
       }, sweepMs)
       this.sweepTimer.unref()
     }
+    // Constructed under a boot kill: frozen from the first instant, with
+    // `frozenAtMs` set so a later thaw never adds `now - undefined`.
+    if (this.killSwitch?.killed) this.freeze()
   }
 
   /** Swap the compiled policy on hot-reload (mirrors GovernedForwarder). */
   updatePolicy(policy: CompiledPolicy): void {
     this.assertApprovalRouter(policy)
     this.policy = policy
+    this.evidenceStore?.setRequiredTools(requiredToolsOf(policy))
   }
 
   // -------------------------------------------------------------------------
@@ -403,6 +444,21 @@ export class GovernanceService {
     // the MCP resolver applies before stamping a request.
     const sessionId = isWellFormedSessionId(req.session_id) ? req.session_id : null
 
+    // The kill switch (issue #402): refused after the session normalization
+    // (the row agrees with every other row) and before the byte budgets, the
+    // caches and the adapter registry, so a killed evaluation mutates nothing.
+    if (this.killSwitch?.killed) {
+      return this.refuseKilled({
+        origin: req.origin,
+        agentId: req.agent_id,
+        sessionId,
+        toolName: req.tool.name,
+        toolInput: req.arguments ?? {},
+        metadata: req.metadata,
+        recordKind: 'tool_call',
+      })
+    }
+
     // Memory budgets: tool_input size, origin cardinality, pending pressure.
     const inputBytes = byteLength(req.arguments ?? {})
     if (inputBytes > MAX_TOOL_INPUT_BYTES) {
@@ -412,9 +468,11 @@ export class GovernanceService {
     // overshot by the entry that crosses it. Every stored caller-controlled
     // string counts — tool name, agent id, session id — not just the two
     // object payloads (the route also length-caps each of them).
+    const heldInput = HeldValue.of(req.arguments ?? {})
+    const heldMetadata = HeldValue.of(req.metadata)
     const entryBytes =
-      inputBytes +
-      byteLength(req.metadata ?? {}) +
+      heldInput.bytes +
+      heldMetadata.bytes +
       byteLength({
         tool: req.tool.name,
         agent_id: req.agent_id,
@@ -445,7 +503,8 @@ export class GovernanceService {
       if (!cache.has(toolName) && cache.size >= MAX_TOOLS_PER_ORIGIN) {
         return { status: 400, body: { error: 'tool_baseline_limit' } }
       }
-      cache.updateSingle(toMcpToolDef(req.tool))
+      const { unbaselined } = cache.updateSingle(toMcpToolDef(req.tool))
+      if (unbaselined > 0) return { status: 400, body: { error: 'tool_baseline_limit' } }
     }
 
     const pipeline = decide({
@@ -489,6 +548,12 @@ export class GovernanceService {
     const releaseReservations = (): void => {
       for (const key of reservedThisCall) this.senderKeys.delete(key)
     }
+    // A sender's key that the limiter itself has no room for gets the answer
+    // the registry gives: the call was not judged, and may be sent again.
+    const admit = (key: string, atCapacity: boolean): boolean =>
+      !(atCapacity && isSenderScopedKey(key)) && reserve(key)
+    /** What could not track a new key, when that is why the call is refused. */
+    let capacityLabel: string | undefined
 
     // sender_id is sourced from adapter metadata (host-enforced path only).
     const senderId = senderIdOf(req.metadata)
@@ -524,10 +589,11 @@ export class GovernanceService {
         wire = 'deny'
         sessionUnresolvedDeny = true
       } else {
-        if (planned?.plan && !reserve(planned.plan.key)) {
+        if (planned?.plan && !admit(planned.plan.key, planned.atCapacity)) {
           return { status: 503, body: { error: 'limit_capacity_exhausted' } }
         }
         if (planned?.plan) plans.push(planned.plan)
+        if (planned?.atCapacity) capacityLabel = 'rate limits'
         limitsBlock = planned?.block ? { rate: planned.block } : undefined
         wire = planned?.allowed ? 'allow' : 'rate_limited'
       }
@@ -537,10 +603,11 @@ export class GovernanceService {
         wire = 'deny'
         sessionUnresolvedDeny = true
       } else {
-        if (planned?.plan && !reserve(planned.plan.key)) {
+        if (planned?.plan && !admit(planned.plan.key, planned.atCapacity)) {
           return { status: 503, body: { error: 'limit_capacity_exhausted' } }
         }
         if (planned?.plan) plans.push(planned.plan)
+        if (planned?.atCapacity) capacityLabel = 'spend limits'
         limitsBlock = planned?.block ? { spend: planned.block } : undefined
         wire = planned?.allowed ? 'allow' : 'spend_limited'
       }
@@ -616,11 +683,19 @@ export class GovernanceService {
           ...failures.map((failure) => budgetFailureBlock(failure)),
         ]
         const breaches = peek.entries.filter((entry) => !entry.allowed)
+        const untracked = breaches.filter((entry) => entry.reason === 'capacity')
+        if (wire !== 'dry_run' && untracked.some((entry) => isSenderScopedKey(entry.bucketKey))) {
+          releaseReservations()
+          return { status: 503, body: { error: 'limit_capacity_exhausted' } }
+        }
+        const overspent = breaches.filter((entry) => entry.reason !== 'capacity')
         // Without a router the money gate cannot ask anyone — fail closed
         // like a deny breach (config validation demands approval capability
         // for break-glass budgets; this guards direct embedders).
+        // Nor can approval make room for a pot that cannot be tracked.
         const canBreakGlass =
           this.approvalRouter !== undefined &&
+          untracked.length === 0 &&
           breaches.every((entry) => entry.budget.onExceed === 'require_approval')
 
         if (failures.length > 0 || (breaches.length > 0 && !canBreakGlass)) {
@@ -630,13 +705,14 @@ export class GovernanceService {
             plans.length = 0
             wire = 'budget_exceeded'
             budgetDenial = {
-              breached: breaches.map((entry) => entry.budget.name),
+              breached: overspent.map((entry) => entry.budget.name),
               invalid: failures.map((failure) => failure.budget.name),
             }
             // The peek denied for real (never for dry-run, whose guard we
             // are inside). Invalid-amount failures never emit — an
             // unreadable amount is an input error, not a breach.
-            if (breaches.length > 0) this.budgetEngine.reportBreaches(breaches)
+            if (overspent.length > 0) this.budgetEngine.reportBreaches(overspent)
+            else if (failures.length === 0) capacityLabel = 'budgets'
           }
         } else {
           if (breaches.length > 0) budgetDryRunOk = false
@@ -718,6 +794,13 @@ export class GovernanceService {
             : 'Wait for the window to reset or reduce the amount.',
       }
     }
+    if (capacityLabel !== undefined) {
+      // The rule's own feedback describes its limit, which was not reached.
+      responseBody['feedback'] = {
+        message: 'This call needs a new limit key, and no further one can be tracked',
+        suggestion: capacitySuggestion(capacityLabel),
+      }
+    }
     if (sessionUnresolvedDeny) {
       // Identity-failure override (issue #218): the matched rule's reason and
       // feedback describe the RULE (which may literally have said allow); the
@@ -775,7 +858,7 @@ export class GovernanceService {
         sessionUnresolved: sessionUnresolvedDeny,
         sessionChain: pipeline.sessionBlocked,
       })
-      this.tombstones.set(evaluationId, {
+      this.remember(evaluationId, {
         auditRecordId: auditId,
         payloadHash: null,
         finalizedBy: 'evaluate',
@@ -831,15 +914,20 @@ export class GovernanceService {
           : budgetTicketTimeoutMs) ?? this.approvalTimeoutMs
       const ticket = router.createNativeTicket({
         tool_name: toolName,
-        // Cloned: the ticket is what the APPROVER sees, and a direct
-        // embedder mutating its arguments object after /evaluate must not
-        // rewrite it (same guard as the pending entry's evidence below).
-        tool_input: structuredClone(req.arguments ?? {}),
+        // The held copy, not the caller's object: the ticket is what the
+        // APPROVER sees, and a direct embedder mutating its arguments after
+        // /evaluate must not rewrite it (issue #192).
+        tool_input: heldInput,
         matched_rule: decision.matchedRule,
         session_id: sessionId,
         origin: req.origin,
         timeout_ms: timeoutMs,
         breached_budgets: budgetBreachContexts,
+        // The drift context (issue #60): the response's changes plus the
+        // call's mode. `block` never reaches here, since the gate denies.
+        ...(pipeline.driftEvent && pipeline.driftMode !== 'block'
+          ? { tool_drift: { changes: pipeline.driftEvent.changes, mode: pipeline.driftMode } }
+          : {}),
       })
       approvalTicketId = ticket.id
       ticketTimeoutAtMs = this.now() + timeoutMs
@@ -860,12 +948,11 @@ export class GovernanceService {
       agentId: req.agent_id,
       sessionId,
       toolName,
-      // Cloned: direct embedders share these references and could otherwise
-      // mutate the audit evidence (and desync the byte accounting) after
-      // admission. The HTTP route always builds fresh objects; this guards
-      // the library surface.
-      toolInput: structuredClone(req.arguments ?? {}),
-      metadata: req.metadata === null ? null : structuredClone(req.metadata),
+      // Copies made at admission: direct embedders share the originals and
+      // could otherwise mutate the audit evidence (and desync the byte
+      // accounting) afterwards (issue #192).
+      toolInput: heldInput,
+      metadata: heldMetadata,
       action: decision.action,
       matchedRuleName,
       matchedRuleIndex,
@@ -1044,8 +1131,8 @@ export class GovernanceService {
       agentId: entry.agentId,
       sessionId: entry.sessionId,
       toolName: entry.toolName,
-      toolInput: entry.toolInput,
-      metadata: entry.metadata,
+      toolInput: entry.toolInput.read() as Record<string, unknown>,
+      metadata: entry.metadata.read() as Record<string, unknown> | null,
       action: entry.action,
       budgetBreachBlocked,
       wire: entry.action === 'require_approval' ? 'require_approval' : 'allow',
@@ -1064,7 +1151,7 @@ export class GovernanceService {
     })
 
     this.discardPending(entry)
-    this.tombstones.set(id, {
+    this.remember(id, {
       auditRecordId: auditId,
       payloadHash,
       finalizedBy: 'audit',
@@ -1152,11 +1239,24 @@ export class GovernanceService {
     if (reserved) {
       return { status: 400, body: { error: 'reserved_metadata_key', key: reserved } }
     }
+    const toolName = `install:${req.package.source ?? 'pkg'}:${req.package.name}`
+    // The kill switch (issue #402) refuses the second governed entry the same
+    // way, before the adapter touch; the row keeps its install_scan kind.
+    if (this.killSwitch?.killed) {
+      return this.refuseKilled({
+        origin: req.origin,
+        agentId: req.agent_id,
+        sessionId: isWellFormedSessionId(req.session_id) ? req.session_id : null,
+        toolName,
+        toolInput: req.package,
+        metadata: req.metadata,
+        recordKind: 'install_scan',
+      })
+    }
     // Update-only: /install-scan has no origin budget gate, so it must never
     // insert a registry entry (issue #126, see the adapters field note).
     this.touchAdapter(req.origin)
     const evaluationId = randomUUID()
-    const toolName = `install:${req.package.source ?? 'pkg'}:${req.package.name}`
 
     const verdict = this.evaluateInstall(req)
     const denied = verdict.decision === 'deny'
@@ -1169,7 +1269,7 @@ export class GovernanceService {
       // must not land in the audit row as attributed sideband identity.
       sessionId: isWellFormedSessionId(req.session_id) ? req.session_id : null,
       toolName,
-      toolInput: { ...req.package },
+      toolInput: req.package,
       metadata: req.metadata,
       // policy_decision is 'deny' (NOT 'deny_install') so the dashboard renders a
       // blocked install as a block, not an allow. The install context lives in
@@ -1182,7 +1282,7 @@ export class GovernanceService {
       dryRun: false,
       recordKind: 'install_scan',
     })
-    this.tombstones.set(evaluationId, {
+    this.remember(evaluationId, {
       auditRecordId: auditId,
       payloadHash: null,
       finalizedBy: 'evaluate',
@@ -1320,6 +1420,11 @@ export class GovernanceService {
     if (!this.approvalRouter) {
       return { status: 503, body: { error: 'governance_unavailable' } }
     }
+    // A kill switch freezes every decision (issue #402): answered before the
+    // ticket lookup, so a frozen service never leaks which tickets exist.
+    if (this.frozenState) {
+      return { status: 409, body: { error: 'kill_switch_active' } }
+    }
     const ticket = this.getTicketStatus(ticketId)
     if (!ticket) {
       return { status: 404, body: { error: 'ticket_not_found' } }
@@ -1354,6 +1459,101 @@ export class GovernanceService {
     // the adapter's /audit (or the evaluation's expiry) reads the outcome.
     if (entry) this.snapshotTicketResolution(entry)
     return { status: 200, body: { ok: true } }
+  }
+
+  // -------------------------------------------------------------------------
+  // The kill switch (issue #402)
+  // -------------------------------------------------------------------------
+
+  /** True while a kill switch holds every deadline and every native resolution. */
+  get frozen(): boolean {
+    return this.frozenState
+  }
+
+  /**
+   * Hold every deadline: `enforceDeadlines` is inert while frozen, so no
+   * sweep or access expires an entry or times out its ticket, and
+   * `resolveApproval` answers 409. The sweep interval keeps running:
+   * tombstone and sender-key pruning are not decision clocks.
+   */
+  freeze(): void {
+    if (this.frozenState) return
+    this.frozenState = true
+    this.frozenAtMs = this.now()
+  }
+
+  /**
+   * Shift every pending entry's evaluation TTL, and its ticket deadline
+   * where it has one, by the length of the halt, and rewrite the native
+   * ticket's `timeout_at` so the approvals list shows the true deadline.
+   */
+  thaw(): void {
+    if (!this.frozenState) return
+    this.frozenState = false
+    const haltMs = this.now() - this.frozenAtMs
+    for (const entry of this.pending.values()) {
+      entry.evaluationExpiresAtMs += haltMs
+      if (entry.ticketTimeoutAtMs === undefined) continue
+      entry.ticketTimeoutAtMs += haltMs
+      if (!entry.approvalTicketId) continue
+      const ticket = this.approvalRouter?.getTicket(entry.approvalTicketId)
+      if (ticket && ticket.status === 'pending') {
+        ticket.timeout_at = new Date(entry.ticketTimeoutAtMs).toISOString()
+      }
+    }
+  }
+
+  /**
+   * The refusal both governed entries share while killed: audited at once
+   * under `block_reason: kill_switch`, tombstoned as finalized by evaluate,
+   * no pending entry, no cache or registry touched. The wire decision stays
+   * `deny` (adapters switch on a closed enum); the reason names the halt.
+   */
+  private refuseKilled(args: {
+    origin: string
+    agentId: string | null
+    sessionId: string | null
+    toolName: string
+    toolInput: Record<string, unknown>
+    metadata: Record<string, unknown> | null
+    recordKind: 'tool_call' | 'install_scan'
+  }): ServiceResult {
+    const evaluationId = randomUUID()
+    const auditId = this.writeAudit({
+      timestampIso: new Date(this.now()).toISOString(),
+      origin: args.origin,
+      agentId: args.agentId,
+      sessionId: args.sessionId,
+      toolName: args.toolName,
+      toolInput: args.toolInput,
+      metadata: args.metadata,
+      action: 'deny',
+      wire: 'deny',
+      matchedRuleName: null,
+      matchedRuleIndex: null,
+      flaggedDestructive: false,
+      dryRun: false,
+      recordKind: args.recordKind,
+      killSwitch: true,
+    })
+    this.remember(evaluationId, {
+      auditRecordId: auditId,
+      payloadHash: null,
+      finalizedBy: 'evaluate',
+      expiresAtMs: this.now() + this.ttlMs,
+    })
+    const feedback = buildKillSwitchFeedback()
+    return {
+      status: 200,
+      body: {
+        evaluation_id: evaluationId,
+        decision: 'deny',
+        reason: 'kill_switch',
+        matched_rule: null,
+        matched_rule_index: null,
+        feedback: { message: KILL_SWITCH_MESSAGE, suggestion: feedback.suggestion },
+      },
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -1446,6 +1646,9 @@ export class GovernanceService {
 
   /** Apply crossed deadlines to one pending entry. Returns its post-state. */
   private enforceDeadlines(entry: PendingEvaluation): 'active' | 'expired' {
+    // Every deadline is held while a kill switch freezes the service (issue
+    // #402); the thaw shifts the instants by the halt before this runs again.
+    if (this.frozenState) return 'active'
     const now = this.now()
 
     // Evaluation TTL fires first → finalize expired (and time out a live ticket).
@@ -1487,8 +1690,8 @@ export class GovernanceService {
         agentId: entry.agentId,
         sessionId: entry.sessionId,
         toolName: entry.toolName,
-        toolInput: entry.toolInput,
-        metadata: entry.metadata,
+        toolInput: entry.toolInput.read() as Record<string, unknown>,
+        metadata: entry.metadata.read() as Record<string, unknown> | null,
         action: entry.action,
         wire: entry.action === 'require_approval' ? 'require_approval' : 'allow',
         matchedRuleName: entry.matchedRuleName,
@@ -1508,7 +1711,7 @@ export class GovernanceService {
         sidebandCommitted: committed !== undefined,
       })
       this.discardPending(entry)
-      this.tombstones.set(entry.evaluationId, {
+      this.remember(entry.evaluationId, {
         auditRecordId: auditId,
         payloadHash: null,
         finalizedBy: 'expired',
@@ -1538,13 +1741,38 @@ export class GovernanceService {
     return 'active'
   }
 
+  /**
+   * Every adapter origin whose calls carried a tool definition, with its
+   * cache's surface as snapshots (issue #396). An origin that only ever
+   * evaluated without a definition has baselined nothing and is not listed.
+   */
+  snapshotSurfaces(): ReadonlyArray<{
+    readonly origin: string
+    readonly tools: readonly SurfaceTool[]
+  }> {
+    const surfaces: { origin: string; tools: readonly SurfaceTool[] }[] = []
+    for (const [origin, cache] of this.caches) {
+      if (cache.size === 0) continue
+      surfaces.push({ origin, tools: cache.snapshotTools() })
+    }
+    return surfaces
+  }
+
   private cacheFor(origin: string): ToolAnnotationCache {
     let cache = this.caches.get(origin)
     if (!cache) {
-      cache = new ToolAnnotationCache()
+      cache = new ToolAnnotationCache(this.definitionBudgets)
       this.caches.set(origin, cache)
     }
     return cache
+  }
+
+  /** Remember a finished evaluation for replays, forgetting the oldest at the bound. */
+  private remember(evaluationId: string, tombstone: Tombstone): void {
+    this.tombstones.set(evaluationId, tombstone)
+    if (this.tombstones.size <= this.maxTombstones) return
+    const [oldest] = this.tombstones.keys()
+    if (oldest !== undefined) this.tombstones.delete(oldest)
   }
 
   private discardPending(entry: PendingEvaluation): void {
@@ -1583,20 +1811,21 @@ export class GovernanceService {
         plan?: LimitPlan
         block?: Record<string, unknown>
         allowed: boolean
+        atCapacity: boolean
         sessionUnresolved?: true
       }
     | undefined {
     const matchedRule = decision.matchedRule
     const limits = matchedRule?.limits
     if (!this.rateLimiter || !matchedRule || !limits?.maxCalls || !limits.windowMs) {
-      return { allowed: true }
+      return { allowed: true, atCapacity: false }
     }
     let baseKey: string
     if (limits.key === 'session') {
       const gate = gateSession(sessionId, this.session.onUnresolved)
       if (!gate.ok) {
         warnSessionUnresolvedEngagementOnce(this.session.strategySummary)
-        return { allowed: false, sessionUnresolved: true }
+        return { allowed: false, atCapacity: false, sessionUnresolved: true }
       }
       if (gate.anonymous) warnAnonymousPoolingOnce()
       baseKey = sessionLimitKey(gate.session)
@@ -1616,8 +1845,10 @@ export class GovernanceService {
         limit: peek.limit,
         window_ms: peek.windowMs,
         reset_at_ms: peek.resetAtMs,
+        ...(peek.reason ? { reason: peek.reason } : {}),
       },
       allowed: peek.allowed,
+      atCapacity: peek.reason === 'capacity',
     }
   }
 
@@ -1632,11 +1863,12 @@ export class GovernanceService {
         plan?: LimitPlan
         block?: Record<string, unknown>
         allowed: boolean
+        atCapacity: boolean
         sessionUnresolved?: true
       }
     | undefined {
     const maxSpend = decision.matchedRule?.limits?.maxSpend
-    if (!this.spendLimiter || !maxSpend) return { allowed: true }
+    if (!this.spendLimiter || !maxSpend) return { allowed: true, atCapacity: false }
 
     // Spend buckets are rule-discriminated via the shared composer so both
     // doors — which feed the same limiter — cannot drift apart on key format.
@@ -1645,7 +1877,7 @@ export class GovernanceService {
       const gate = gateSession(sessionId, this.session.onUnresolved)
       if (!gate.ok) {
         warnSessionUnresolvedEngagementOnce(this.session.strategySummary)
-        return { allowed: false, sessionUnresolved: true }
+        return { allowed: false, atCapacity: false, sessionUnresolved: true }
       }
       if (gate.anonymous) warnAnonymousPoolingOnce()
       baseKey = sessionLimitKey(gate.session)
@@ -1656,7 +1888,11 @@ export class GovernanceService {
     const rawAmount = resolvePath(maxSpend.field, args ?? {})
     if (typeof rawAmount !== 'number' || !Number.isFinite(rawAmount) || rawAmount < 0) {
       // Invalid amount — terminal block (mirrors the MCP invalid-amount deny).
-      return { allowed: false, block: { reason: 'invalid_amount', limit: maxSpend.limit } }
+      return {
+        allowed: false,
+        atCapacity: false,
+        block: { reason: 'invalid_amount', limit: maxSpend.limit },
+      }
     }
     const peek = this.spendLimiter.peek({
       key,
@@ -1678,8 +1914,10 @@ export class GovernanceService {
         currency: maxSpend.currency,
         window_ms: peek.windowMs,
         reset_at_ms: peek.resetAtMs,
+        ...(peek.reason ? { reason: peek.reason } : {}),
       },
       allowed: peek.allowed,
+      atCapacity: peek.reason === 'capacity',
     }
   }
 
@@ -1827,7 +2065,7 @@ export class GovernanceService {
       evidenceChain = { ...(evidenceChain ?? {}), approval: { ...args.approvalContext } }
     }
 
-    const record: Omit<AuditRecord, 'id' | 'created_at'> = {
+    const record: AuditRecordInput = {
       timestamp: args.timestampIso,
       session_id: args.sessionId,
       // Adapter-supplied ids are attributed to the sideband door itself —
@@ -1836,7 +2074,7 @@ export class GovernanceService {
       agent_id: args.agentId,
       environment: this.environment ?? null,
       tool_name: args.toolName,
-      tool_input: args.toolInput,
+      tool_input: snapshotValue(args.toolInput),
       policy_decision: args.action,
       block_reason: blockReason,
       matched_rule: args.matchedRuleName,
@@ -1844,7 +2082,8 @@ export class GovernanceService {
       evidence_chain: evidenceChain,
       approval_status: args.approvalStatus ?? null,
       approved_by: args.approvedBy ?? null,
-      upstream_response: args.upstreamResponse ?? null,
+      upstream_response:
+        args.upstreamResponse == null ? null : snapshotValue(args.upstreamResponse),
       upstream_error: args.upstreamError ?? null,
       upstream_http_status: null,
       upstream_latency_ms: args.upstreamLatencyMs ?? null,
@@ -1855,7 +2094,7 @@ export class GovernanceService {
       dry_run: args.dryRun,
       record_kind: args.recordKind,
       origin: args.origin,
-      metadata: args.metadata,
+      metadata: args.metadata === null ? null : snapshotValue(args.metadata),
       // The sideband has no MCP wire, so no protocol claim exists.
       protocol_version: null,
       // No door on the sideband either: upstream attribution is MCP-only.
@@ -1895,6 +2134,10 @@ interface WriteAuditArgs {
   agentId: string | null
   sessionId: string | null
   toolName: string
+  /**
+   * `toolInput`, `metadata`, and `upstreamResponse` may be caller-owned;
+   * `writeAudit` snapshots them, so call sites pass them as received.
+   */
   toolInput: Record<string, unknown>
   metadata: Record<string, unknown> | null
   action: PolicyAction
@@ -1924,9 +2167,15 @@ interface WriteAuditArgs {
   /** Merge the evidence_chain session block without reclassifying the
    * block_reason — the grounded-rule no-session deny stays policy_denied. */
   sessionChain?: boolean
+  /** The call was refused by the kill switch (issue #402): the reason is
+   * `kill_switch` on every record kind, never `policy_denied`. */
+  killSwitch?: boolean
 }
 
 function deriveBlockReason(args: WriteAuditArgs): string | null {
+  // An operator halt names itself on every kind, before the install and
+  // dry-run branches: a killed install scan is a kill, not an install denial.
+  if (args.killSwitch) return 'kill_switch'
   if (args.recordKind === 'evaluation_expired') return null // bypass signal, not a block
   // Install-time denials get their own block_reason so #16 can discriminate them
   // and so they count into blocked_total (issue #13).
@@ -2117,6 +2366,7 @@ function budgetWireBlock(
     window: entry.budget.windowRaw,
     on_exceed: entry.budget.onExceed,
     allowed: entry.allowed,
+    ...(entry.reason ? { reason: entry.reason } : {}),
     reset_at_ms: entry.resetAtMs,
     ...(entry.stale ? { stale: true } : {}),
   }

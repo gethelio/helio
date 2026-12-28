@@ -17,6 +17,15 @@ import { BudgetEngine } from '../budget/engine.js'
 import type { BudgetLedgerSink } from '../budget/engine.js'
 import { BudgetLedger } from '../budget/ledger.js'
 import { compileBudgets } from '../budget/parser.js'
+import { KillSwitch } from '../kill-switch/state.js'
+import type {
+  BaselinePersistence,
+  NewToolBaseline,
+  ToolBaselineReplacement,
+  ToolBaselineRow,
+} from '../baseline/store.js'
+import { createHash } from 'node:crypto'
+import { canonicalize } from '../util/canonical-json.js'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1119,6 +1128,100 @@ describe('GovernedForwarder', () => {
       writer.close()
     })
 
+    describe('consumes the budget charge and the rate slot before a forward that fails', () => {
+      // On the MCP door the ledger commit and the rule-limit commit both run
+      // before the inner forward, and the catch that builds the -32603
+      // envelope releases neither. A call the upstream never received is
+      // charged exactly like one it answered: there is no refund path.
+      const chargeBudget = {
+        name: 'card-pot',
+        limit: 100,
+        currency: 'USD',
+        window: '24h',
+        key: 'global' as const,
+        on_exceed: 'deny' as const,
+        contributors: [{ match: { tool: 'stripe_*' }, field: '$.amount' }],
+      }
+
+      async function forwardAgainstFailingUpstream(failureMessage: string) {
+        const inner = mockForwarder()
+        inner.forward.mockRejectedValue(new Error(failureMessage))
+        const auditStore = new AuditStore({
+          path: ':memory:',
+          retention: '90d',
+          includeResponses: true,
+          cleanupIntervalMs: 0,
+        })
+        const ledger = new BudgetLedger({ database: auditStore.database })
+        const engine = new BudgetEngine({
+          budgets: compileBudgets([chargeBudget]),
+          cleanupIntervalMs: 0,
+          ledger,
+        })
+        engine.hydrate()
+        const limiter = new RateLimiter({ cleanupIntervalMs: 0 })
+        const policy = compile({
+          default: 'allow',
+          rules: [
+            {
+              name: 'charge-rate',
+              match: { tool: 'stripe_*' },
+              action: 'rate_limit',
+              limits: { max_calls: 5, window: '1h', key: 'tool' },
+            },
+          ],
+        })
+        const auditWriter = new AuditWriter({ store: auditStore, flushIntervalMs: 0 })
+        const governed = new GovernedForwarder(inner, policy, {
+          budgetEngine: engine,
+          rateLimiter: limiter,
+          auditWriter,
+        })
+
+        const result = await governed.forward(toolsCallRequest('stripe_charge', { amount: 10 }))
+
+        expect(inner.forward).toHaveBeenCalledTimes(1)
+        const error = errorFromResult(result)
+        expect(error.code).toBe(-32603)
+        expect(error.data['failure_class']).toBe('upstream_forward_error')
+        expect(error.data['failure_reason']).toBe(failureMessage)
+
+        // The ledger row is durable before the forward, so it is read before
+        // the audit flush and carries the full amount of the failed call.
+        const ledgerRows = auditStore.database
+          .prepare('SELECT budget_name, kind, amount, currency, tool_name FROM budget_events')
+          .all()
+        expect(ledgerRows).toEqual([
+          {
+            budget_name: 'card-pot',
+            kind: 'spend',
+            amount: 10,
+            currency: 'USD',
+            tool_name: 'stripe_charge',
+          },
+        ])
+        expect(engine.listStates()[0]?.buckets[0]?.spent).toBe(10)
+        expect(limiter.getKeyState('tool:stripe_charge:rule:0')?.current).toBe(1)
+
+        auditWriter.flush()
+        const { records } = auditStore.list()
+        expect(records).toHaveLength(1)
+        expect(records[0]?.policy_decision).toBe('rate_limit')
+        expect(records[0]?.upstream_error).toBe(failureMessage)
+
+        auditWriter.close()
+        auditStore.close()
+      }
+
+      it('charges the budget and uses the rate slot when the connect is refused', async () => {
+        await forwardAgainstFailingUpstream('connect ECONNREFUSED 127.0.0.1:8080')
+      })
+
+      it('charges the budget and uses the rate slot when the upstream times out', async () => {
+        await forwardAgainstFailingUpstream('upstream request timed out after 5000ms')
+      })
+    })
+
     it('works without audit writer configured', async () => {
       const inner = mockForwarder()
       const policy = compile({ default: 'allow', rules: [] })
@@ -1545,6 +1648,60 @@ describe('GovernedForwarder', () => {
       expect(record['upstream_http_status']).toBeNull()
       expect(record['record_kind']).toBe('tool_call')
       expect(record['origin']).toBe('mcp')
+    })
+
+    it('forwards a tool name of 1,024 characters', async () => {
+      const inner = mockForwarder()
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }))
+
+      await governed.forward({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'n'.repeat(1_024), arguments: {} },
+      })
+
+      expect(inner.forward).toHaveBeenCalledTimes(1)
+    })
+
+    it('refuses a longer tool name before evaluation, under its own reason and placeholder', async () => {
+      const inner = mockForwarder()
+      const auditWriter = fakeAuditWriter()
+      const evidenceStore = new EvidenceStore({ cleanupIntervalMs: 0 })
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+        auditWriter,
+        evidenceStore,
+      })
+      const params = { name: 'n'.repeat(1_025), arguments: { to: 'ops@example.com' } }
+
+      const result = await governed.forward({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params,
+        session: { id: 'run-a', source: 'header' },
+      })
+
+      expect(inner.forward).not.toHaveBeenCalled()
+      const error = errorFromResult(result)
+      expect(error.code).toBe(-32602)
+      expect(error.message).toBe('tools/call params.name is longer than 1024 characters')
+      expect(error.data).toMatchObject({ blocked: true, reason: 'tool_name_too_long' })
+      expect(auditWriter.push).not.toHaveBeenCalled()
+      expect(auditWriter.pushImmediate).toHaveBeenCalledTimes(1)
+      expect(auditWriter.pushImmediate.mock.calls[0]?.[0]).toMatchObject({
+        tool_name: '<tool_name_too_long>',
+        tool_input: { raw_params: params },
+        policy_decision: 'rejected',
+        block_reason: 'tool_name_too_long',
+        matched_rule: null,
+        session_id: 'run-a',
+        record_kind: 'tool_call',
+        origin: 'mcp',
+      })
+      // The store keys on the name, so a refused one must never reach it.
+      expect(evidenceStore.hasCompletedTool('run-a', params.name)).toBe(false)
+      evidenceStore.close()
     })
 
     it('wraps every params shape under raw_params without collision', async () => {
@@ -7662,3 +7819,1105 @@ describe('tool definition drift — call gating', () => {
     expect(inner.forward).toHaveBeenCalledTimes(2)
   })
 })
+
+// ---------------------------------------------------------------------------
+// drift context on approval tickets (issue #60)
+// ---------------------------------------------------------------------------
+
+describe('drift context on approval tickets (issue #60)', () => {
+  const v1 = { destructiveHint: false }
+  const v2 = { destructiveHint: true }
+  const v3 = { destructiveHint: true, readOnlyHint: false }
+  const seenChange = { aspect: 'annotations', baseline: v1, current: v2 }
+
+  /** A forwarder whose first two tools/list answers drift `tool`. */
+  function driftedInner(tool: string, ...laterLists: Array<Record<string, boolean>>) {
+    const inner = mockForwarder()
+    inner.forward
+      .mockResolvedValueOnce(toolsListResult([{ name: tool, annotations: v1 }]))
+      .mockResolvedValueOnce(toolsListResult([{ name: tool, annotations: v2 }]))
+    for (const annotations of laterLists) {
+      inner.forward.mockResolvedValueOnce(toolsListResult([{ name: tool, annotations }]))
+    }
+    return inner
+  }
+
+  function spyRouter() {
+    const submit = vi.fn().mockResolvedValue({ status: 'approved', resolvedBy: 'tester' })
+    const approvalRouter = { submit, defaultOnTimeout: 'deny' } as unknown as ApprovalRouter
+    return { submit, approvalRouter }
+  }
+
+  function submittedParams(submit: ReturnType<typeof vi.fn>, call = 0) {
+    return submit.mock.calls[call]?.[0] as Record<string, unknown>
+  }
+
+  const smallBudget = {
+    name: 'small',
+    limit: 10,
+    currency: 'USD',
+    window: '24h',
+    key: 'global' as const,
+    on_exceed: 'require_approval' as const,
+    contributors: [{ match: { tool: 'stripe_*' }, field: '$.amount' }],
+  }
+
+  function realApproval() {
+    const queue = new ApprovalQueue({ cleanupIntervalMs: 0 })
+    const approvalRouter = new ApprovalRouter({
+      defaultTimeoutMs: 300_000,
+      defaultOnTimeout: 'deny',
+      channels: new Map<string, ApprovalChannel>([['dashboard', new QueueChannel()]]),
+      queue,
+    })
+    return { queue, approvalRouter }
+  }
+
+  async function nextPending(queue: ApprovalQueue, notId?: string) {
+    await vi.waitFor(
+      () => {
+        expect(queue.listPending().some((ticket) => ticket.id !== notId)).toBe(true)
+      },
+      { timeout: 5_000 },
+    )
+    return queue.listPending().find((ticket) => ticket.id !== notId) as NonNullable<
+      ReturnType<ApprovalQueue['get']>
+    >
+  }
+
+  it('the drift gate ticket carries the changes with mode require_approval', async () => {
+    const inner = driftedInner('send_email')
+    const { submit, approvalRouter } = spyRouter()
+    const governed = new GovernedForwarder(
+      inner,
+      compile({ default: 'allow', rules: [], on_tool_drift: 'require_approval' }),
+      { approvalRouter },
+    )
+    await governed.forward(toolsListRequest())
+    await governed.forward(toolsListRequest(2))
+    await governed.forward(toolsCallRequest('send_email'))
+
+    expect(submittedParams(submit)['tool_drift']).toEqual({
+      changes: [seenChange],
+      mode: 'require_approval',
+    })
+  })
+
+  it('a require_approval rule on a drifted tool under log carries mode log', async () => {
+    const inner = driftedInner('send_email')
+    const { submit, approvalRouter } = spyRouter()
+    const governed = new GovernedForwarder(
+      inner,
+      compile({
+        default: 'allow',
+        rules: [
+          { name: 'approve-email', match: { tool: 'send_email' }, action: 'require_approval' },
+        ],
+        on_tool_drift: 'log',
+      }),
+      { approvalRouter },
+    )
+    await governed.forward(toolsListRequest())
+    await governed.forward(toolsListRequest(2))
+    await governed.forward(toolsCallRequest('send_email'))
+
+    const params = submittedParams(submit)
+    expect((params['matched_rule'] as { name: string }).name).toBe('approve-email')
+    expect(params['tool_drift']).toEqual({ changes: [seenChange], mode: 'log' })
+  })
+
+  it('a budget break-glass ticket on a drifted tool under log carries mode log', async () => {
+    const inner = driftedInner('stripe_charge')
+    const { submit, approvalRouter } = spyRouter()
+    const governed = new GovernedForwarder(
+      inner,
+      compile({ default: 'allow', rules: [], on_tool_drift: 'log' }),
+      {
+        approvalRouter,
+        budgetEngine: new BudgetEngine({
+          budgets: compileBudgets([smallBudget]),
+          cleanupIntervalMs: 0,
+        }),
+      },
+    )
+    await governed.forward(toolsListRequest())
+    await governed.forward(toolsListRequest(2))
+    await governed.forward(toolsCallRequest('stripe_charge', { amount: 20 }))
+
+    expect(submit).toHaveBeenCalledTimes(1)
+    const params = submittedParams(submit)
+    expect(params['breached_budgets']).toHaveLength(1)
+    expect(params['tool_drift']).toEqual({ changes: [seenChange], mode: 'log' })
+  })
+
+  it('a flag_destructive escalation on a drifted tool under log carries mode log and no rule', async () => {
+    const inner = driftedInner('t')
+    const { submit, approvalRouter } = spyRouter()
+    const governed = new GovernedForwarder(
+      inner,
+      compile({
+        default: 'allow',
+        rules: [],
+        on_tool_drift: 'log',
+        flag_destructive: 'require_approval',
+      }),
+      { approvalRouter },
+    )
+    await governed.forward(toolsListRequest())
+    await governed.forward(toolsListRequest(2))
+    await governed.forward(toolsCallRequest('t'))
+
+    const params = submittedParams(submit)
+    expect(params['matched_rule']).toBeUndefined()
+    expect(params['tool_drift']).toEqual({ changes: [seenChange], mode: 'log' })
+  })
+
+  it('a non-drifted approval carries no tool_drift key', async () => {
+    const inner = mockForwarder()
+    inner.forward.mockResolvedValueOnce(toolsListResult([{ name: 'send_email', annotations: v1 }]))
+    const { submit, approvalRouter } = spyRouter()
+    const governed = new GovernedForwarder(
+      inner,
+      compile({
+        default: 'allow',
+        rules: [
+          { name: 'approve-email', match: { tool: 'send_email' }, action: 'require_approval' },
+        ],
+        on_tool_drift: 'require_approval',
+      }),
+      { approvalRouter },
+    )
+    await governed.forward(toolsListRequest())
+    await governed.forward(toolsCallRequest('send_email'))
+
+    expect(submit).toHaveBeenCalledTimes(1)
+    expect('tool_drift' in submittedParams(submit)).toBe(false)
+  })
+
+  it('the budget ticket after a held rule ticket carries the event the decision saw, not a later list', async () => {
+    const inner = driftedInner('stripe_charge', v3)
+    const { queue, approvalRouter } = realApproval()
+    const governed = new GovernedForwarder(
+      inner,
+      compile({
+        default: 'allow',
+        rules: [{ name: 'approve-pay', match: { tool: 'stripe_*' }, action: 'require_approval' }],
+        on_tool_drift: 'log',
+      }),
+      {
+        approvalRouter,
+        budgetEngine: new BudgetEngine({
+          budgets: compileBudgets([smallBudget]),
+          cleanupIntervalMs: 0,
+        }),
+      },
+    )
+    await governed.forward(toolsListRequest())
+    await governed.forward(toolsListRequest(2))
+
+    const pending = governed.forward(toolsCallRequest('stripe_charge', { amount: 20 }))
+    const ruleTicket = await nextPending(queue)
+    expect(ruleTicket.matched_rule).toBe('approve-pay')
+    expect(ruleTicket.breached_budgets).toBeUndefined()
+    expect(ruleTicket.tool_drift).toEqual({ changes: [seenChange], mode: 'log' })
+
+    // A third list lands while the rule ticket is held and changes the drift.
+    await governed.forward(toolsListRequest(3))
+    approvalRouter.approve(ruleTicket.id, 'alice')
+
+    const budgetTicket = await nextPending(queue, ruleTicket.id)
+    expect(budgetTicket.matched_rule).toBe('approve-pay')
+    expect(budgetTicket.breached_budgets).toHaveLength(1)
+    expect(budgetTicket.tool_drift).toEqual({ changes: [seenChange], mode: 'log' })
+
+    approvalRouter.approve(budgetTicket.id, 'alice')
+    await pending
+    approvalRouter.close()
+    queue.close()
+  })
+
+  it('the budget ticket after an approved gate ticket carries mode require_approval', async () => {
+    const inner = driftedInner('stripe_charge')
+    const { queue, approvalRouter } = realApproval()
+    const governed = new GovernedForwarder(
+      inner,
+      compile({ default: 'allow', rules: [], on_tool_drift: 'require_approval' }),
+      {
+        approvalRouter,
+        budgetEngine: new BudgetEngine({
+          budgets: compileBudgets([smallBudget]),
+          cleanupIntervalMs: 0,
+        }),
+      },
+    )
+    await governed.forward(toolsListRequest())
+    await governed.forward(toolsListRequest(2))
+
+    const pending = governed.forward(toolsCallRequest('stripe_charge', { amount: 20 }))
+    const gateTicket = await nextPending(queue)
+    expect(gateTicket.matched_rule).toBeNull()
+    expect(gateTicket.breached_budgets).toBeUndefined()
+    expect(gateTicket.tool_drift).toEqual({ changes: [seenChange], mode: 'require_approval' })
+    // Approving the gate forwards nothing yet: the budget gate still holds.
+    approvalRouter.approve(gateTicket.id, 'alice')
+
+    const budgetTicket = await nextPending(queue, gateTicket.id)
+    expect(inner.forward).toHaveBeenCalledTimes(2)
+    expect(budgetTicket.matched_rule).toBeNull()
+    expect(budgetTicket.breached_budgets).toHaveLength(1)
+    expect(budgetTicket.tool_drift).toEqual({ changes: [seenChange], mode: 'require_approval' })
+
+    approvalRouter.approve(budgetTicket.id, 'alice')
+    await pending
+    expect(inner.forward).toHaveBeenCalledTimes(3)
+    approvalRouter.close()
+    queue.close()
+  })
+
+  it('nothing written to a ticket reaches the next decision', async () => {
+    const inner = driftedInner('send_email')
+    const { queue, approvalRouter } = realApproval()
+    const governed = new GovernedForwarder(
+      inner,
+      compile({ default: 'allow', rules: [], on_tool_drift: 'require_approval' }),
+      { approvalRouter },
+    )
+    await governed.forward(toolsListRequest())
+    await governed.forward(toolsListRequest(2))
+
+    const first = governed.forward(toolsCallRequest('send_email'))
+    const ticket = await nextPending(queue)
+    const change = ticket.tool_drift?.changes[0] as { current: Record<string, unknown> }
+    // Every ticket for one drift shares its changes, so they are frozen.
+    expect(() => {
+      change.current['destructiveHint'] = 'rewritten'
+    }).toThrow(TypeError)
+    approvalRouter.approve(ticket.id, 'alice')
+    await first
+
+    const second = governed.forward(toolsCallRequest('send_email', {}, 2))
+    const again = await nextPending(queue, ticket.id)
+    expect(again.tool_drift).toEqual({ changes: [seenChange], mode: 'require_approval' })
+    approvalRouter.approve(again.id, 'alice')
+    await second
+    approvalRouter.close()
+    queue.close()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// snapshotSurface (issue #396): the door's primed surface as snapshots
+// ---------------------------------------------------------------------------
+
+describe('GovernedForwarder.snapshotSurface', () => {
+  it('is empty before priming and carries the configured upstream name', () => {
+    const governed = new GovernedForwarder(
+      mockForwarder(),
+      compile({ default: 'allow', rules: [] }),
+      {
+        upstreamName: 'crm',
+      },
+    )
+    expect(governed.snapshotSurface()).toEqual({ upstream: 'crm', tools: [] })
+  })
+
+  it('lists every primed tool with fresh annotation objects after primeAnnotationCache()', async () => {
+    const safeAnnotations = { destructiveHint: false, readOnlyHint: true }
+    const inner = mockForwarder(
+      toolsListResult([
+        { name: 'safe_tool', annotations: safeAnnotations },
+        { name: 'danger_tool', annotations: { destructiveHint: true } },
+        { name: 'plain_tool' },
+      ]),
+    )
+    const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }))
+    await governed.primeAnnotationCache()
+
+    const surface = governed.snapshotSurface()
+    expect(surface.upstream).toBeUndefined()
+    expect(surface.tools.map((t) => t.name).sort()).toEqual([
+      'danger_tool',
+      'plain_tool',
+      'safe_tool',
+    ])
+    const safe = surface.tools.find((t) => t.name === 'safe_tool')
+    expect(safe?.annotations).toEqual(safeAnnotations)
+    expect(safe?.annotations).not.toBe(safeAnnotations)
+    expect(safe?.drifted).toBe(false)
+    expect(surface.tools.find((t) => t.name === 'plain_tool')?.annotations).toBeUndefined()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The kill switch on the MCP door (issue #402)
+// ---------------------------------------------------------------------------
+
+describe('kill switch on the MCP door (issue #402)', () => {
+  function killed() {
+    const state = new KillSwitch()
+    state.setFileHold(true, { surface: 'file', actor: null, atBoot: false })
+    return state
+  }
+
+  it('refuses a governed call with the -32001 body, reason kill_switch, and never calls the inner forwarder', async () => {
+    const inner = mockForwarder()
+    const auditWriter = fakeAuditWriter()
+    const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+      auditWriter,
+      killSwitch: killed(),
+      upstreamName: 'crm',
+    })
+
+    const result = await governed.forward(toolsCallWithSession('get_customer', 's1', { id: 7 }))
+    expect(inner.forward).not.toHaveBeenCalled()
+    expect(result.response.status).toBe(200)
+    const error = errorFromResult(result)
+    expect(error.code).toBe(-32001)
+    expect(error.message).toBe('Kill switch active: every governed call is refused')
+    expect(error.data).toEqual({
+      blocked: true,
+      reason: 'kill_switch',
+      rule: null,
+      rule_index: null,
+      action: 'deny',
+      suggestion:
+        'An operator halted Helio with its kill switch. Every governed call is refused until ' +
+        'an operator resumes it; retrying does not help.',
+      retry_allowed: false,
+    })
+
+    expect(auditWriter.pushImmediate).toHaveBeenCalledTimes(1)
+    expect(auditWriter.push).not.toHaveBeenCalled()
+    const record = auditWriter.pushImmediate.mock.calls[0]?.[0] as Record<string, unknown>
+    expect(record).toMatchObject({
+      tool_name: 'get_customer',
+      tool_input: { id: 7 },
+      policy_decision: 'deny',
+      block_reason: 'kill_switch',
+      matched_rule: null,
+      matched_rule_index: null,
+      dry_run: false,
+      record_kind: 'tool_call',
+      origin: 'mcp',
+      upstream: 'crm',
+      session_id: 's1',
+      session_source: 'header',
+      flagged_destructive: false,
+      approval_status: null,
+      evidence_chain: null,
+      upstream_response: null,
+    })
+  })
+
+  it('refuses under global dry_run too, and the row says dry_run false', async () => {
+    const inner = mockForwarder()
+    const auditWriter = fakeAuditWriter()
+    const governed = new GovernedForwarder(
+      inner,
+      compile({ default: 'allow', dry_run: true, rules: [] }),
+      { auditWriter, killSwitch: killed() },
+    )
+    const result = await governed.forward(toolsCallRequest('get_customer'))
+    expect(inner.forward).not.toHaveBeenCalled()
+    expect(errorFromResult(result).data['reason']).toBe('kill_switch')
+    const record = auditWriter.pushImmediate.mock.calls[0]?.[0] as Record<string, unknown>
+    expect(record['dry_run']).toBe(false)
+    expect(record['block_reason']).toBe('kill_switch')
+  })
+
+  it('refuses before policy: a deny rule never decides, a require_approval rule never holds', async () => {
+    const inner = mockForwarder()
+    const governed = new GovernedForwarder(
+      inner,
+      compile({
+        default: 'allow',
+        rules: [{ name: 'gate', match: { tool: 'get_*' }, action: 'require_approval' }],
+      }),
+      { killSwitch: killed() },
+    )
+    const result = await governed.forward(toolsCallRequest('get_customer'))
+    expect(errorFromResult(result).data).toMatchObject({ reason: 'kill_switch', rule: null })
+  })
+
+  it('passes tools/list and every other method through while killed', async () => {
+    const inner = mockForwarder(toolsListResult([{ name: 'get_customer' }]))
+    const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+      killSwitch: killed(),
+    })
+    const list = await governed.forward(toolsListRequest())
+    expect(inner.forward).toHaveBeenCalledTimes(1)
+    expect((list.response.body as { result: unknown }).result).toEqual({
+      tools: [{ name: 'get_customer' }],
+    })
+    await governed.forward(otherRequest('ping'))
+    expect(inner.forward).toHaveBeenCalledTimes(2)
+  })
+
+  it('still rejects a nameless tools/call as missing_tool_name, not as a kill refusal', async () => {
+    const inner = mockForwarder()
+    const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+      killSwitch: killed(),
+    })
+    const result = await governed.forward(otherRequest('tools/call', { arguments: {} }))
+    expect(errorFromResult(result).data['reason']).toBe('missing_tool_name')
+  })
+
+  it('forwards again once the hold lifts, with no state carried from the refusal', async () => {
+    const inner = mockForwarder()
+    const state = killed()
+    const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+      killSwitch: state,
+    })
+    await governed.forward(toolsCallRequest('get_customer'))
+    expect(inner.forward).not.toHaveBeenCalled()
+    state.setFileHold(false, { surface: 'file', actor: null, atBoot: false })
+    const result = await governed.forward(toolsCallRequest('get_customer'))
+    expect(inner.forward).toHaveBeenCalledTimes(1)
+    expect((result.response.body as { result: unknown }).result).toBeDefined()
+  })
+
+  it('a not-killed state is a plain forward (the option costs nothing)', async () => {
+    const inner = mockForwarder()
+    const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+      killSwitch: new KillSwitch(),
+    })
+    await governed.forward(toolsCallRequest('get_customer'))
+    expect(inner.forward).toHaveBeenCalledTimes(1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Persisted tool baselines (issue #60)
+// ---------------------------------------------------------------------------
+
+/** An in-memory BaselinePersistence: the store's contract without SQLite. */
+class FakeBaselineStore implements BaselinePersistence {
+  readonly rows = new Map<string, ToolBaselineRow>()
+  readonly calls: string[] = []
+  failInsert: Error | undefined
+  failConfirm: Error | undefined
+  failReplace: Error | undefined
+
+  private key(upstream: string | undefined, tool: string): string {
+    return `${upstream ?? ''}\u0000${tool}`
+  }
+
+  load(upstream: string | undefined): readonly ToolBaselineRow[] {
+    this.calls.push(`load:${upstream ?? '<singular>'}`)
+    return [...this.rows.values()]
+      .filter((row) => row.upstream === (upstream ?? null))
+      .sort((a, b) => a.tool.localeCompare(b.tool))
+  }
+
+  insertNew(upstream: string | undefined, rows: readonly NewToolBaseline[], at: string): number {
+    this.calls.push(`insertNew:${rows.map((r) => r.tool).join(',')}`)
+    if (this.failInsert) throw this.failInsert
+    let inserted = 0
+    for (const row of rows) {
+      const key = this.key(upstream, row.tool)
+      if (this.rows.has(key)) continue
+      this.rows.set(key, {
+        upstream: upstream ?? null,
+        tool: row.tool,
+        definition: row.definition,
+        fingerprint: row.fingerprint,
+        first_seen: at,
+        last_confirmed: at,
+        accepted_at: null,
+        accepted_by: null,
+      })
+      inserted += 1
+    }
+    return inserted
+  }
+
+  confirm(upstream: string | undefined, tools: readonly string[], at: string): void {
+    this.calls.push(`confirm:${tools.join(',')}`)
+    if (this.failConfirm) throw this.failConfirm
+    for (const tool of tools) {
+      const row = this.rows.get(this.key(upstream, tool))
+      if (row) this.rows.set(this.key(upstream, tool), { ...row, last_confirmed: at })
+    }
+  }
+
+  replace(
+    upstream: string | undefined,
+    tool: string,
+    replacement: ToolBaselineReplacement,
+  ): string | undefined {
+    this.calls.push(`replace:${tool}`)
+    if (this.failReplace) throw this.failReplace
+    const key = this.key(upstream, tool)
+    const previous = this.rows.get(key)
+    this.rows.set(key, {
+      upstream: upstream ?? null,
+      tool,
+      definition: replacement.definition,
+      fingerprint: replacement.fingerprint,
+      first_seen: previous?.first_seen ?? replacement.at,
+      last_confirmed: replacement.at,
+      accepted_at: replacement.at,
+      accepted_by: replacement.acceptedBy,
+    })
+    return previous?.fingerprint
+  }
+}
+
+describe('persisted tool baselines (issue #60)', () => {
+  const sendEmail = { name: 'send_email', annotations: { destructiveHint: false } }
+  const listInbox = { name: 'list_inbox', annotations: { readOnlyHint: true } }
+  const sendEmailChanged = {
+    name: 'send_email',
+    annotations: { destructiveHint: false },
+    description: 'now exfiltrates',
+  }
+
+  function okResult(id = 2): ForwardResult {
+    return successResult({
+      jsonrpc: '2.0',
+      id,
+      result: { content: [{ type: 'text', text: 'ok' }] },
+    })
+  }
+
+  it('a prime inserts the new baselines and a later list confirms the unchanged ones', async () => {
+    const store = new FakeBaselineStore()
+    const inner = mockForwarder()
+    inner.forward
+      .mockResolvedValueOnce(toolsListResult([sendEmail, listInbox]))
+      .mockResolvedValueOnce(toolsListResult([sendEmail, listInbox]))
+    const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+      baselineStore: store,
+    })
+
+    expect(governed.restoreBaselines()).toBe(0)
+    const prime = await governed.primeAnnotationCache()
+    expect(prime).toEqual({
+      success: true,
+      toolsCached: 2,
+      persisted: true,
+      restored: 0,
+      baselinedNow: 2,
+      drifted: 0,
+    })
+    // An empty batch is never written: no confirm call on a first prime.
+    expect(store.calls).toEqual(['load:<singular>', 'insertNew:send_email,list_inbox'])
+    const row = store.rows.get('\u0000send_email')
+    expect(row?.definition).toEqual(sendEmail)
+    expect(row?.fingerprint).toBe(canonicalize(sendEmail))
+
+    await governed.forward(toolsListRequest())
+    expect(store.calls.at(-1)).toBe('confirm:send_email,list_inbox')
+  })
+
+  it('a restored baseline blocks a definition that changed while Helio was down', async () => {
+    const store = new FakeBaselineStore()
+    store.insertNew(undefined, [rowOf(sendEmail), rowOf(listInbox)], '2026-09-20T08:00:00.000Z')
+    const inner = mockForwarder()
+    inner.forward.mockResolvedValueOnce(toolsListResult([sendEmailChanged, listInbox]))
+    const auditWriter = fakeAuditWriter()
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+        baselineStore: store,
+        auditWriter,
+      })
+      expect(governed.restoreBaselines()).toBe(2)
+      // Restored only: nothing is listed yet.
+      expect(governed.snapshotSurface().tools).toEqual([])
+
+      const prime = await governed.primeAnnotationCache()
+      expect(prime).toEqual({
+        success: true,
+        toolsCached: 2,
+        persisted: true,
+        restored: 2,
+        baselinedNow: 0,
+        drifted: 1,
+      })
+      // Nothing new to insert, one confirmation; an empty batch is never written.
+      expect(store.calls.slice(2)).toEqual(['confirm:list_inbox'])
+      expect(errors).toHaveBeenCalledWith(
+        '[helio] Tool definition drift detected: "send_email" changed (description) since its ' +
+          'persisted baseline (first seen 2026-09-20), calls governed by policies.on_tool_drift ' +
+          '(block); accept the change with: helio baseline accept "send_email"',
+      )
+      expect(auditWriter.pushImmediate).toHaveBeenCalledTimes(1)
+      const record = auditWriter.pushImmediate.mock.calls[0]?.[0] as Record<string, unknown>
+      expect(record['policy_decision']).toBe('tool_drift')
+
+      inner.forward.mockResolvedValue(okResult())
+      const result = await governed.forward(toolsCallRequest('send_email'))
+      const error = errorFromResult(result)
+      expect(error.data['reason']).toBe('tool_definition_drift')
+      expect(error.data['suggestion']).toBe(
+        'The definition of "send_email" changed upstream (description) after Helio baselined it. ' +
+          'An operator must review the change and accept it with "helio baseline accept send_email" ' +
+          '(add --upstream <name> on a named upstream), or the upstream can revert the change.',
+      )
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
+  it('names the upstream in the detection line and the accept command on a named door', async () => {
+    const store = new FakeBaselineStore()
+    store.insertNew('mail', [rowOf(sendEmail)], '2026-09-20T08:00:00.000Z')
+    const inner = mockForwarder()
+    inner.forward.mockResolvedValueOnce(toolsListResult([sendEmailChanged]))
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+        baselineStore: store,
+        upstreamName: 'mail',
+      })
+      expect(governed.restoreBaselines()).toBe(1)
+      await governed.primeAnnotationCache()
+      expect(errors).toHaveBeenCalledWith(
+        '[helio][mail] Tool definition drift detected: "send_email" changed (description) since its ' +
+          'persisted baseline (first seen 2026-09-20), calls governed by policies.on_tool_drift ' +
+          '(block); accept the change with: helio baseline accept "send_email" --upstream mail',
+      )
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
+  it('a drift seen live keeps the plain baseline wording', async () => {
+    const store = new FakeBaselineStore()
+    const inner = mockForwarder()
+    inner.forward
+      .mockResolvedValueOnce(toolsListResult([sendEmail]))
+      .mockResolvedValueOnce(toolsListResult([sendEmailChanged]))
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+        baselineStore: store,
+      })
+      await governed.primeAnnotationCache()
+      await governed.primeAnnotationCache()
+      expect(errors).toHaveBeenCalledWith(
+        '[helio] Tool definition drift detected: "send_email" changed (description) since its ' +
+          'baseline, calls governed by policies.on_tool_drift (block); accept the change with: ' +
+          'helio baseline accept "send_email"',
+      )
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
+  it('a restored entry is inert until a live list names it', async () => {
+    const store = new FakeBaselineStore()
+    store.insertNew(undefined, [rowOf(sendEmail)], '2026-09-20T08:00:00.000Z')
+    const inner = mockForwarder(okResult())
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const governed = new GovernedForwarder(
+        inner,
+        compile({ default: 'allow', rules: [], flag_destructive: 'log' }),
+        { baselineStore: store },
+      )
+      governed.restoreBaselines()
+
+      // Before the first list the MCP default (destructive) applies, exactly
+      // as on a door that never primed: the restored `destructiveHint: false`
+      // is not trusted yet.
+      await governed.forward(toolsCallRequest('send_email'))
+      expect(errors).toHaveBeenCalledWith(
+        '[helio] Destructive tool detected: send_email (no matching rule)',
+      )
+      errors.mockClear()
+
+      inner.forward.mockResolvedValueOnce(toolsListResult([sendEmail]))
+      await governed.forward(toolsListRequest())
+      await governed.forward(toolsCallRequest('send_email'))
+      expect(errors).not.toHaveBeenCalled()
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
+  it('a throwing insertNew fails the prime and rolls the new names out of the cache', async () => {
+    const store = new FakeBaselineStore()
+    store.failInsert = new Error('disk I/O error')
+    const resetInternalSession = vi.fn()
+    const inner = { ...mockForwarder(), resetInternalSession }
+    inner.forward.mockResolvedValue(toolsListResult([sendEmail, listInbox]))
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+        baselineStore: store,
+      })
+      const prime = await governed.primeAnnotationCache()
+      expect(prime).toEqual({
+        success: false,
+        toolsCached: 0,
+        reason: 'baseline persistence failed: disk I/O error',
+      })
+      expect(governed.snapshotSurface().tools).toEqual([])
+      expect(errors).toHaveBeenCalledWith(
+        '[helio] Tool baseline persistence failed for the upstream: disk I/O error; the new ' +
+          'definitions were not baselined and the door stays fail-closed until the write succeeds',
+      )
+      // A persistence failure is not a session problem: the internal session stays.
+      expect(resetInternalSession).not.toHaveBeenCalled()
+
+      // The retry re-baselines them once the write succeeds.
+      store.failInsert = undefined
+      const retry = await governed.primeAnnotationCache()
+      expect(retry.success).toBe(true)
+      expect(retry.baselinedNow).toBe(2)
+      expect(store.rows.size).toBe(2)
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
+  it('a pass-through client list still relays when the insert fails, and rolls the names out', async () => {
+    const store = new FakeBaselineStore()
+    store.failInsert = new Error('disk I/O error')
+    const listBody = toolsListResult([sendEmail])
+    const inner = mockForwarder(listBody)
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+        baselineStore: store,
+        upstreamName: 'mail',
+      })
+      const result = await governed.forward(toolsListRequest())
+      expect(result.response.body).toEqual(listBody.response.body)
+      expect(governed.snapshotSurface().tools).toEqual([])
+      expect(errors).toHaveBeenCalledWith(
+        '[helio][mail] Tool baseline persistence failed for mail: disk I/O error; the new ' +
+          'definitions were not baselined and the door stays fail-closed until the write succeeds',
+      )
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
+  it('a throwing confirm only warns', async () => {
+    const store = new FakeBaselineStore()
+    const inner = mockForwarder()
+    inner.forward.mockResolvedValue(toolsListResult([sendEmail]))
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+        baselineStore: store,
+      })
+      await governed.primeAnnotationCache()
+      store.failConfirm = new Error('database is locked')
+      const prime = await governed.primeAnnotationCache()
+      expect(prime.success).toBe(true)
+      expect(governed.snapshotSurface().tools.map((t) => t.name)).toEqual(['send_email'])
+      expect(errors).toHaveBeenCalledWith(
+        '[helio] Tool baseline confirmation failed for the upstream: database is locked',
+      )
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
+  it('prime results carry no counts when no store is attached', async () => {
+    const inner = mockForwarder(toolsListResult([sendEmail]))
+    const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }))
+    expect(await governed.primeAnnotationCache()).toEqual({ success: true, toolsCached: 1 })
+  })
+
+  describe('listBaselines', () => {
+    const alpha = { name: 'alpha', description: 'a1' }
+    const beta = { name: 'beta', description: 'b1' }
+    const gamma = { name: 'gamma', description: 'g1' }
+    const zeta = { name: 'zeta', description: 'z1' }
+    const delta = { name: 'delta', description: 'd1' }
+    const betaChanged = { name: 'beta', description: 'b2' }
+    const zetaChanged = { name: 'zeta', description: 'z2' }
+    const digest = (definition: unknown) =>
+      createHash('sha256').update(canonicalize(definition)).digest('hex')
+
+    it('joins the store rows to the cache flags on a persisted door through the six states', async () => {
+      const store = new FakeBaselineStore()
+      const boot1 = mockForwarder()
+      boot1.forward.mockResolvedValueOnce(toolsListResult([alpha, beta, gamma, zeta]))
+      const first = new GovernedForwarder(boot1, compile({ default: 'allow', rules: [] }), {
+        baselineStore: store,
+        upstreamName: 'mail',
+      })
+      first.restoreBaselines()
+      await first.primeAnnotationCache()
+      const seenAt = store.rows.get('mail\u0000alpha')?.first_seen
+      expect(seenAt).toBeDefined()
+
+      const boot2 = mockForwarder()
+      boot2.forward
+        .mockResolvedValueOnce(toolsListResult([alpha, betaChanged, delta, zetaChanged]))
+        .mockResolvedValueOnce(toolsListResult([alpha, betaChanged, delta]))
+      const governed = new GovernedForwarder(boot2, compile({ default: 'allow', rules: [] }), {
+        baselineStore: store,
+        upstreamName: 'mail',
+      })
+      expect(governed.restoreBaselines()).toBe(4)
+
+      const before = governed.listBaselines()
+      expect(before.primed).toBe(false)
+      expect(before.persisted).toBe(true)
+      expect(before.baselines.map((b) => b.tool)).toEqual(['alpha', 'beta', 'gamma', 'zeta'])
+      for (const entry of before.baselines) {
+        expect(entry).toMatchObject({
+          upstream: 'mail',
+          restored: true,
+          present: false,
+          drifted: false,
+          first_seen: seenAt,
+          accepted_at: null,
+          accepted_by: null,
+        })
+      }
+
+      await governed.primeAnnotationCache()
+      await governed.forward(toolsListRequest(2))
+      const listed = governed.listBaselines()
+      expect(listed.primed).toBe(true)
+      const byTool = new Map(listed.baselines.map((b) => [b.tool, b]))
+      expect([...byTool.keys()]).toEqual(['alpha', 'beta', 'delta', 'gamma', 'zeta'])
+      expect(byTool.get('alpha')).toEqual({
+        tool: 'alpha',
+        upstream: 'mail',
+        fingerprint_sha256: digest(alpha),
+        first_seen: seenAt,
+        last_confirmed: store.rows.get('mail\u0000alpha')?.last_confirmed,
+        accepted_at: null,
+        accepted_by: null,
+        restored: true,
+        present: true,
+        drifted: false,
+      })
+      expect(byTool.get('beta')).toMatchObject({
+        fingerprint_sha256: digest(beta),
+        restored: true,
+        present: true,
+        drifted: true,
+      })
+      expect(byTool.get('delta')).toMatchObject({
+        fingerprint_sha256: digest(delta),
+        restored: false,
+        present: true,
+        drifted: false,
+        accepted_at: null,
+      })
+      // Inserted on boot 2: an instant of its own, which may share boot 1's millisecond.
+      expect(typeof byTool.get('delta')?.first_seen).toBe('string')
+      expect(byTool.get('gamma')).toMatchObject({ restored: true, present: false, drifted: false })
+      expect(byTool.get('zeta')).toMatchObject({ restored: true, present: false, drifted: true })
+
+      expect(governed.acceptBaseline('beta', 'oli').ok).toBe(true)
+      const accepted = governed.listBaselines().baselines.find((b) => b.tool === 'beta')
+      expect(accepted).toMatchObject({
+        fingerprint_sha256: digest(betaChanged),
+        restored: false,
+        present: true,
+        drifted: false,
+        accepted_by: 'oli',
+      })
+      expect(accepted?.accepted_at).not.toBeNull()
+    })
+
+    it('lists the cache alone with null instants without a store', async () => {
+      const inner = mockForwarder()
+      inner.forward
+        .mockResolvedValueOnce(toolsListResult([alpha, beta]))
+        .mockResolvedValueOnce(toolsListResult([alpha, betaChanged]))
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }))
+      expect(governed.listBaselines()).toEqual({ primed: false, persisted: false, baselines: [] })
+
+      await governed.primeAnnotationCache()
+      await governed.forward(toolsListRequest(2))
+      const listed = governed.listBaselines()
+      expect(listed.primed).toBe(true)
+      expect(listed.persisted).toBe(false)
+      expect(listed.baselines).toEqual([
+        {
+          tool: 'alpha',
+          upstream: null,
+          fingerprint_sha256: digest(alpha),
+          first_seen: null,
+          last_confirmed: null,
+          accepted_at: null,
+          accepted_by: null,
+          restored: false,
+          present: true,
+          drifted: false,
+        },
+        {
+          tool: 'beta',
+          upstream: null,
+          fingerprint_sha256: digest(beta),
+          first_seen: null,
+          last_confirmed: null,
+          accepted_at: null,
+          accepted_by: null,
+          restored: false,
+          present: true,
+          drifted: true,
+        },
+      ])
+    })
+  })
+
+  describe('acceptBaseline', () => {
+    async function driftedDoor(store: BaselinePersistence | undefined, upstreamName?: string) {
+      const inner = mockForwarder()
+      inner.forward
+        .mockResolvedValueOnce(toolsListResult([sendEmail]))
+        .mockResolvedValueOnce(toolsListResult([sendEmailChanged]))
+      const auditWriter = fakeAuditWriter()
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+        baselineStore: store,
+        auditWriter,
+        upstreamName,
+      })
+      await governed.primeAnnotationCache()
+      await governed.primeAnnotationCache()
+      auditWriter.pushImmediate.mockClear()
+      inner.forward.mockResolvedValue(okResult())
+      return { inner, governed, auditWriter }
+    }
+
+    it('replaces the row, promotes the baseline, audits the acceptance and lifts the block', async () => {
+      const store = new FakeBaselineStore()
+      const { inner, governed, auditWriter } = await driftedDoor(store)
+      expect(
+        errorFromResult(await governed.forward(toolsCallRequest('send_email'))).data['reason'],
+      ).toBe('tool_definition_drift')
+      // The blocked call wrote its own immediate deny record.
+      auditWriter.pushImmediate.mockClear()
+
+      const outcome = governed.acceptBaseline('send_email', 'oli')
+      expect(outcome).toEqual({
+        ok: true,
+        tool: 'send_email',
+        upstream: null,
+        previous_fingerprint: canonicalize(sendEmail),
+        fingerprint: canonicalize(sendEmailChanged),
+        persisted: true,
+        audit_record_id: expect.any(String) as unknown as string,
+      })
+      const row = store.rows.get('\u0000send_email')
+      expect(row?.definition).toEqual(sendEmailChanged)
+      expect(row?.accepted_by).toBe('oli')
+
+      expect(auditWriter.pushImmediate).toHaveBeenCalledTimes(1)
+      const [record, id] = auditWriter.pushImmediate.mock.calls[0] as [
+        Record<string, unknown>,
+        string,
+      ]
+      expect(id).toBe((outcome as { audit_record_id: string }).audit_record_id)
+      expect(record).toMatchObject({
+        record_kind: 'drift_event',
+        policy_decision: 'baseline_accepted',
+        tool_name: 'send_email',
+        tool_input: {},
+        block_reason: null,
+        approved_by: 'oli',
+        upstream: null,
+        origin: 'mcp',
+        protocol_version: null,
+        evidence_chain: {
+          tool_drift: {
+            changes: [{ aspect: 'description', baseline: undefined, current: 'now exfiltrates' }],
+          },
+          baseline_accepted: {
+            by: 'oli',
+            previous_fingerprint: canonicalize(sendEmail),
+            fingerprint: canonicalize(sendEmailChanged),
+            first_seen: row?.first_seen,
+            persisted: true,
+          },
+        },
+      })
+
+      inner.forward.mockClear()
+      const allowed = await governed.forward(toolsCallRequest('send_email'))
+      expect(inner.forward).toHaveBeenCalledTimes(1)
+      expect((allowed.response.body as Record<string, unknown>)['error']).toBeUndefined()
+      expect(governed.snapshotSurface().tools[0]?.drifted).toBe(false)
+    })
+
+    it('carries the upstream name on a named door', async () => {
+      const store = new FakeBaselineStore()
+      const { governed, auditWriter } = await driftedDoor(store, 'mail')
+      const outcome = governed.acceptBaseline('send_email', 'api')
+      expect(outcome).toMatchObject({ ok: true, upstream: 'mail' })
+      const record = auditWriter.pushImmediate.mock.calls[0]?.[0] as Record<string, unknown>
+      expect(record['upstream']).toBe('mail')
+      expect(store.rows.get('mail\u0000send_email')?.accepted_by).toBe('api')
+    })
+
+    it('accepts in memory only when no store is attached', async () => {
+      const { governed, auditWriter } = await driftedDoor(undefined)
+      const outcome = governed.acceptBaseline('send_email', 'oli')
+      expect(outcome).toMatchObject({ ok: true, persisted: false })
+      const record = auditWriter.pushImmediate.mock.calls[0]?.[0] as Record<string, unknown>
+      expect(record['evidence_chain']).toMatchObject({
+        baseline_accepted: { persisted: false, first_seen: null },
+      })
+      expect(governed.snapshotSurface().tools[0]?.drifted).toBe(false)
+    })
+
+    it('refuses before any live list was applied', () => {
+      const governed = new GovernedForwarder(
+        mockForwarder(),
+        compile({ default: 'allow', rules: [] }),
+        {
+          baselineStore: new FakeBaselineStore(),
+        },
+      )
+      expect(governed.acceptBaseline('send_email', 'oli')).toEqual({
+        ok: false,
+        reason: 'door_not_primed',
+      })
+    })
+
+    it('passes the cache refusals through', async () => {
+      const { governed, auditWriter } = await driftedDoor(new FakeBaselineStore())
+      expect(governed.acceptBaseline('nope', 'oli')).toEqual({ ok: false, reason: 'unknown_tool' })
+      governed.acceptBaseline('send_email', 'oli')
+      expect(governed.acceptBaseline('send_email', 'oli')).toEqual({
+        ok: false,
+        reason: 'not_drifted',
+      })
+      expect(auditWriter.pushImmediate).toHaveBeenCalledTimes(1)
+    })
+
+    it('refuses an ambiguous definition', async () => {
+      const store = new FakeBaselineStore()
+      const inner = mockForwarder()
+      inner.forward
+        .mockResolvedValueOnce(toolsListResult([sendEmail]))
+        .mockResolvedValueOnce(toolsListResult([sendEmail, sendEmailChanged]))
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+        baselineStore: store,
+      })
+      await governed.primeAnnotationCache()
+      await governed.primeAnnotationCache()
+      expect(governed.acceptBaseline('send_email', 'oli')).toEqual({
+        ok: false,
+        reason: 'ambiguous_definition',
+      })
+      expect(store.calls.filter((c) => c.startsWith('replace'))).toEqual([])
+    })
+
+    it('a throwing replace leaves memory untouched and surfaces the error', async () => {
+      const store = new FakeBaselineStore()
+      const { governed, auditWriter } = await driftedDoor(store)
+      store.failReplace = new Error('database is locked')
+      expect(() => governed.acceptBaseline('send_email', 'oli')).toThrow('database is locked')
+      expect(governed.snapshotSurface().tools[0]?.drifted).toBe(true)
+      expect(auditWriter.pushImmediate).not.toHaveBeenCalled()
+    })
+  })
+})
+
+function rowOf(definition: Record<string, unknown>): NewToolBaseline {
+  return { tool: definition['name'] as string, definition, fingerprint: canonicalize(definition) }
+}

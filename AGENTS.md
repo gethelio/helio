@@ -91,8 +91,8 @@ Helio sits in the critical path between AI agents and external systems. A vulner
 ### Transport & Network Security
 
 - **The sideband SDK API (port 3200) defaults to 127.0.0.1 and requires a per-boot Bearer token.** The sideband binds to `sdk.host` (default `127.0.0.1`); non-loopback binds are allowed but emit a startup warning and should be protected with strict network controls. The proxy generates `HELIO_SDK_TOKEN` as 32 random bytes on every `helio start` (unless the operator pre-set the env var, in which case it is respected) and prints it to stderr. Every sideband request except `GET /healthz` must carry `Authorization: Bearer <token>`. The sideband also rejects any request carrying a non-null `Origin` header and blocks `OPTIONS` preflights, which defends against a malicious local HTML file POSTing to sideband through a browser. This is the v0.1.0 trust model — no rotation, no revocation, no key management; a restart gives you a new token.
-- **The dashboard API (port 3100) binds to 127.0.0.1 by default.** When `dashboard.api_secret` is set the API is gated: the secret logs in (issuing a cookie session + CSRF token), or is accepted directly as an `Authorization: Bearer` token. For mutating routes (approve/deny/break-glass), `x-helio-csrf` is required when authentication is via cookie session; bearer-authenticated requests do not require CSRF. `dashboard.api_secret` is mandatory whenever any rule uses `require_approval` (or the dashboard is enabled at all) unless `dashboard.allow_open_mode: true` is set explicitly — and open mode is only permitted on a loopback `dashboard.host`. Production deployments behind a reverse proxy should keep the 127.0.0.1 bind.
-- **No telemetry, no phone-home, no analytics.** Helio never transmits data to external services beyond explicitly configured upstream MCP servers and approval channels.
+- **The dashboard API (port 3100) binds to 127.0.0.1 by default.** When `dashboard.api_secret` is set the API is gated: the secret logs in (issuing a cookie session + CSRF token), or is accepted directly as an `Authorization: Bearer` token. For mutating routes (approve/deny/break-glass), `x-helio-csrf` is required when authentication is via cookie session; bearer-authenticated requests do not require CSRF. `dashboard.api_secret` is mandatory whenever anything requires approval (a `require_approval` rule, a budget with `on_exceed: require_approval`, or `flag_destructive` or `on_tool_drift` set to `require_approval`), open mode or not; when nothing requires approval, an enabled dashboard still needs the secret unless `dashboard.allow_open_mode: true` is set explicitly, and open mode is only permitted on a loopback `dashboard.host`. The kill-switch endpoint (`POST`/`DELETE /api/kill-switch`) refuses open mode with 403. Production deployments behind a reverse proxy should keep the 127.0.0.1 bind.
+- **No telemetry, no phone-home, no analytics.** Helio never transmits data to external services beyond explicitly configured upstream MCP servers and approval channels. The guard is `pnpm check:no-telemetry` (`scripts/check-no-telemetry.mjs`, run by the pre-commit hook and CI) and the `no telemetry (issue #401)` suite in `cli.test.ts`; the reasoning and its cost are published in `SECURITY.md` under "No telemetry".
 - **Session identity is proxy-owned (issue #218).** Governance session identity is resolved by the proxy from the configured `session.identity` chain (the `x-helio-session-id` header by default, with the legacy `Mcp-Session-Id` accepted for the deprecation window) — never from tool arguments the model can rewrite. The wire `Mcp-Session-Id` remains a transport relay only, and a proxy-resolved identity is never sent upstream as one.
 
 ### Audit Trail Integrity
@@ -121,12 +121,13 @@ Helio sits in the critical path between AI agents and external systems. A vulner
 - **Named exports by default in product code.** Runtime/source modules should prefer named exports; default exports are acceptable in tooling/config files where ecosystem conventions expect them (for example Vite/Vitest/ESLint/tsup configs).
 - **JSDoc on public runtime APIs**: exported functions, classes, and externally-consumed types should be documented, especially in the proxy package. For internal UI-only types, keep naming/section structure clear and add JSDoc where behavior is non-obvious.
 - **2-space indentation**, single quotes, trailing commas, no semicolons (configured in Prettier).
-- **Error handling**: return structured errors, never throw unhandled. Blocked actions return self-repair feedback JSON — a discriminated union keyed on `reason` (`policy_denied`, `evidence_missing`, `evidence_expired`, `dependency_missing`, `rate_limited`, `spend_limited`, `approval_denied`, `approval_timeout`, `client_disconnected`, `shutdown_cancelled`) with a common base `{ blocked: true, reason, rule, rule_index, suggestion, retry_allowed }` (every builder takes `rule` and `rule_index` from the shared `ruleInfo` helper) plus reason-specific fields (e.g. `missing_evidence`, `policy_reason`, `denial_reason`). Builders live in `packages/proxy/src/feedback/self-repair.ts`.
+- **Error handling**: return structured errors, never throw unhandled. Blocked actions return self-repair feedback JSON, a discriminated union keyed on `reason` (`policy_denied`, `evidence_missing`, `evidence_expired`, `dependency_missing`, `rate_limited`, `spend_limited`, `approval_denied`, `approval_timeout`, `client_disconnected`, `shutdown_cancelled`, `kill_switch`) with a common base `{ blocked: true, reason, rule, rule_index, suggestion, retry_allowed }` (every builder takes `rule` and `rule_index` from the shared `ruleInfo` helper) plus reason-specific fields (e.g. `missing_evidence`, `policy_reason`, `denial_reason`). Builders live in `packages/proxy/src/feedback/self-repair.ts`.
 - **Async audit writes**: audit records are buffered and flushed in batches. NEVER block the request path for audit writes.
 - **`readonly` on all interface fields and array types.** Mutability must be explicit and justified.
 - **Prefer `const` over `let`.** Never use `var`.
 - **No dead code.** Remove unused imports, functions, and variables. Do not comment out code — delete it and let git history preserve it.
 - **Section separators**: `// ---...` comment blocks between logical sections in files.
+- **Human-facing dates are ISO 8601 in UTC.** A calendar day prints as `2026-09-23` and a minute-precision instant as `2026-09-23 12:27 UTC`, through `util/format-time.ts` in the proxy and, in the dashboard, `formatUtcDay`, `formatTimestamp` (`2026-09-23 14:23:45 UTC`) and `formatUtcHour` (`14:00` on the chart axis, `14:00 UTC` on its tooltip); never a spelled month, never a locale form. Machine-facing fields (JSON, audit columns, API bodies) carry full ISO 8601 from `toISOString()`. Durations use the config grammar (`4h`, `7d`).
 
 ### Python (SDK)
 
@@ -178,12 +179,16 @@ CI runs the same checks, plus a full repository secret scan (`pnpm secrets:scan`
 - `packages/proxy/src/evidence/` Evidence store, grounding enforcement, SDK sideband API (bearer-protected).
 - `packages/proxy/src/feedback/` Self-repair feedback builders (policy denied, evidence missing/expired, dependency missing, rate/spend limited, approval denied/timeout, client disconnected, shutdown canceled).
 - `packages/proxy/src/approval/` Approval types, in-memory queue, router (Promise-based hold), channel abstraction, REST API, webhook channel, Slack channel + actions.
-- `packages/proxy/src/audit/` Async writer, SQLite backend (store.ts), CSV export, types.
-- `packages/proxy/src/transport/` Streamable HTTP, SSE, stdio wrapper adapters; upstream header allowlist (forward-headers.ts); JSON-RPC response normalizer.
+- `packages/proxy/src/audit/` Async writer, SQLite backend (store.ts), the bounds on stored arguments (stored-input.ts) and responses (stored-response.ts), CSV export, types; the record builders for the proxy's own records (`policy-reload.ts`, `kill-switch.ts`, `policy-simulation.ts`), each a sentinel-shaped `AuditRecordInput` with a strict Zod read of its evidence.
+- `packages/proxy/src/report/` The operator reports built once and rendered as text or JSON: `activation.ts` (`helio report activation`) and `simulation.ts` (`helio policy simulate`: the delta classifier, the first-policy predicate, the builder, the renderer).
+- `packages/proxy/src/transport/` Streamable HTTP, SSE, stdio wrapper adapters; upstream header allowlist (forward-headers.ts); the body gate (body-gate.ts: request size limits and the shared bytes-in-flight budget, ahead of every handler that reads a body); JSON-RPC response normalizer; the writer of answers to HTTP clients (send-answer.ts).
 - `packages/proxy/src/config/` YAML loader, Zod schema, chokidar watcher, reload-boundary diff (which config paths need a restart).
-- `packages/proxy/src/upstream/` MCP request forwarder, response capture + summarization.
+- `packages/proxy/src/kill-switch/` The kill switch (issue #402): the two-hold state object the doors read per call, and the `<config>.kill` marker's atomic write, removal and one-second poller. `helio kill` and `helio resume` live in `cli.ts`; the record builder in `audit/kill-switch.ts`.
+- `packages/proxy/src/baseline/` Persisted tool definition baselines (issue #60): the SQLite store (`store.ts`), the `baseline_accepted` record builder (`record.ts`) and the CLI's client for the running proxy's baseline routes (`client.ts`). `helio baseline accept` and `helio baseline list` live in `cli.ts`; the drift cache itself in `policy/annotation-cache.ts`.
+- `packages/proxy/src/upstream/` MCP request forwarder, response capture + summarization; the bounds on answers (response-budget.ts: the bytes held at once and who waits; bounded-reader.ts: every read of an upstream body, line or event); `list-tools.ts` is the one internal `tools/list` step the annotation prime and `helio scan` share.
+- `packages/proxy/src/scan/` `helio scan` (issue #299): target resolution by shape (`target.ts`), the list-body reader (`tools.ts`), the argument candidates (`candidates.ts`), the report in text and JSON (`report.ts`), the config-target failure line (`failure-line.ts`), the run with its signal handling (`run.ts`) and the `--write` scaffold, which owns its own text (`scaffold.ts`; `helio init`'s template is pinned by `src/__tests__/fixtures/init-template.yaml`). The shared tool-entry extractors live in `policy/tool-definitions.ts`, `unmatchedRules` and the pair-rule label in `policy/surface.ts`, `scanCommand` in `cli.ts`.
 - `packages/proxy/src/auth/` Constant-time `Bearer <secret>` verification shared by the sideband/dashboard/approvals APIs.
-- `packages/proxy/src/dashboard/` `createDashboardApp()` REST + SSE API, auth session store (secret login, CSRF), typed event bus. (The React UI lives in `packages/dashboard/`, bundled into the proxy's `dist/`.)
+- `packages/proxy/src/dashboard/` `createDashboardApp()` REST + SSE API, auth session store (secret login, CSRF), typed event bus, streamed audit exports (export-stream.ts). (The React UI lives in `packages/dashboard/`, bundled into the proxy's `dist/`.)
 - `packages/proxy/src/util/` Small shared helpers (numeric clamp / clamped query-int parsing, Zod error formatting).
 - `packages/proxy/src/` (top level) `cli.ts`, `server.ts`, `version.ts`, `crash-drain.ts` (flush buffered state before `process.exit`), `startup-warnings.ts`.
 
@@ -194,6 +199,7 @@ CI runs the same checks, plus a full repository secret scan (`pnpm secrets:scan`
 - Test naming: `describe('PolicyEngine')` → `it('denies when destructiveHint is true and no explicit allow rule')`.
 - Mock MCP server pattern: Hono app returning canned JSON-RPC responses for `tools/list` and `tools/call`.
 - Always assert audit records are written correctly after each test scenario.
+- Memory tests: `src/__tests__/memory-exhaustion.test.ts` starts the built CLI at a 512 MiB heap (requests) and at the supported floor of 640 MiB (answers and leftover state), so it needs `pnpm build` first. It is its own Vitest project and runs after every other proxy test. A change that makes one of its cases fail has made the proxy killable again: fix the change, do not loosen the case.
 - Benchmark tests: measure p99 latency over 100+ sequential `tools/call` requests.
 - **Every new feature needs tests.** Every bug fix needs a regression test.
 - **No mocking libraries.** Use real implementations or simple test stubs. This keeps tests honest.
@@ -210,10 +216,12 @@ upstream:
   args: ['server.js'] # stdio only
   connect_timeout: '10s'
   request_timeout: '30s'
+  max_response: '8mb' # largest answer accepted, after decompression, 64kb to 64mb; raising it raises the heap Helio needs
   forward_headers: ['x-tenant-id'] # caller headers to pass upstream; must be x-* (authorization is always forwarded)
 listen:
   port: 3000
   host: '127.0.0.1'
+  max_body: '4mb' # largest request body on the MCP doors, 64kb to 64mb; raising it raises the heap Helio needs
 environment: 'production' # optional label, recorded on every audit record
 session:
   identity: # ordered identity sources; first match wins (issue #218)
@@ -226,6 +234,8 @@ policies:
   flag_destructive: require_approval # optional: log | require_approval — applies to tools with destructiveHint
   dry_run: false # global: evaluate + audit but never block
   hot_reload: true # watch helio.yaml and reconcile policy on save (also: --no-hot-reload CLI flag)
+  on_tool_drift: block # block | require_approval | log
+  persist_baselines: true # keep drift baselines in the audit database across restarts (restart-required)
   rules:
     - name: 'rule-name'
       match: # all present conditions must match (AND)
@@ -293,7 +303,7 @@ dashboard:
   enabled: true
   port: 3100
   host: '127.0.0.1'
-  api_secret: '${HELIO_DASHBOARD_SECRET}' # required when any rule uses require_approval, any budget uses on_exceed: require_approval, or the dashboard is enabled — unless allow_open_mode
+  api_secret: '${HELIO_DASHBOARD_SECRET}' # required whenever anything requires approval, open mode or not; otherwise an enabled dashboard needs it unless allow_open_mode
   allow_open_mode: false # run the dashboard unauthenticated (loopback host only)
   sse_heartbeat_interval: '30s'
 sdk:

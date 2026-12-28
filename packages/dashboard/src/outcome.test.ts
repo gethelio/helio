@@ -36,6 +36,24 @@ describe('outcome helpers', () => {
     expect(deriveDisplayOutcome({ block_reason: 'shutdown_cancelled' })).toBe('shutdown_cancelled')
   })
 
+  it('renders a kill_switch block_reason as deny on every decision, and the resume record as allow (#402)', () => {
+    // A refused call rides policy_decision 'deny'; the operator kill record
+    // rides the constant 'kill_switch'. Neither may render Allow.
+    expect(deriveDisplayOutcome({ block_reason: 'kill_switch', policy_decision: 'deny' })).toBe(
+      'deny',
+    )
+    expect(deriveDisplayOutcome({ block_reason: 'kill_switch', policy_decision: 'allow' })).toBe(
+      'deny',
+    )
+    expect(
+      deriveDisplayOutcome({ block_reason: 'kill_switch', policy_decision: 'kill_switch' }),
+    ).toBe('deny')
+    // The resume record (block_reason null) reads Allow beside its chip.
+    expect(deriveDisplayOutcome({ block_reason: null, policy_decision: 'kill_switch' })).toBe(
+      'allow',
+    )
+  })
+
   it('renders an install_denied block_reason as deny independent of policy_decision', () => {
     // Belt-and-braces: even if policy_decision is not 'deny', a blocked install
     // must never render as "allow".
@@ -45,6 +63,12 @@ describe('outcome helpers', () => {
   it('renders a nameless-call rejection as its own outcome, distinct from allow and deny', () => {
     expect(
       deriveDisplayOutcome({ policy_decision: 'rejected', block_reason: 'missing_tool_name' }),
+    ).toBe('rejected')
+  })
+
+  it('renders an over-long tool name as rejected', () => {
+    expect(
+      deriveDisplayOutcome({ policy_decision: 'rejected', block_reason: 'tool_name_too_long' }),
     ).toBe('rejected')
   })
 
@@ -80,6 +104,13 @@ describe('outcome helpers', () => {
     expect(
       deriveOutcomeContext({ policy_decision: 'require_approval', approval_status: 'approved' }),
     ).toBe('Via Approval')
+  })
+
+  it('pins a Baseline Accepted chip on an acceptance record, which otherwise reads Allow (#60)', () => {
+    const accepted = { policy_decision: 'baseline_accepted', block_reason: null }
+    expect(deriveDisplayOutcome(accepted)).toBe('allow')
+    expect(deriveOutcomeContext(accepted)).toBe('Baseline Accepted')
+    expect(deriveOutcomeContext({ policy_decision: 'tool_drift', block_reason: null })).toBeNull()
   })
 
   it('maps outcome filters to audit API params', () => {
@@ -169,5 +200,44 @@ describe('session_unresolved outcome', () => {
 
   it('offers Session Unresolved in the decision filter list', () => {
     expect(DECISION_FILTERS.some((f) => f.value === 'session_unresolved')).toBe(true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// policy_reload outcome (issue #341)
+// ---------------------------------------------------------------------------
+
+describe('policy_simulation outcome (issue #490)', () => {
+  it('renders a simulation record as Allow beside its chip, the applied-reload precedent', () => {
+    // A simulation refuses nothing, so block_reason is null and the badge
+    // reads Allow, as an applied reload's does. The row title and the
+    // label-aware tool filters for every non-tool_call kind are #442's.
+    expect(deriveDisplayOutcome({ policy_decision: 'policy_simulation', block_reason: null })).toBe(
+      'allow',
+    )
+  })
+})
+
+describe('policy_generation outcome (issue #522)', () => {
+  it('renders a generation record as Allow beside its chip, the simulation precedent', () => {
+    // A generation refuses nothing, so block_reason is null and the badge
+    // reads Allow. The row title and the label-aware tool filters are #442's.
+    expect(deriveDisplayOutcome({ policy_decision: 'policy_generation', block_reason: null })).toBe(
+      'allow',
+    )
+  })
+})
+
+describe('policy_reload outcome (issue #341)', () => {
+  it('renders a refused reload as Rejected, never Allow, and an applied one as Allow beside the Reload chip', () => {
+    const refused = deriveDisplayOutcome({
+      policy_decision: 'policy_reload',
+      block_reason: 'rejected_pinned',
+    })
+    expect(refused).toBe('rejected')
+    expect(formatDisplayOutcome(refused)).toBe('Rejected')
+    expect(deriveDisplayOutcome({ policy_decision: 'policy_reload', block_reason: null })).toBe(
+      'allow',
+    )
   })
 })

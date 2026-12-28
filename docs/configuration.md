@@ -29,6 +29,7 @@ upstream:
   protocol_version: auto # auto | 2025-06-18 | 2026-07-28 (a dated pin skips era probing)
   connect_timeout: '10s' # SSE connect timeout
   request_timeout: '30s' # Upstream request timeout
+  max_response: '8mb' # Largest answer accepted from the upstream (64kb to 64mb)
   forward_headers: [] # Caller x-* headers allowed upstream (default: none)
   # headers:
   #   Authorization: 'Bearer ${UPSTREAM_TOKEN}' # Static upstream auth (HTTP transports)
@@ -37,6 +38,7 @@ listen:
   port: 3000 # Proxy listening port
   host: '127.0.0.1' # Bind address
   allowed_origins: [] # Origins allowed on /mcp and /sse (default: refuse every Origin)
+  max_body: '4mb' # Largest request body on /mcp and /sse (64kb to 64mb)
 
 environment: 'production' # Label for policy matching
 
@@ -94,13 +96,13 @@ audit:
   storage: sqlite # Only option for MVP
   path: ./helio-audit.db # SQLite database file
   retention: '90d' # Auto-delete records older than this
-  include_responses: true # Store full upstream responses
+  include_responses: true # Store the full outcome: the MCP response body or the adapter's result
 
 dashboard:
   enabled: true # Serve the dashboard UI
   port: 3100 # Dashboard API port
   host: '127.0.0.1' # Dashboard bind address
-  api_secret: 'your-secret' # Manual dashboard login secret + optional Bearer auth for API clients
+  api_secret: 'sha256:ef1ea5dd2b28d2c127ffb41c522ac19787f408c19195cc2bebb41e227f664e86' # Digest of the dashboard secret (this one is of 'your-secret'); run helio secret for a real pair
   allow_open_mode: false # Explicit local-only opt-in for running without api_secret
   sse_heartbeat_interval: '30s' # SSE keepalive interval
 
@@ -129,6 +131,15 @@ error text is quoted under [upstreams](#upstreams)). Tool sets are never
 merged across upstreams — each named upstream is served at its own
 `/mcp/<name>` door.
 
+`helio scan --upstream <url> [--transport streamable-http|sse]` maps onto
+these fields with the schema defaults below (`request_timeout` 30s,
+`connect_timeout` 10s, `protocol_version: auto`, no headers), and
+`helio scan -c helio.yaml` reads this section as written, a stdio entry
+included. The URL a scan prints and `helio scan --write` stores is the
+normalized form: the scheme and host lowercased, a default port dropped,
+the path percent-encoded, and any username and password removed (see
+[Scanning an upstream](./policies.md#scanning-an-upstream-helio-scan)).
+
 | Field              | Type     | Required    | Default           | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | ------------------ | -------- | ----------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `url`              | string   | Conditional | —                 | URL of the upstream MCP server (e.g. `http://localhost:8080/mcp`). **Required** when `transport` is `streamable-http` or `sse` (the default is `streamable-http`); optional and ignored for `stdio`; a present value draws a warning.                                                                                                                                                                                                                                                       |
@@ -136,16 +147,19 @@ merged across upstreams — each named upstream is served at its own
 | `protocol_version` | string   | No          | `auto`            | MCP revision spoken to the upstream: `auto` (probe and detect, see [era detection](#upstream-mcp-era-detection)), `2025-06-18` (pin legacy), or `2026-07-28` (pin modern; requires `transport: streamable-http`). A dated pin trusts the operator and skips era probing entirely — it exists for upstreams the probe cannot classify, such as a modern-only server gated behind per-client `Authorization` pass-through, where the probe is refused forever while relayed requests succeed. |
 | `command`          | string   | Conditional | —                 | Command to spawn the MCP server. **Required** when `transport` is `stdio`.                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `args`             | string[] | No          | —                 | Arguments passed to the `command` (stdio only).                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| `connect_timeout`  | duration | No          | `10s`             | Timeout for establishing SSE upstream connections.                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `env`              | object   | No          | (none)            | Variables set in the spawned server's environment on top of the proxy's own (stdio only; an entry overrides the proxy's value). Values support `${VAR}` interpolation. Refused when `transport` is not `stdio`.                                                                                                                                                                                                                                                                             |
+| `connect_timeout`  | duration | No          | `10s`             | Longest wait, at start, for the `endpoint` event of an `sse` upstream. It does not limit how long the stream then stays open.                                                                                                                                                                                                                                                                                                                                                               |
 | `request_timeout`  | duration | No          | `30s`             | Timeout for upstream HTTP/SSE POST requests.                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `max_response`     | size     | No          | `8mb`             | Largest answer accepted from this upstream, counted after decompression. A whole number followed by `kb` or `mb` (1,024-based), from `64kb` to `64mb`. See [Response size and memory](#response-size-and-memory).                                                                                                                                                                                                                                                                           |
 | `forward_headers`  | string[] | No          | `[]`              | Explicit allowlist of caller `x-*` headers to forward upstream.                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `headers`          | object   | No          | `{}`              | Static headers sent on every upstream request (HTTP transports). Values support `${VAR}` interpolation. Reserved transport headers are rejected.                                                                                                                                                                                                                                                                                                                                            |
 
 **Transport options:**
 
 - **`streamable-http`** (default) — MCP Streamable HTTP: the server exposes an HTTP endpoint, and Helio acts as a full session-aware MCP client. Against a legacy upstream it forwards each downstream client's `initialize` handshake and wire `Mcp-Session-Id` transparently, in both directions, and sends `MCP-Protocol-Version` on upstream requests; against a modern (2026-07-28) upstream the relay leg takes the modern wire shape instead — see [era detection](#upstream-mcp-era-detection). Every upstream POST also carries `Mcp-Method` mirroring the request's JSON-RPC `method`, aside from Helio's own legacy `initialize` handshake (the internal `initialize`/`notifications/initialized` pair it performs against a legacy upstream, which is deliberately left unstamped), and `Mcp-Name` mirroring `params.name` (`tools/call`, `prompts/get`) or `params.uri` (`resources/read`), with values encoded per the spec when needed. The same headers are validated on the inbound boundary: a request claiming `MCP-Protocol-Version: 2026-07-28` must carry an agreeing `Mcp-Method` (plus `Mcp-Name` when the body has a name-bearing field) and the `params._meta` protocol-version mirror, and a present `Mcp-Method` or `Mcp-Name` must agree with the body under any version claim, with sentinel-encoded values decoded before comparison; a disagreement is rejected with HTTP 400 and JSON-RPC error `-32020` before any policy evaluation. The wire session id is a transport relay only — it is separate from Helio's [session identity](#session) resolution, and a proxy-resolved identity is never sent upstream as `Mcp-Session-Id` (a session-enforcing upstream would reject an id it did not mint). A caller-supplied `mcp-session-id` request header is never forwarded on either era — relayed legacy traffic carries only the transport relay field's value, and internal legacy traffic only the id the upstream minted for Helio's managed session (or none at all). The `Content-Type` on its request sends always describes the JSON body Helio serialized (a caller- or constructor-supplied value never overrides it), and a caller-supplied `Content-Length` is dropped so the computed length is truthful. The `Accept` on Helio's upstream POSTs (the request sends, the era probe, and the internal `initialize`/`notifications/initialized` pair) always advertises `application/json, text/event-stream`, the two response framings Helio parses; a caller- or constructor-supplied value never overrides it. Responses may be `application/json` or `text/event-stream` (SSE); Helio accepts both, tolerating SSE field lines with or without a space after `:`. For internal session traffic against a legacy upstream, the protocol version comes from the upstream-negotiated `initialize` result; against a modern upstream, internal requests skip the handshake entirely and are tagged `2026-07-28` directly. In direct forwarder or library usage on the legacy leg, Helio preserves an already-present `mcp-protocol-version` request header; on the modern leg the header is always Helio's own `2026-07-28`. Session-enforcing servers (e.g. FastMCP, the official MCP SDKs) work with no server-side configuration changes.
-- **`sse`** — the deprecated HTTP+SSE transport. Helio connects as an SSE client: a GET opens the upstream's event stream, the POST endpoint for messages is learned from the server's `endpoint` event, and JSON-RPC responses are correlated over that stream. The message POST never carries `Mcp-Method` or `Mcp-Name` (both postdate this transport) and never sends a caller-supplied `Mcp-Session-Id` — the wire `Mcp-Session-Id` comes only from the transport relay field. On the message POSTs the `Content-Type` always describes the JSON body Helio serialized (a caller- or constructor-supplied value never overrides it), and a caller-supplied `Content-Length` is dropped so the computed length is truthful. The GET connect always advertises `Accept: text/event-stream`; Helio sets no `Accept` on the message POSTs — a caller- or constructor-supplied value is dropped, and the runtime's own default (`*/*`) is what reaches the wire.
+- **`sse`** — the deprecated HTTP+SSE transport. Helio connects as an SSE client: a GET opens the upstream's event stream, the POST endpoint for messages is learned from the server's `endpoint` event, and the answers to all clients arrive on that one stream (see [Shared upstream connections](#shared-upstream-connections)). Helio opens the stream once, at start: when the upstream closes it, calls fail until the proxy is restarted. It sends the upstream an MCP `ping` every 60 seconds so that a quiet stream is not cut: Node ends one that receives nothing for 300 seconds. The pings appear in the upstream's own logs, and not in the audit trail. The message POST never carries `Mcp-Method` or `Mcp-Name` (both postdate this transport) and never sends a caller-supplied `Mcp-Session-Id` — the wire `Mcp-Session-Id` comes only from the transport relay field. On the message POSTs the `Content-Type` always describes the JSON body Helio serialized (a caller- or constructor-supplied value never overrides it), and a caller-supplied `Content-Length` is dropped so the computed length is truthful. The GET connect always advertises `Accept: text/event-stream`; Helio sets no `Accept` on the message POSTs — a caller- or constructor-supplied value is dropped, and the runtime's own default (`*/*`) is what reaches the wire.
 - **`stdio`** — Spawns the MCP server as a child process and communicates over stdin/stdout. Useful for local servers that don't expose an HTTP endpoint.
+  The child inherits the proxy's environment and working directory; `env` adds or overrides variables for that child only, and a `${VAR}` in one of its values is resolved from the proxy's environment at load time like every other string. All clients share the one process (see [Shared upstream connections](#shared-upstream-connections)).
 
 > **Note on `202 Accepted` empty-body responses.** Both HTTP transports reply with `HTTP 202 Accepted` and an empty body for fire-and-forget messages: `streamable-http` for JSON-RPC `notifications/*` requests (per JSON-RPC 2.0 §4.1), and `sse` (Helio's downstream `/sse` listener, not `upstream.transport: sse`) for every POSTed message (the actual response arrives on the separate event stream). Permissive HTTP/JSON-RPC clients, the common case, ignore it. If a specific MCP client refuses the empty-body shape, please file an issue.
 
@@ -162,6 +176,30 @@ upstream:
 ```
 [helio] Warning: upstream.url is ignored when transport is "stdio" (the stdio forwarder spawns "command"). Remove the field to silence this warning.
 ```
+
+#### Shared upstream connections
+
+A `stdio` process or an `sse` stream is shared by every client of the proxy, and
+clients choose their JSON-RPC ids without knowing about each other. Helio
+therefore sends each call upstream under a number of its own and puts the
+client's id back on the answer. The server, and its logs, see Helio's numbers.
+They start at a random value each time Helio starts. An answer that arrives after
+its call has ended is dropped.
+
+A `notifications/cancelled` is passed on with the id the server knows, but only
+when it names exactly one waiting call of the same [session](#session). Otherwise
+it is dropped, and the client still gets `202`. That includes:
+
+- a cancellation that arrives after `request_timeout`, when the call no longer waits;
+- with the `meta` identity source, one that does not carry the `clientInfo` of the
+  call in its own `_meta`.
+
+Clients that send no session identity count as one session here, so one of them
+can cancel another's call. With the `meta` identity source, clients with the same
+name and version count as one session too. A session id is not a credential: a
+client that sends another client's id can cancel its calls too. If clients do not
+trust each other, run one Helio process for each; see
+[Clients that share an upstream](../SECURITY.md#clients-that-share-an-upstream).
 
 #### Static request headers
 
@@ -229,8 +267,19 @@ At startup, Helio sends a synthetic upstream `tools/list` request to warm the to
 If priming succeeds quickly, startup logs:
 
 ```
-[helio] Annotation cache primed: <n> tool definitions baselined for drift detection (baselines are per-process; a restart re-baselines — review tool_drift audit records before restarting)
+[helio] Annotation cache primed: <n> tool definitions baselined for drift detection (<r> restored, <k> new)
 ```
+
+`restored` counts baselines reloaded from the audit database and confirmed by this list, `new` the tools baselined for the first time; when a restored definition no longer matches, the line ends `; <d> drifted since its baseline` and a drift line above it names the tool (see [Baselines across restarts](./policies.md#baselines-across-restarts)). Under `policies.persist_baselines: false` the parenthetical reads `baselines are per-process; a restart re-baselines` instead. When rows were restored, `[helio] Tool baselines restored: <n> for <door> from <audit file>` prints before the prime.
+
+Once every door is primed (or its initial attempt has failed or timed out), the posture block after the listening line adds two lines describing what was primed and what the loaded rules cover:
+
+```
+Authority surface: 7 tool-door pairs across 1 upstream, 1 annotated destructive
+Policy coverage: 2 of 7 have a rule that can match them, default allow
+```
+
+A door that is not primed when they print gets `Authority surface: not primed on <name> (<reason>). helio policy status reports coverage once priming succeeds.` instead, and the counts cover the primed doors. See [Policy coverage](./policies.md#policy-coverage-helio-policy-status) for the vocabulary and the `helio policy status` report.
 
 If upstream is unavailable or slow, Helio continues boot, logs a fail-closed warning, and retries priming in the background with backoff:
 
@@ -271,8 +320,10 @@ singular schema and its refinements verbatim — plus `name`:
 | `protocol_version` | string   | No          | `auto`            | MCP revision spoken to this entry's upstream — identical to [`upstream.protocol_version`](#upstream). Each entry probes, pins, and caches its own era (see [era detection](#upstream-mcp-era-detection)).                                      |
 | `command`          | string   | Conditional | —                 | Command to spawn the MCP server. **Required** when `transport` is `stdio`.                                                                                                                                                                     |
 | `args`             | string[] | No          | —                 | Arguments passed to the `command` (stdio only).                                                                                                                                                                                                |
-| `connect_timeout`  | duration | No          | `10s`             | Timeout for establishing SSE upstream connections.                                                                                                                                                                                             |
+| `env`              | object   | No          | (none)            | Variables set in this entry's spawned server on top of the proxy's own environment, as [`upstream.env`](#upstream) (stdio only; refused on other transports).                                                                                  |
+| `connect_timeout`  | duration | No          | `10s`             | Longest wait, at start, for the `endpoint` event of an `sse` upstream. It does not limit how long the stream then stays open.                                                                                                                  |
 | `request_timeout`  | duration | No          | `30s`             | Timeout for upstream HTTP/SSE POST requests.                                                                                                                                                                                                   |
+| `max_response`     | size     | No          | `8mb`             | Largest answer accepted from this upstream, counted after decompression. A whole number followed by `kb` or `mb` (1,024-based), from `64kb` to `64mb`. See [Response size and memory](#response-size-and-memory).                              |
 | `forward_headers`  | string[] | No          | `[]`              | Explicit allowlist of caller `x-*` headers to forward to this entry's upstream.                                                                                                                                                                |
 | `headers`          | object   | No          | `{}`              | Static headers sent on every request to this entry's upstream — same `${VAR}` interpolation and reserved-header rejections as [`upstream.headers`](#static-request-headers).                                                                   |
 
@@ -348,13 +399,28 @@ stays valid:
 
 ### listen
 
-Where the proxy listens for incoming MCP requests.
+Where the proxy listens for incoming MCP requests. The same port serves an
+unauthenticated `GET /healthz` that says only that the HTTP server answers,
+nothing about the upstream, the prime or the kill switch; the Docker image's
+HEALTHCHECK uses it. See
+[Availability and Failure Modes](./availability.md#running-under-a-supervisor).
 
-| Field             | Type     | Required | Default     | Description                                                      |
-| ----------------- | -------- | -------- | ----------- | ---------------------------------------------------------------- |
-| `port`            | integer  | No       | `3000`      | Port number (1–65535).                                           |
-| `host`            | string   | No       | `127.0.0.1` | Hostname or IP to bind.                                          |
-| `allowed_origins` | string[] | No       | `[]`        | Origins allowed to send an `Origin` header to `/mcp` and `/sse`. |
+| Field             | Type     | Required | Default     | Description                                                                                                                                                                                |
+| ----------------- | -------- | -------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `port`            | integer  | No       | `3000`      | Port number (1–65535).                                                                                                                                                                     |
+| `host`            | string   | No       | `127.0.0.1` | Hostname or IP to bind.                                                                                                                                                                    |
+| `allowed_origins` | string[] | No       | `[]`        | Origins allowed to send an `Origin` header to `/mcp` and `/sse`.                                                                                                                           |
+| `max_body`        | size     | No       | `4mb`       | Largest request body accepted on `/mcp` and `/sse`. A whole number followed by `kb` or `mb` (1,024-based), from `64kb` to `64mb`. See [Request size and memory](#request-size-and-memory). |
+
+The defaults are what Helio's entry in the official MCP registry
+(`so.helio/helio`) hands a client: it spawns `npx @gethelio/proxy start` and
+connects to the fixed URL `http://127.0.0.1:3000/mcp`. `helio start` reads
+`helio.yaml` from the working directory and writes the audit database there;
+an absolute `--config` still writes `./helio-audit.db` to the process working
+directory, and a working directory that is not writable refuses startup with
+the `audit.path` line. A `helio.yaml` that sets another `port` or `host`
+here, or a named `upstreams:` list (one door per upstream at `/mcp/<name>`),
+changes the URL the client must use; the registry entry cannot follow it.
 
 Any request to `/mcp` or `/sse` that carries an `Origin` header not listed in
 `allowed_origins` is refused with `403` before it reaches the transport. The
@@ -449,6 +515,92 @@ version claim but cannot send the standard headers should send a legacy
 governance evaluates the parsed body either way. The `/sse` transport
 predates the standard request headers and is not validated.
 
+#### Request size and memory
+
+A request body over `max_body` is refused with `413` before Helio parses it. The
+other routes have fixed limits: 1 MiB on `/slack/actions`, and 64 KiB on every
+dashboard route.
+
+Helio also bounds how many body bytes it works on at once, across every route
+on this port. A body counts from the moment it is accepted until its call is
+finished, so a call held on an approval counts for as long as it waits, and so
+does a notification that was already answered `202`.
+
+| Bodies         | Share                                |
+| -------------- | ------------------------------------ |
+| Over 64 KiB    | twice `max_body` (8 MiB by default)  |
+| 64 KiB or less | 2 MiB, separate from the large share |
+
+A request that does not fit its share is refused with `503` and
+`Retry-After: 1`. The shares are separate so that large calls waiting on an
+approver cannot block ordinary ones. At the defaults two calls of 4 MiB, or
+eight of 1 MiB, can be held at once; the next large one gets `503` until one of
+them is decided. Not every MCP client retries a `503`, so raise `max_body` if
+your agents hold several large calls at a time.
+
+On the MCP doors both refusals carry a JSON-RPC error with code `-32600` and no
+`id`. They are logged, at most one line per route every 10 seconds with running
+counts, and they are not audited: no session is known before the body is read.
+
+A client has 30 seconds to send a whole request, on every port Helio listens
+on, and is answered `408` after that. This times only the sending: a call held
+on an approval and an open event stream are not affected.
+
+A waiting call counts as 1 KiB at least, however short its body is, so about
+2,000 calls can wait at once.
+
+#### Response size and memory
+
+An upstream answer over `upstream.max_response` is discarded. By then the tool
+has run, so the client is told that the call was made and must not simply be
+repeated: a JSON-RPC error with `failure_class: upstream_response_too_large` and
+`forwarded: true` (see [A discarded answer](./availability.md#a-discarded-answer)).
+The limit covers every way an answer arrives, Helio's own requests to the
+upstream included. On `stdio` and `sse` upstreams, where calls share one stream,
+only the message that was too long is skipped.
+
+Helio also bounds how many answer bytes it holds at once, from the first byte
+until the client has taken the last. An answer that does not fit **waits**, and
+the wait counts against `request_timeout`.
+
+| Answers        | Share                                                                       |
+| -------------- | --------------------------------------------------------------------------- |
+| Over 64 KiB    | 64 MiB, or two answers of the largest `max_response` when that is more      |
+| 64 KiB or less | 16 MiB, separate from the large share, which they use once this one is full |
+
+A client that stops reading its answer keeps its room for as long as nobody
+needs it. While other answers wait, its connection is closed after about 10
+seconds without progress, or about 60 seconds in all. Helio logs that at most
+once every 10 seconds, with a count.
+
+#### Heap and container size
+
+Helio supports a heap of 640 MiB or more at the default limits. Raising a limit
+raises the heap it needs, because JSON made of many small values takes far more
+memory once parsed than it does on the wire:
+
+| Setting              | Heap needed |
+| -------------------- | ----------- |
+| defaults             | 640 MiB     |
+| `max_response: 16mb` | 800 MiB     |
+| `max_response: 32mb` | 1,120 MiB   |
+| `max_body: 8mb`      | 1,024 MiB   |
+
+In general that is 96 times `max_body`, plus 20 times the largest
+`max_response`, plus 96 MiB. At startup Helio warns when the heap is smaller and
+names the size to use. It starts either way. Node picks its own heap limit from
+the memory it sees, so a small container can fall below the floor; set it
+explicitly there, for example `NODE_OPTIONS=--max-old-space-size=640`.
+
+The heap is not the whole process. Parsing large answers took a proxy with a
+640 MiB heap to about 1.3 GiB of resident memory before it leveled off, so give
+a container at least 2 GiB. Give it more when `max_response` is raised (at `32mb`
+and a 1,120 MiB heap it reached 2.1 GiB), or when many people keep the dashboard
+open: pages a browser has not read yet are held outside the heap.
+
+The heap also decides how many sessions the limits can track. See
+[When a limit cannot track another key](./policies.md#when-a-limit-cannot-track-another-key).
+
 ### environment
 
 | Field         | Type   | Required | Default | Description                                                                                                                                                                            |
@@ -484,15 +636,16 @@ Like `listen`, the `session` section is compiled into the transports at startup:
 
 Governance rules for tool calls. See [Policy Guide](./policies.md) for full documentation, including install-time rules (`policies.install` with `deny_install`) and the [adapter governance API](./adapter-api.md).
 
-| Field               | Type    | Required | Default               | Description                                                                                                                                                                                                     |
-| ------------------- | ------- | -------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `default`           | string  | No       | `allow`               | Action when no rule matches: `allow` or `deny`.                                                                                                                                                                 |
-| `flag_destructive`  | string  | No       | —                     | Auto-flag unmatched destructive tools: `log` (audit flag only) or `require_approval` (escalate to approval).                                                                                                    |
-| `on_tool_drift`     | string  | No       | `block`               | Response when a tool's definition changes after baseline: `block` (deny until restart), `require_approval` (escalate), or `log` (audit only). See [Tool definition drift](./policies.md#tool-definition-drift). |
-| `tool_revalidation` | object  | No       | enabled-with-defaults | Proxy-scheduled `tools/list` revalidation and downward-only `ttlMs` clamping. Omit to use defaults (enabled, 5m interval, 5m max TTL). See below.                                                               |
-| `dry_run`           | boolean | No       | `false`               | Enable global dry-run mode. No requests are forwarded to upstream.                                                                                                                                              |
-| `hot_reload`        | boolean | No       | `true`                | Watch the config file for changes and reconcile policy live. Set to `false` to pin the policy (see below).                                                                                                      |
-| `rules`             | array   | No       | `[]`                  | Ordered list of policy rules. First matching rule wins.                                                                                                                                                         |
+| Field               | Type    | Required | Default               | Description                                                                                                                                                                                                          |
+| ------------------- | ------- | -------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `default`           | string  | No       | `allow`               | Action when no rule matches: `allow` or `deny`.                                                                                                                                                                      |
+| `flag_destructive`  | string  | No       | —                     | Auto-flag unmatched destructive tools: `log` (audit flag only) or `require_approval` (escalate to approval).                                                                                                         |
+| `on_tool_drift`     | string  | No       | `block`               | Response when a tool's definition changes after baseline: `block` (deny until accepted or reverted), `require_approval`, or `log` (audit only). See [Tool definition drift](./policies.md#tool-definition-drift).    |
+| `persist_baselines` | boolean | No       | `true`                | Keep drift baselines in the audit database across restarts; `false` keeps them in memory only (a restart re-baselines). Restart-required. See [Baselines across restarts](./policies.md#baselines-across-restarts).  |
+| `tool_revalidation` | object  | No       | enabled-with-defaults | Proxy-scheduled `tools/list` revalidation and downward-only `ttlMs` clamping. Omit to use defaults (enabled, 5m interval, 5m max TTL). See below.                                                                    |
+| `dry_run`           | boolean | No       | `false`               | Enable global dry-run mode. No requests are forwarded to upstream.                                                                                                                                                   |
+| `hot_reload`        | boolean | No       | `true`                | Watch the config file for changes and reconcile policy live. Set to `false` to move config changes to the next restart (see below); to refuse a changed file instead, see [Pinning the config](#pinning-the-config). |
+| `rules`             | array   | No       | `[]`                  | Ordered list of policy rules. First matching rule wins.                                                                                                                                                              |
 
 `tool_revalidation` fields:
 
@@ -683,12 +836,12 @@ See [Approval Workflows — Slack App Setup](./approvals.md#slack-app-setup) for
 
 Audit trail configuration. See [Audit Trail](./audit.md) for what's recorded and how to export.
 
-| Field               | Type     | Required | Default            | Description                                                                     |
-| ------------------- | -------- | -------- | ------------------ | ------------------------------------------------------------------------------- |
-| `storage`           | string   | No       | `sqlite`           | Storage backend. Only `sqlite` is supported.                                    |
-| `path`              | string   | No       | `./helio-audit.db` | Path to the SQLite database file.                                               |
-| `retention`         | duration | No       | `90d`              | Records older than this are automatically deleted.                              |
-| `include_responses` | boolean  | No       | `true`             | Store full upstream JSON-RPC responses. Set to `false` to store only a summary. |
+| Field               | Type     | Required | Default            | Description                                                                                                                                                                                                                                                                                                                                          |
+| ------------------- | -------- | -------- | ------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `storage`           | string   | No       | `sqlite`           | Storage backend. Only `sqlite` is supported.                                                                                                                                                                                                                                                                                                         |
+| `path`              | string   | No       | `./helio-audit.db` | Path to the SQLite database file. A relative path resolves against the directory `helio start` runs in. Its directory must already exist, and must be writable by the proxy user when the database does not exist yet; Helio does not create it. The value must not be empty; leading and trailing whitespace is trimmed, as SQLite itself trims it. |
+| `retention`         | duration | No       | `90d`              | Records older than this are automatically deleted.                                                                                                                                                                                                                                                                                                   |
+| `include_responses` | boolean  | No       | `true`             | Store the full tool outcome in `upstream_response`: the MCP door's JSON-RPC response body, or the adapter's bare `result` on a sideband row. Set to `false` to store a summary of either (see [Response Recording](./audit.md#response-recording)).                                                                                                  |
 
 Audit rows also include:
 
@@ -703,16 +856,18 @@ When `dashboard.enabled: true`, Helio requires bundled dashboard assets to be pr
 
 > **Security — open dashboard mode:** with `dashboard.enabled: true`, you must either set a non-empty `dashboard.api_secret` or explicitly opt in to local open mode with `dashboard.allow_open_mode: true`. Open mode is allowed only on loopback hosts (`127.0.0.1`, `localhost`, `::1`) and should never be exposed via shared or non-local deployments. If you use `api_secret: '${VAR}'`, a missing `${VAR}` fails config loading; only an explicitly empty value (or omitted secret with open-mode opt-in) runs unauthenticated.
 >
-> `helio init` generates a secure `dashboard.api_secret` by default. Do not remove it unless you intentionally want local open mode.
+> `helio init` generates a dashboard secret by default, prints it once, and stores only its digest; `helio secret` prints a new secret and digest pair. Do not remove the field unless you intentionally want local open mode.
+>
+> A plaintext value in the file is accepted and draws a startup warning that names the file; a value supplied through `${VAR}` interpolation does not, whichever form it resolves to.
 
-| Field                    | Type     | Required    | Default     | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| ------------------------ | -------- | ----------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled`                | boolean  | No          | `true`      | Enable the dashboard UI and sideband API server.                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `port`                   | integer  | No          | `3100`      | Dashboard sideband API port (1–65535).                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `host`                   | string   | No          | `127.0.0.1` | Dashboard sideband bind address.                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `api_secret`             | string   | Conditional | —           | Shared dashboard secret. Required when `dashboard.enabled: true` unless `dashboard.allow_open_mode: true`. Also required whenever any rule uses `action: require_approval`, any budget uses `on_exceed: require_approval`, or `policies.flag_destructive` or `policies.on_tool_drift` is set to `require_approval`. Browser operators enter it once on the dashboard login card to mint an HttpOnly session cookie; machine clients may send `Authorization: Bearer <token>`. |
-| `allow_open_mode`        | boolean  | No          | `false`     | Explicit opt-in to run the dashboard sideband without `api_secret`. Only valid on loopback hosts and intended for trusted local development only.                                                                                                                                                                                                                                                                                                                             |
-| `sse_heartbeat_interval` | duration | No          | `30s`       | Interval between SSE keepalive messages.                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Field                    | Type     | Required    | Default     | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------ | -------- | ----------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                | boolean  | No          | `true`      | Enable the dashboard UI and sideband API server.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `port`                   | integer  | No          | `3100`      | Dashboard sideband API port (1–65535).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `host`                   | string   | No          | `127.0.0.1` | Dashboard sideband bind address.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `api_secret`             | string   | Conditional | —           | Dashboard secret, stored as either the secret itself or its SHA-256 digest in the form `sha256:<64 hex>` (`helio init` writes the digest; `helio secret` prints a secret and digest pair; a `${VAR}` placeholder may resolve to either form). Required when `dashboard.enabled: true` unless `dashboard.allow_open_mode: true`. Also required whenever any rule uses `action: require_approval`, any budget uses `on_exceed: require_approval`, or `policies.flag_destructive` or `policies.on_tool_drift` is set to `require_approval`. Browser operators enter the secret itself once on the dashboard login card to mint an HttpOnly session cookie; machine clients send `Authorization: Bearer <secret>`. A value that itself has the digest shape is treated as a digest. Quote the digest in YAML (`'sha256:...'`): a space after `sha256:` breaks the YAML and the file fails to parse. A plaintext value in the file is accepted and warned about at startup. |
+| `allow_open_mode`        | boolean  | No          | `false`     | Explicit opt-in to run the dashboard sideband without `api_secret`. Only valid on loopback hosts and intended for trusted local development only.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `sse_heartbeat_interval` | duration | No          | `30s`       | Interval between SSE keepalive messages.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 ### sdk
 
@@ -858,7 +1013,9 @@ Several fields accept duration strings in the format `<number><unit>`:
 | `h`  | Hours   | `1h` = 1 hour      |
 | `d`  | Days    | `90d` = 90 days    |
 
-Duration strings are used for `approval.timeout`, `audit.retention`, `dashboard.sse_heartbeat_interval`, `upstream.connect_timeout`, `upstream.request_timeout`, rate limit `window`, spend limit `window`, budget `window` and `idle_ttl`, `sdk.evaluation_ttl`, and `escalation_after`.
+Duration strings are used for `approval.timeout`, `audit.retention`, `dashboard.sse_heartbeat_interval`, `upstream.connect_timeout`, `upstream.request_timeout`, rate limit `window`, spend limit `window`, budget `window` and `idle_ttl`, `sdk.evaluation_ttl`, `policies.tool_revalidation.interval` and `max_advertised_ttl`, and `escalation_after`.
+
+Six of these set a timer, and take at most `596h` (about 24.8 days), the longest delay a Node timer can hold: `upstream.connect_timeout`, `upstream.request_timeout`, `approval.timeout`, the `approval.timeout` of a rule or a budget, `policies.tool_revalidation.interval`, and `dashboard.sse_heartbeat_interval`. A longer value is refused when the config is validated. The others take any length.
 
 ## Environment Variable Interpolation
 
@@ -873,11 +1030,14 @@ approval:
       channel: '${HELIO_SLACK_CHANNEL}'
 ```
 
-If a referenced variable is not set, the proxy exits with an error:
+If a referenced variable is not set, the proxy exits with an error, and `helio validate` prints the same two lines under `Invalid config:`:
 
 ```
 Error: Environment variable "HELIO_SLACK_BOT_TOKEN" is not set
+  approval.channels.0.bot_token: reads ${HELIO_SLACK_BOT_TOKEN}
 ```
+
+The second line names the field that reads the variable, and the first unset variable in file order is the one named. `helio export`, `helio policy status` and `helio report activation`, which load the file only to reach the audit database or the running proxy, print one line naming the action instead: `Error: HELIO_SLACK_BOT_TOKEN is not set and helio.yaml reads approval.channels.0.bot_token from it. helio export loads the whole file before it reads anything; export HELIO_SLACK_BOT_TOKEN and rerun.`
 
 > **Note:** Variable names must match `[A-Za-z_][A-Za-z0-9_]*`. Only the `${VAR}` syntax is supported — `$VAR` without braces is not interpolated.
 
@@ -892,6 +1052,8 @@ helio validate
 The `validate` command runs the full pipeline: YAML parsing, environment variable interpolation, schema validation, and policy rule and budget compilation (catches invalid glob patterns and regex syntax).
 
 When the dashboard is enabled, validation also confirms that bundled dashboard assets are present.
+
+Validation also looks at the directory of `audit.path` and prints a warning when `helio start` would refuse it (see the audit section below); the file is still reported valid, because `helio validate` is often run on a machine that will not run the proxy.
 
 ```bash
 # Validate a specific config file
@@ -921,6 +1083,21 @@ Invalid config: Invalid configuration (1 error)
 ```
 Invalid config: Invalid configuration (1 error)
   upstream: Unrecognized key: "request_timout"
+```
+
+A file that validates but does not compile (a rule or a budget contributor whose `regex` is rejected as catastrophic or malformed; see [Policies](./policies.md)) is reported on one line naming the rule or the budget, by `helio validate` and `helio start` alike, exit 1. `helio start` compiles the file before it connects to any upstream, so nothing is started for a file it refuses:
+
+```
+Invalid policy: Policy rule 0 ("bad"): catastrophic regex "(a+)+$" for input path "$.memo": pattern is vulnerable to ReDoS and has been rejected. Rewrite with bounded quantifiers (e.g. {1,100}) or split into simpler rules.
+Invalid budget: Budget "daily-cap": contributor 0: invalid regex "[z-a]" for input path "$.memo": Invalid regular expression: /[z-a]/: Range out of order in character class
+```
+
+A `path` under `audit:` whose directory does not exist, is not a directory, cannot be searched, or (for a database that does not exist yet) cannot be written by the proxy user, or that names an existing directory, is refused on one line naming the resolved path by `helio start` and `helio export`, exit 1. `helio start` checks the directory before it connects to any upstream, so nothing is started for a file it refuses. Helio does not create the directory: create it with the owner and mode you want the audit trail to have (the [deployment recipes](./deployment-separate-user.md) do), or point `path` at one that exists. `helio validate` prints the same diagnosis as a warning and still reports the file valid, because it is often run on a machine that will not run the proxy (a config for a container, or for a service account's directory):
+
+```
+Invalid config: audit.path: directory /srv/helio/no-such-dir does not exist
+Invalid config: audit.path: directory /srv/helio/data is not writable by this user
+Warning: audit.path: directory /srv/helio/no-such-dir does not exist (helio start will refuse this path)
 ```
 
 The one exception is top-level keys beginning with lowercase `x-`. They are reserved as extension keys — holders for reusable YAML anchors, in the docker-compose style — and are ignored by the schema:
@@ -955,6 +1132,8 @@ On successful reload:
 ```
 
 The budgets line always prints first, with the count from the reloaded file (`0 budgets` when no `budgets:` section is configured).
+
+Every reload attempt, applied or refused, is also an audit record (`record_kind: policy_reload`) carrying the outcome, the file hash before and after, the rule and budget counts, and the names of any rules the edit removed; see [Policy Reload Records](./audit.md#policy-reload-records). It is written through the immediate queue, so its row precedes the first call recorded under the new policy, and it reaches the dashboard feed like any other record.
 
 If the new configuration is invalid — or its budget epoch changes cannot be durably recorded — Helio rejects the reload as a whole, keeps the complete current configuration (policy rules and budgets alike), and logs the error:
 
@@ -998,6 +1177,59 @@ The CLI flag takes precedence over the config file. When disabled, Helio logs:
 [helio] Hot-reload disabled — config changes to helio.yaml will require a restart
 ```
 
+The other reason to disable it is the process and filesystem boundary: while hot reload is on, any process that can write this file changes policy on the running proxy, and the proxy does not check who wrote it. Disabling hot reload moves the change to the next restart, which closes nothing for a process that can also restart the proxy. See [SECURITY.md](../SECURITY.md#process-and-filesystem-boundaries) for the deployments that close it. To refuse a changed file rather than defer it, see [Pinning the config](#pinning-the-config). With hot reload off and the file writable by the proxy's user, the startup posture line says the next restart loads whatever is in the file.
+
+### Pinning the config
+
+`HELIO_CONFIG_SHA256` pins the running proxy to one exact config file. Set it to the SHA-256 of the file bytes before you start the proxy:
+
+```bash
+export HELIO_CONFIG_SHA256=$(helio config hash)
+helio start
+```
+
+`helio config hash [-c path]` prints the lowercase hex digest of the file as it is on disk, before `${VAR}` interpolation, so `sha256sum helio.yaml` (Linux) and `shasum -a 256 helio.yaml` (macOS) print the same value. The variable accepts the bare hex or the `sha256:`-prefixed form, in either case, with surrounding whitespace ignored. Any other value, an empty one included, refuses to start: a pin that failed to compute must not start an unpinned proxy.
+
+While the pin is set:
+
+- At startup, a file whose hash differs exits with status 1 before anything is served, naming both hashes:
+
+  ```
+  Error: HELIO_CONFIG_SHA256 does not match helio.yaml: pinned sha256:<64 hex>, file sha256:<64 hex>. Review the change and re-pin it with helio config hash.
+  ```
+
+- On a reload, the file's bytes are hashed and compared before they are parsed. A different hash is refused with the running policy kept, a `policy_reload` audit record with `outcome: rejected_pinned` (an unparseable tampered file is still `rejected_pinned`, not `rejected_invalid`), and this line:
+
+  ```
+  [helio] Config reload failed (keeping current configuration): config hash sha256:<64 hex> does not match the pinned sha256:<64 hex>
+  ```
+
+- The watcher stays on. Under a pin it is the tamper detector: every write that changes the bytes becomes a refused reload on the record and the event stream. A write the watcher observes that leaves the bytes identical reloads as before and is recorded as `applied` with equal hashes.
+
+- The startup log says so:
+
+  ```
+  [helio] Config pinned to sha256:<first 12 hex>: reloads with a different hash will be refused
+  ```
+
+  With the pin set, the startup posture line (printed when the file is writable by the proxy's user) says that reloads are pinned and that a restart by that user can still drop the pin.
+
+Changing policy on a pinned proxy is edit, re-pin, restart: no reload ever applies while the pin is set, because any edit changes the hash. `--no-hot-reload` with the pin set still refuses a changed file at startup; the pin's value over `--no-hot-reload` alone is exactly that startup check, which closes the restart path where a changed file would otherwise load cleanly.
+
+Refusing to start is fail-closed, and it costs availability: a process that can write the file can keep the proxy from restarting until the operator re-pins. That is the intended trade. What the pin does not do: it holds for the process you started, and a process running as the same user can still stop the proxy and start it again without the variable. Run the proxy as its own user, or in its own container with the file off the agent's filesystem, for the tiers where that is closed; see [SECURITY.md](../SECURITY.md#process-and-filesystem-boundaries) and the two recipes it links.
+
+If the proxy loses its watch on the file (the file replaced by one it cannot read, for example), it logs `[helio] Config watch failed (keeping current configuration; retrying every 1s until the file can be read again)`, writes a `policy_reload` record with `outcome: watch_failed`, keeps serving the running policy, and checks once a second whether it can read the file. When it can, it prints the `Watching` line again and reloads the file at once, so a replaced file applies (or is refused with its own record, `rejected_pinned` under the pin), and every later edit reloads as before. The retry starts from the watch error: a single-file Docker bind mount, which delivers no event when the file is renamed over on the host, is unchanged (see the [security model](../docker/README.md#security-model) note in the Docker quickstart). The `config_sha256` on every audit record, compared with `helio config hash`, is the check that does not depend on the watch.
+
+### Starting killed
+
+`HELIO_KILL_SWITCH=1` starts the proxy with its [kill switch](./kill-switch.md) active: every governed call is refused until an operator resumes it. It is a boot input like the pin, read once at start and never on a poll, and it creates no marker file, so the halt is memory-only: `helio resume` cannot lift it, `DELETE /api/kill-switch` or a restart without the variable can. Any other value, the empty string included, is refused before anything is served:
+
+```
+Error: HELIO_KILL_SWITCH is set but is not "1": "yes". Unset it, or set it to 1 to start killed.
+```
+
+The file-based halt needs no variable: a `<config>.kill` marker present at start (written by `helio kill -c <config>`) also starts the proxy killed, durably, until the file is removed.
+
 ### Reload boundary
 
 Compiled policy behavior and budgets are hot-reloadable. Startup-bound sections still require restart.
@@ -1011,7 +1243,9 @@ Compiled policy behavior and budgets are hot-reloadable. Startup-bound sections 
 | `policies.on_tool_drift`       | Yes              | Takes effect immediately on the next request.                                                                                          |
 | `policies.tool_revalidation.*` | Yes              | Takes effect on the next tick: the timer is retimed, started, or stopped live, and the `ttlMs` clamp applies to the next `tools/list`. |
 | `policies.dry_run`             | Yes              | Takes effect immediately on the next request.                                                                                          |
+| `policies.install`             | Yes              | Recompiled with the rules; applies to the next `/install-scan` on the SDK sideband.                                                    |
 | `policies.hot_reload`          | No               | Controls watcher startup behavior; changing it on a running process requires restart.                                                  |
+| `policies.persist_baselines`   | No               | Decides at startup whether the baseline store exists and a restore ran; changing it on a running process requires restart.             |
 | `environment`                  | No               | Runtime deployment identity for matching/audit attribution; changing it requires restart.                                              |
 | `session.*`                    | No               | Identity resolution is compiled into the transports at startup; changing it requires restart.                                          |
 | `upstream.*`                   | No               | Upstream transport/client initialized at startup.                                                                                      |

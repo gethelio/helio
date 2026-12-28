@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  driftValueViews,
   formatCountdown,
   formatLabel,
   formatLatency,
   formatTimestamp,
+  formatUtcDay,
+  formatUtcHour,
   timeAgo,
   truncateForDisplay,
   truncateId,
@@ -98,6 +101,64 @@ describe('truncateForDisplay', () => {
 })
 
 // ---------------------------------------------------------------------------
+// driftValueViews (issue #60)
+// ---------------------------------------------------------------------------
+
+describe('driftValueViews', () => {
+  it('renders an absent side as the word absent with no length, before any stringify', () => {
+    const views = driftValueViews(undefined, { type: 'object' })
+    expect(views.baseline).toEqual({ absent: true, text: 'absent', truncated: false, bytes: 0 })
+    expect(views.current.absent).toBe(false)
+    expect(views.current.text).toBe('{\n  "type": "object"\n}')
+    expect(views.current.bytes).toBe('{"type":"object"}'.length)
+    expect(views.note).toBeUndefined()
+  })
+
+  it('renders a null side as a present value', () => {
+    const views = driftValueViews(null, 'now')
+    expect(views.baseline).toEqual({ absent: false, text: 'null', truncated: false, bytes: 4 })
+    expect(views.current.text).toBe('"now"')
+  })
+
+  it('shows each side whole when they differ inside the first 4,096 characters', () => {
+    const views = driftValueViews({ a: 1 }, { a: 2 })
+    expect(views.baseline.text).toBe('{\n  "a": 1\n}')
+    expect(views.current.text).toBe('{\n  "a": 2\n}')
+    expect(views.baseline.truncated).toBe(false)
+    expect(views.note).toBeUndefined()
+  })
+
+  it('opens the same window on both sides when the first difference sits past the cap', () => {
+    const shared = 'x'.repeat(5_000)
+    const views = driftValueViews(`${shared}A${'y'.repeat(300)}`, `${shared}B${'y'.repeat(300)}`)
+    // JSON pretty-print wraps the string in quotes: the difference is at 5,001.
+    expect(views.note).toBe('the first difference is at character 5001')
+    const start = 5_001 - 256
+    expect(views.baseline.text.startsWith('\u2026')).toBe(true)
+    expect(views.current.text.startsWith('\u2026')).toBe(true)
+    expect(views.baseline.text.slice(1, 1 + 256)).toBe('x'.repeat(256))
+    expect(views.current.text.slice(1, 1 + 256)).toBe('x'.repeat(256))
+    expect(views.baseline.text.charAt(1 + 256)).toBe('A')
+    expect(views.current.text.charAt(1 + 256)).toBe('B')
+    expect(views.baseline.truncated).toBe(true)
+    // The window ends at the shorter side's end: 300 y's and the closing quote.
+    expect(views.baseline.text.length).toBe(1 + 256 + 1 + 300 + 1)
+    expect(start).toBeGreaterThan(4_096)
+  })
+
+  it('clamps each side to its own end inside the window', () => {
+    const shared = 'x'.repeat(5_000)
+    const views = driftValueViews(shared, `${shared}${'z'.repeat(9_000)}`)
+    // The shorter side ends at its closing quote; the longer side fills the window.
+    expect(views.note).toBe('the first difference is at character 5001')
+    expect(views.baseline.text.endsWith('"')).toBe(true)
+    expect(views.baseline.truncated).toBe(true)
+    expect(views.current.text.endsWith('\u2026')).toBe(true)
+    expect(views.current.text.length).toBe(1 + 4_096 + 1)
+  })
+})
+
+// ---------------------------------------------------------------------------
 // timeAgo
 // ---------------------------------------------------------------------------
 
@@ -151,29 +212,59 @@ describe('timeAgo', () => {
 })
 
 // ---------------------------------------------------------------------------
+// formatUtcDay
+// ---------------------------------------------------------------------------
+
+describe('formatUtcDay', () => {
+  it('prints the ISO 8601 calendar day in UTC', () => {
+    expect(formatUtcDay('2026-09-23T12:27:38.535Z')).toBe('2026-09-23')
+    expect(formatUtcDay('2026-09-23T23:30:00.000-05:00')).toBe('2026-09-24')
+  })
+})
+
+// ---------------------------------------------------------------------------
 // formatTimestamp
 // ---------------------------------------------------------------------------
 
 describe('formatTimestamp', () => {
-  // Using an ISO string WITHOUT a timezone suffix is deterministic across
-  // test environments: JS parses it as local time, then pulls local
-  // components back out — the round-trip gives the same components we
-  // passed in regardless of the machine's TZ setting.
+  // Summer instants on purpose: the vitest config runs the suite in
+  // Europe/London, where a July instant is BST (one hour ahead of UTC), so a
+  // formatter that read local components would print a different hour.
 
-  it('formats a timestamp as YYYY-MM-DD HH:MM:SS', () => {
-    expect(formatTimestamp('2024-03-15T14:23:45')).toBe('2024-03-15 14:23:45')
+  it('formats a timestamp as YYYY-MM-DD HH:MM:SS UTC', () => {
+    expect(formatTimestamp('2024-07-15T14:23:45Z')).toBe('2024-07-15 14:23:45 UTC')
   })
 
   it('pads single-digit month, day, hour, minute, and second', () => {
-    expect(formatTimestamp('2024-01-05T09:03:07')).toBe('2024-01-05 09:03:07')
+    expect(formatTimestamp('2024-07-05T09:03:07Z')).toBe('2024-07-05 09:03:07 UTC')
+  })
+
+  it('converts a non-zero offset to UTC', () => {
+    expect(formatTimestamp('2024-07-15T23:30:00-05:00')).toBe('2024-07-16 04:30:00 UTC')
   })
 
   it('handles the end of a year', () => {
-    expect(formatTimestamp('2024-12-31T23:59:59')).toBe('2024-12-31 23:59:59')
+    expect(formatTimestamp('2024-12-31T23:59:59Z')).toBe('2024-12-31 23:59:59 UTC')
   })
 
   it('handles midnight', () => {
-    expect(formatTimestamp('2024-03-15T00:00:00')).toBe('2024-03-15 00:00:00')
+    expect(formatTimestamp('2024-07-15T00:00:00Z')).toBe('2024-07-15 00:00:00 UTC')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// formatUtcHour
+// ---------------------------------------------------------------------------
+
+describe('formatUtcHour', () => {
+  it('prints the bare UTC hour for a chart tick', () => {
+    expect(formatUtcHour('2024-07-15T14:23:45Z')).toBe('14:00')
+    expect(formatUtcHour('2024-07-15T23:30:00-05:00')).toBe('04:00')
+  })
+
+  it('labels the UTC hour for the chart tooltip', () => {
+    expect(formatUtcHour('2024-07-15T14:23:45Z', { label: true })).toBe('14:00 UTC')
+    expect(formatUtcHour('2024-07-15T23:30:00-05:00', { label: true })).toBe('04:00 UTC')
   })
 })
 

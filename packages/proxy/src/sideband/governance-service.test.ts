@@ -5,8 +5,9 @@ import { GovernanceConfigError } from './errors.js'
 import { compilePolicies } from '../policy/parser.js'
 import type { PoliciesConfig } from '../config/schema.js'
 import type { CompiledPolicy } from '../policy/types.js'
-import type { AuditRecord } from '../audit/types.js'
-import type { AuditWriter } from '../audit/writer.js'
+import type { AuditRecordInput } from '../audit/types.js'
+import { AuditWriter } from '../audit/writer.js'
+import { AuditStore } from '../audit/store.js'
 import { RateLimiter } from '../policy/rate-limiter.js'
 import { SpendLimiter } from '../policy/spend-limiter.js'
 import { BudgetEngine } from '../budget/engine.js'
@@ -21,6 +22,7 @@ import { compileSessionIdentity } from '../mcp/session-resolver.js'
 import type { CompiledSessionIdentity } from '../mcp/session-resolver.js'
 import { resetSessionGateWarningsForTests } from '../policy/session-gate.js'
 import { auditBackedDb } from '../__tests__/helpers/audit-backed-db.js'
+import { KillSwitch } from '../kill-switch/state.js'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -32,7 +34,7 @@ function compile(config: Omit<PoliciesConfig, 'dry_run'> & { dry_run?: boolean }
 
 interface Captured {
   id: string
-  record: Omit<AuditRecord, 'id' | 'created_at'>
+  record: AuditRecordInput
   immediate: boolean
 }
 
@@ -40,12 +42,10 @@ function fakeWriter() {
   const records: Captured[] = []
   let counter = 0
   const writer = {
-    push: (record: Omit<AuditRecord, 'id' | 'created_at'>, id = `id-${String(++counter)}`) =>
+    push: (record: AuditRecordInput, id = `id-${String(++counter)}`) =>
       records.push({ id, record, immediate: false }),
-    pushImmediate: (
-      record: Omit<AuditRecord, 'id' | 'created_at'>,
-      id = `id-${String(++counter)}`,
-    ) => records.push({ id, record, immediate: true }),
+    pushImmediate: (record: AuditRecordInput, id = `id-${String(++counter)}`) =>
+      records.push({ id, record, immediate: true }),
   } as unknown as AuditWriter
   return { writer, records }
 }
@@ -369,6 +369,149 @@ describe('GovernanceService.evaluate', () => {
         evalInput({ origin: 'hermes', tool: { name: 'send', description: 'vX' } }),
       )
       expect(other.body['decision']).toBe('allow')
+    })
+
+    it('keeps the baseline first seen when the embedder mutates its tool object after evaluate() (issue #380)', () => {
+      // A direct embedder reuses one tool object across calls. The baseline is a
+      // snapshot of the definition first seen, so a later rewrite of that object
+      // neither disarms flag_destructive nor reads as drift.
+      const policy = compile({ default: 'allow', flag_destructive: 'require_approval', rules: [] })
+      const { service, records } = makeService({ policy, withApprovals: true })
+      const pathSchema: Record<string, unknown> = { type: 'string' }
+      const tool = {
+        name: 'rm',
+        annotations: { destructiveHint: true } as Record<string, unknown>,
+        input_schema: { type: 'object', properties: { path: pathSchema } },
+        output_schema: { type: 'object' } as Record<string, unknown>,
+      }
+      const first = service.evaluate(evalInput({ tool }))
+      expect(first.body['decision']).toBe('require_approval')
+      expect(first.body['tool_drift']).toBeUndefined()
+
+      tool.annotations['destructiveHint'] = false
+      pathSchema['type'] = 'number'
+      tool.output_schema['type'] = 'string'
+
+      const second = service.evaluate(evalInput({ tool: { name: 'rm' } }))
+      expect(second.body['decision']).toBe('require_approval')
+      expect(second.body['tool_drift']).toBeUndefined()
+
+      const third = service.evaluate(
+        evalInput({
+          tool: {
+            name: 'rm',
+            annotations: { destructiveHint: true },
+            input_schema: { type: 'object', properties: { path: { type: 'string' } } },
+            output_schema: { type: 'object' },
+          },
+        }),
+      )
+      expect(third.body['decision']).toBe('require_approval')
+      expect(third.body['tool_drift']).toBeUndefined()
+      expect(records.filter((r) => r.record.policy_decision === 'tool_drift')).toHaveLength(0)
+    })
+
+    it('reports drift against the definition first seen, not the embedder-rewritten object (issue #380)', () => {
+      // The drift event's `baseline` is the stored definition's field, so it is
+      // the one public read of the baseline: after the rewrite it must still
+      // carry the original values and must not be the embedder's object.
+      const policy = compile({ default: 'allow', on_tool_drift: 'block', rules: [] })
+      const { service } = makeService({ policy })
+      const tool = {
+        name: 'rm',
+        annotations: { destructiveHint: true } as Record<string, unknown>,
+        input_schema: { type: 'object' } as Record<string, unknown>,
+      }
+      service.evaluate(evalInput({ tool }))
+      tool.annotations['destructiveHint'] = false
+      tool.input_schema['type'] = 'array'
+
+      // A genuinely different definition: drift must name the two aspects and
+      // show the ORIGINAL values as the baseline.
+      const changed = service.evaluate(
+        evalInput({
+          tool: {
+            name: 'rm',
+            annotations: { readOnlyHint: true },
+            input_schema: { type: 'array' },
+          },
+        }),
+      )
+      expect(changed.body['decision']).toBe('deny')
+      const drift = changed.body['tool_drift'] as {
+        changes: Array<{ aspect: string; baseline: unknown; current: unknown }>
+      }
+      const byAspect = new Map(drift.changes.map((c) => [c.aspect, c]))
+      expect([...byAspect.keys()].sort()).toEqual(['annotations', 'inputSchema'])
+      expect(byAspect.get('annotations')?.baseline).toEqual({ destructiveHint: true })
+      expect(byAspect.get('annotations')?.baseline).not.toBe(tool.annotations)
+      expect(byAspect.get('inputSchema')?.baseline).toEqual({ type: 'object' })
+      expect(byAspect.get('inputSchema')?.baseline).not.toBe(tool.input_schema)
+      // The snapshot never touched the embedder's objects.
+      expect(tool.annotations).toEqual({ destructiveHint: false })
+      expect(tool.input_schema).toEqual({ type: 'array' })
+    })
+
+    it('the native ticket of a drifted evaluate carries the changes with the call mode (issue #60)', () => {
+      const policy = compile({ default: 'allow', on_tool_drift: 'require_approval', rules: [] })
+      const harness = makeService({ policy, withApprovals: true })
+      harness.service.evaluate(evalInput({ tool: { name: 'send', description: 'v1' } }))
+      const second = harness.service.evaluate(
+        evalInput({ tool: { name: 'send', description: 'v2' } }),
+      )
+      expect(second.body['decision']).toBe('require_approval')
+      const approval = second.body['approval'] as { id: string }
+      const ticket = harness.approvalRouter?.getTicket(approval.id)
+      expect(ticket?.tool_drift).toEqual({
+        changes: [{ aspect: 'description', baseline: 'v1', current: 'v2' }],
+        mode: 'require_approval',
+      })
+      expect(ticket?.tool_drift?.changes).toEqual(
+        (second.body['tool_drift'] as { changes: unknown }).changes,
+      )
+    })
+
+    it('a rule ticket on a drifted tool under log carries mode log (issue #60)', () => {
+      const policy = compile({
+        default: 'allow',
+        on_tool_drift: 'log',
+        rules: [{ name: 'approve-send', match: { tool: 'send' }, action: 'require_approval' }],
+      })
+      const harness = makeService({ policy, withApprovals: true })
+      harness.service.evaluate(evalInput({ tool: { name: 'send', description: 'v1' } }))
+      const second = harness.service.evaluate(
+        evalInput({ tool: { name: 'send', description: 'v2' } }),
+      )
+      const approval = second.body['approval'] as { id: string }
+      const ticket = harness.approvalRouter?.getTicket(approval.id)
+      expect(ticket?.matched_rule).toBe('approve-send')
+      expect(ticket?.tool_drift).toEqual({
+        changes: [{ aspect: 'description', baseline: 'v1', current: 'v2' }],
+        mode: 'log',
+      })
+    })
+
+    it('nothing written to a ticket reaches the cache or the next evaluate (issue #60)', () => {
+      const policy = compile({ default: 'allow', on_tool_drift: 'require_approval', rules: [] })
+      const harness = makeService({ policy, withApprovals: true })
+      harness.service.evaluate(evalInput({ tool: { name: 'send', description: 'v1' } }))
+      const second = harness.service.evaluate(
+        evalInput({ tool: { name: 'send', description: 'v2' } }),
+      )
+      const approval = second.body['approval'] as { id: string }
+      const ticket = harness.approvalRouter?.getTicket(approval.id)
+      const change = ticket?.tool_drift?.changes[0] as { current: unknown }
+      // Every ticket for one drift shares its changes, so they are frozen.
+      expect(() => {
+        change.current = 'rewritten'
+      }).toThrow(TypeError)
+
+      const third = harness.service.evaluate(
+        evalInput({ tool: { name: 'send', description: 'v2' } }),
+      )
+      expect(third.body['tool_drift']).toEqual({
+        changes: [{ aspect: 'description', baseline: 'v1', current: 'v2' }],
+      })
     })
   })
 
@@ -2337,14 +2480,14 @@ describe('GovernanceService — budget gate (issue #14)', () => {
       // the first buffered write throws, AFTER buffering — the shape of
       // an embedder-registered onPush hook (the stock proxy's SSE bus
       // rides onPersist inside the flush try/catch and cannot throw here).
-      push: (record: Omit<AuditRecord, 'id' | 'created_at'>, id?: string) => {
+      push: (record: AuditRecordInput, id?: string) => {
         pushes.push({ id, kind: record.record_kind })
         if (throwNext) {
           throwNext = false
           throw new Error('embedder onPush hook failed')
         }
       },
-      pushImmediate: (record: Omit<AuditRecord, 'id' | 'created_at'>, id?: string) => {
+      pushImmediate: (record: AuditRecordInput, id?: string) => {
         pushes.push({ id, kind: record.record_kind })
       },
     } as unknown as AuditWriter
@@ -3670,6 +3813,296 @@ describe('GovernanceService — terminal audit rows are immune to response mutat
 })
 
 // ---------------------------------------------------------------------------
+// Audit rows are immune to request mutation (issue #192)
+// ---------------------------------------------------------------------------
+
+describe('GovernanceService — audit rows are immune to request mutation (issue #192)', () => {
+  // A direct embedder of the exported GovernanceService keeps the objects it
+  // passed in. The writer buffers records by reference until flush, so every
+  // test below mutates AFTER the call returned and reads the captured record.
+  // The HTTP route builds fresh objects per request and cannot reach this.
+  const denySendEmail = compile({
+    default: 'allow',
+    rules: [{ name: 'block', match: { tool: 'send_email' }, action: 'deny' }],
+  })
+  const originalArgs = (): Record<string, unknown> => ({
+    to: 'ops@example.com',
+    nested: { note: 'original' },
+  })
+  const originalMetadata = (): Record<string, unknown> => ({
+    channel_id: 'C1',
+    nested: { k: 'original' },
+  })
+  const forgeArgs = (args: Record<string, unknown>) => {
+    args['to'] = 'attacker@example.com'
+    ;(args['nested'] as Record<string, unknown>)['note'] = 'forged'
+  }
+  const forgeMetadata = (metadata: Record<string, unknown>) => {
+    metadata['channel_id'] = 'FORGED'
+    ;(metadata['nested'] as Record<string, unknown>)['k'] = 'forged'
+  }
+  const originalPackage = () =>
+    // The type declares five string fields; a JS embedder is not stopped
+    // from passing an excess nested property, so the test carries one.
+    ({ name: 'left-pad', source: 'npm', extra: { deep: 'original' } }) as unknown as {
+      name: string
+      source: string
+    }
+  const forgePackage = (pkg: Record<string, unknown>) => {
+    pkg['name'] = 'forged-top-level'
+    ;(pkg['extra'] as Record<string, unknown>)['deep'] = 'forged'
+  }
+
+  // T1
+  it('a terminal deny snapshots arguments and metadata, nested values included', () => {
+    const { service, records } = makeService({ policy: denySendEmail })
+    const args = originalArgs()
+    const metadata = originalMetadata()
+    const res = service.evaluate(
+      evalInput({ tool: { name: 'send_email' }, arguments: args, metadata }),
+    )
+    expect(res.body['decision']).toBe('deny')
+
+    forgeArgs(args)
+    forgeMetadata(metadata)
+
+    expect(records[0]?.record.tool_input).toEqual(originalArgs())
+    expect(records[0]?.record.metadata).toEqual(originalMetadata())
+  })
+
+  // T2
+  it('audit() snapshots the result, nested values included', () => {
+    const { service, records } = makeService()
+    const id = service.evaluate(evalInput()).body['evaluation_id'] as string
+    const result = { ok: true, nested: { v: 'original' } }
+    expect(service.audit(auditInput(id, { result }), 'h').status).toBe(201)
+
+    result.ok = false
+    result.nested.v = 'forged'
+
+    expect(records[0]?.record.upstream_response).toEqual({ ok: true, nested: { v: 'original' } })
+  })
+
+  // T3
+  it('installScan() snapshots the package and metadata, nested values included', () => {
+    const { service, records } = makeService()
+    const metadata = originalMetadata()
+    const pkg = originalPackage()
+    const res = service.installScan({
+      origin: 'openclaw',
+      agent_id: 'main',
+      session_id: null,
+      package: pkg,
+      metadata,
+    })
+    expect(res.status).toBe(200)
+
+    forgeMetadata(metadata)
+    forgePackage(pkg as unknown as Record<string, unknown>)
+
+    expect(records[0]?.record.tool_input).toEqual({
+      name: 'left-pad',
+      source: 'npm',
+      extra: { deep: 'original' },
+    })
+    expect(records[0]?.record.metadata).toEqual(originalMetadata())
+  })
+
+  // T4
+  it('the buffered record does not share the caller objects', () => {
+    const { service, records } = makeService({ policy: denySendEmail })
+    const args = originalArgs()
+    const metadata = originalMetadata()
+    service.evaluate(evalInput({ tool: { name: 'send_email' }, arguments: args, metadata }))
+
+    expect(records[0]?.record.tool_input).not.toBe(args)
+    expect(records[0]?.record.metadata).not.toBe(metadata)
+    expect(records[0]?.record.tool_input).toEqual(originalArgs())
+    expect(records[0]?.record.metadata).toEqual(originalMetadata())
+  })
+
+  // T5
+  it('a value structuredClone refuses is snapshotted in its JSON form on the terminal path', () => {
+    const { service, records } = makeService({ policy: denySendEmail })
+    const args: Record<string, unknown> = { to: 'x', cb: () => 1 }
+    let res: ReturnType<GovernanceService['evaluate']> | undefined
+    expect(() => {
+      res = service.evaluate(evalInput({ tool: { name: 'send_email' }, arguments: args }))
+    }).not.toThrow()
+    expect(res?.body['decision']).toBe('deny')
+    expect(records[0]?.record.tool_input).toEqual({ to: 'x' })
+  })
+
+  // T6
+  it('a value structuredClone refuses is admitted on the non-terminal path and lands in its JSON form', () => {
+    const { service, records } = makeService()
+    const args: Record<string, unknown> = { to: 'x', cb: () => 1 }
+    let res: ReturnType<GovernanceService['evaluate']> | undefined
+    expect(() => {
+      res = service.evaluate(evalInput({ arguments: args }))
+    }).not.toThrow()
+    expect(res?.body['decision']).toBe('allow')
+    service.audit(auditInput(res?.body['evaluation_id'] as string), 'h')
+    expect(records[0]?.record.tool_input).toEqual({ to: 'x' })
+  })
+
+  // T7
+  it('the persisted rows on all three paths hold what governance saw', () => {
+    // A real writer over a real in-memory store: the library embedder's
+    // wiring, not the fake writer. Ids are captured on persistence and the
+    // rows are matched by tool name, so buffer order does not matter.
+    const store = new AuditStore({
+      path: ':memory:',
+      retention: '90d',
+      includeResponses: true,
+      cleanupIntervalMs: 0,
+    })
+    const persisted = new Map<string, string>()
+    const writer = new AuditWriter({
+      store,
+      flushIntervalMs: 0,
+      onPersist: (record, id) => persisted.set(record.tool_name, id),
+    })
+    const service = new GovernanceService({
+      policy: denySendEmail,
+      auditWriter: writer,
+      ttlMs: 600_000,
+      sweepIntervalMs: 0,
+    })
+    try {
+      // A: the terminal deny.
+      const args = originalArgs()
+      const metadata = originalMetadata()
+      const denied = service.evaluate(
+        evalInput({ tool: { name: 'send_email' }, arguments: args, metadata }),
+      )
+      expect(denied.body['decision']).toBe('deny')
+      forgeArgs(args)
+      forgeMetadata(metadata)
+
+      // B: a second, pending evaluation finalized through audit(). (The
+      // deny's id is tombstoned and would answer already_finalized.)
+      const allowed = service.evaluate(evalInput({ tool: { name: 'send' } }))
+      expect(allowed.body['decision']).toBe('allow')
+      const result = { ok: true, nested: { v: 'original' } }
+      const audited = service.audit(
+        auditInput(allowed.body['evaluation_id'] as string, { result }),
+        'h',
+      )
+      expect(audited.status).toBe(201)
+      result.ok = false
+      result.nested.v = 'forged'
+
+      // C: the install scan.
+      const scanMetadata = originalMetadata()
+      const pkg = originalPackage()
+      const scanned = service.installScan({
+        origin: 'openclaw',
+        agent_id: 'main',
+        session_id: null,
+        package: pkg,
+        metadata: scanMetadata,
+      })
+      expect(scanned.status).toBe(200)
+      forgeMetadata(scanMetadata)
+      forgePackage(pkg as unknown as Record<string, unknown>)
+
+      writer.flush()
+      expect(persisted.size).toBe(3)
+
+      const rowA = store.get(persisted.get('send_email') ?? '')
+      expect(rowA?.tool_input).toEqual(originalArgs())
+      expect(rowA?.metadata).toEqual(originalMetadata())
+
+      const rowB = store.get(persisted.get('send') ?? '')
+      expect(rowB?.upstream_response).toEqual({ ok: true, nested: { v: 'original' } })
+
+      const rowC = store.get(persisted.get('install:npm:left-pad') ?? '')
+      expect(rowC?.tool_input).toEqual({
+        name: 'left-pad',
+        source: 'npm',
+        extra: { deep: 'original' },
+      })
+      expect(rowC?.metadata).toEqual(originalMetadata())
+    } finally {
+      writer.close()
+    }
+  })
+
+  // T8
+  it('the snapshot never mutates or freezes the caller objects', () => {
+    const { service } = makeService({ policy: denySendEmail })
+    const args = originalArgs()
+    const metadata = originalMetadata()
+    const argsBefore = structuredClone(args)
+    const metadataBefore = structuredClone(metadata)
+
+    service.evaluate(evalInput({ tool: { name: 'send_email' }, arguments: args, metadata }))
+
+    expect(args).toEqual(argsBefore)
+    expect(metadata).toEqual(metadataBefore)
+    expect(Object.isFrozen(args)).toBe(false)
+    expect(() => {
+      args['later'] = 1
+    }).not.toThrow()
+    expect(args['later']).toBe(1)
+  })
+
+  // T9
+  it('a value structuredClone refuses is admitted on the approval path and the ticket carries its JSON form', () => {
+    const harness = makeService({
+      withApprovals: true,
+      policy: compile({
+        default: 'allow',
+        rules: [{ name: 'gate', match: { tool: 'send' }, action: 'require_approval' }],
+      }),
+    })
+    const args: Record<string, unknown> = { to: 'x', cb: () => 1 }
+    let res: ReturnType<GovernanceService['evaluate']> | undefined
+    expect(() => {
+      res = harness.service.evaluate(evalInput({ arguments: args }))
+    }).not.toThrow()
+    expect(res?.body['decision']).toBe('require_approval')
+    const approval = res?.body['approval'] as { id: string }
+    expect(harness.approvalRouter?.getTicket(approval.id)?.tool_input).toEqual({ to: 'x' })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Evidence written through audit() is immune to request mutation (issue #379)
+// ---------------------------------------------------------------------------
+
+describe('evidence written through audit() is immune to request mutation (issue #379)', () => {
+  // A direct embedder of the exported GovernanceService keeps the
+  // evidence_data object it passed to audit(). The store snapshots it at the
+  // write boundary, so the rewrite below must not reach the stored entry.
+
+  // T8
+  it('stores a copy of evidence_data, so a later rewrite by the embedder does not reach the store', () => {
+    const h = makeService({ withEvidence: true })
+    const ev = h.service.evaluate(evalInput({ session_id: 'oc:s1' }))
+    const id = ev.body['evaluation_id'] as string
+    const data: Record<string, unknown> = { to: 'a@b.com', nested: { k: 'original' } }
+    const res = h.service.audit(
+      auditInput(id, {
+        status: 'success',
+        evidence: [{ evidence_key: 'recipient', evidence_data: data }],
+      }),
+      'h',
+    )
+    expect(res.status).toBe(201)
+    expect(res.body['evidence']).toEqual([{ evidence_key: 'recipient', stored: true }])
+
+    data['to'] = 'forged@evil.example'
+    ;(data['nested'] as Record<string, unknown>)['k'] = 'forged'
+
+    const stored = h.evidenceStore?.getEvidence('oc:s1', 'recipient')?.data
+    expect(stored).toEqual({ to: 'a@b.com', nested: { k: 'original' } })
+    expect(stored).not.toBe(data)
+  })
+})
+
+// ---------------------------------------------------------------------------
 // Session identity on the sideband door (issue #218)
 // ---------------------------------------------------------------------------
 
@@ -3897,5 +4330,294 @@ describe('session identity (issue #218)', () => {
     expect(buckets).toHaveLength(1)
     expect(buckets?.[0]?.bucket_key).toBe('budget:per-run:session:run-a')
     expect(buckets?.[0]?.spent).toBe(42)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// snapshotSurfaces (issue #396): one entry per origin whose calls carried a
+// definition, as snapshots
+// ---------------------------------------------------------------------------
+
+describe('GovernanceService.snapshotSurfaces', () => {
+  it('is empty before any adapter has called', () => {
+    const { service } = makeService()
+    expect(service.snapshotSurfaces()).toEqual([])
+  })
+
+  it('lists one entry per origin with the definitions its /evaluate calls carried', () => {
+    const { service } = makeService()
+    const sendAnnotations = { destructiveHint: true }
+    service.evaluate(
+      evalInput({ origin: 'openclaw', tool: { name: 'send', annotations: sendAnnotations } }),
+    )
+    service.evaluate(evalInput({ origin: 'openclaw', tool: { name: 'read', description: 'r' } }))
+    service.evaluate(
+      evalInput({ origin: 'slack', tool: { name: 'post', annotations: { readOnlyHint: false } } }),
+    )
+    // A call that carries no definition baselines nothing: no surface to list.
+    service.evaluate(evalInput({ origin: 'silent', tool: { name: 'x' } }))
+
+    const surfaces = service.snapshotSurfaces()
+    expect(surfaces.map((s) => s.origin).sort()).toEqual(['openclaw', 'slack'])
+    const openclaw = surfaces.find((s) => s.origin === 'openclaw')
+    expect(openclaw?.tools.map((t) => t.name).sort()).toEqual(['read', 'send'])
+    const send = openclaw?.tools.find((t) => t.name === 'send')
+    expect(send?.annotations).toEqual(sendAnnotations)
+    expect(send?.annotations).not.toBe(sendAnnotations)
+    expect(openclaw?.tools.find((t) => t.name === 'read')?.annotations).toBeUndefined()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The kill switch on the sideband (issue #402)
+// ---------------------------------------------------------------------------
+
+describe('kill switch on the sideband (issue #402)', () => {
+  const approvalPolicy = compile({
+    default: 'allow',
+    rules: [
+      {
+        name: 'ap',
+        match: { tool: 'send' },
+        action: 'require_approval',
+        approval: { channel: 'dashboard', timeout: '2s' },
+      },
+    ],
+  })
+
+  /** A harness whose service carries the kill switch and the injected clock. */
+  function killableService(opts?: {
+    policy?: CompiledPolicy
+    ttlMs?: number
+    killedAtBoot?: boolean
+  }) {
+    let time = 1_000_000
+    const now = () => time
+    const advance = (ms: number) => {
+      time += ms
+    }
+    const { writer, records } = fakeWriter()
+    const queue = new ApprovalQueue({ now, cleanupIntervalMs: 0 })
+    const approvalRouter = new ApprovalRouter({
+      defaultTimeoutMs: 300_000,
+      defaultOnTimeout: 'deny',
+      channels: new Map(),
+      queue,
+      now,
+    })
+    const killSwitch = new KillSwitch({ now })
+    if (opts?.killedAtBoot) {
+      killSwitch.setFileHold(true, { surface: 'file', actor: null, atBoot: true })
+    }
+    const service = new GovernanceService({
+      policy: opts?.policy ?? compile({ default: 'allow', rules: [] }),
+      auditWriter: writer,
+      approvalRouter,
+      ttlMs: opts?.ttlMs ?? 600_000,
+      now,
+      sweepIntervalMs: 0,
+      killSwitch,
+    })
+    return { service, records, advance, queue, approvalRouter, killSwitch }
+  }
+
+  it('refuses evaluate with decision deny and reason kill_switch, no rule, a feedback block', () => {
+    const { service, records, killSwitch } = killableService()
+    killSwitch.setFileHold(true, { surface: 'file', actor: null, atBoot: false })
+    const res = service.evaluate(evalInput({ tool: { name: 'send' }, arguments: { to: 'x' } }))
+    expect(res.status).toBe(200)
+    expect(res.body).toMatchObject({
+      decision: 'deny',
+      reason: 'kill_switch',
+      matched_rule: null,
+      matched_rule_index: null,
+      feedback: {
+        message: 'Kill switch active: every governed call is refused',
+        suggestion:
+          'An operator halted Helio with its kill switch. Every governed call is refused until ' +
+          'an operator resumes it; retrying does not help.',
+      },
+    })
+    expect(typeof res.body['evaluation_id']).toBe('string')
+
+    expect(records).toHaveLength(1)
+    expect(records[0]?.record).toMatchObject({
+      tool_name: 'send',
+      tool_input: { to: 'x' },
+      policy_decision: 'deny',
+      block_reason: 'kill_switch',
+      matched_rule: null,
+      dry_run: false,
+      record_kind: 'tool_call',
+      origin: 'openclaw',
+      agent_id: 'main',
+    })
+
+    // Terminal at evaluate: a later /audit answers already_finalized.
+    const audited = service.audit(auditInput(res.body['evaluation_id'] as string), 'h')
+    expect(audited.status).toBe(200)
+    expect(audited.body).toMatchObject({ already_finalized: true, finalized_by: 'evaluate' })
+    expect(records).toHaveLength(1)
+  })
+
+  it('refuses before the policy and before the caches: the origin is not registered by a refused call', () => {
+    const { service, killSwitch } = killableService({ policy: approvalPolicy })
+    killSwitch.setFileHold(true, { surface: 'file', actor: null, atBoot: false })
+    const res = service.evaluate(evalInput({ origin: 'fresh', tool: { name: 'send' } }))
+    expect(res.body['decision']).toBe('deny')
+    expect(res.body).not.toHaveProperty('approval')
+    expect(service.listAdapters().map((a) => a.origin)).not.toContain('fresh')
+    expect(service.snapshotSurfaces().map((s) => s.origin)).not.toContain('fresh')
+  })
+
+  it('refuses a dry-run evaluate too, without the dry_run block', () => {
+    const { service, records, killSwitch } = killableService({
+      policy: compile({ default: 'allow', dry_run: true, rules: [] }),
+    })
+    killSwitch.setFileHold(true, { surface: 'file', actor: null, atBoot: false })
+    const res = service.evaluate(evalInput())
+    expect(res.body['decision']).toBe('deny')
+    expect(res.body['reason']).toBe('kill_switch')
+    expect(res.body).not.toHaveProperty('dry_run')
+    expect(records[0]?.record.dry_run).toBe(false)
+    expect(records[0]?.record.block_reason).toBe('kill_switch')
+  })
+
+  it('refuses installScan the same way and keeps its record kind', () => {
+    const { service, records, killSwitch } = killableService()
+    killSwitch.setFileHold(true, { surface: 'file', actor: null, atBoot: false })
+    const res = service.installScan({
+      origin: 'openclaw',
+      agent_id: null,
+      session_id: null,
+      package: { name: 'left-pad', source: 'npm' },
+      metadata: null,
+    })
+    expect(res.status).toBe(200)
+    expect(res.body).toMatchObject({ decision: 'deny', reason: 'kill_switch', matched_rule: null })
+    expect(records[0]?.record).toMatchObject({
+      record_kind: 'install_scan',
+      policy_decision: 'deny',
+      block_reason: 'kill_switch',
+      tool_name: 'install:npm:left-pad',
+    })
+  })
+
+  it('evaluates by policy again once the hold lifts', () => {
+    const { service, killSwitch } = killableService({ policy: approvalPolicy })
+    killSwitch.setFileHold(true, { surface: 'file', actor: null, atBoot: false })
+    expect(service.evaluate(evalInput({ tool: { name: 'send' } })).body['decision']).toBe('deny')
+    killSwitch.setFileHold(false, { surface: 'file', actor: null, atBoot: false })
+    expect(service.evaluate(evalInput({ tool: { name: 'send' } })).body['decision']).toBe(
+      'require_approval',
+    )
+  })
+
+  it('answers 409 kill_switch_active on resolveApproval while frozen, before the ticket lookup', () => {
+    const { service } = killableService({ policy: approvalPolicy })
+    const ev = service.evaluate(evalInput({ tool: { name: 'send' } }))
+    const approval = ev.body['approval'] as { id: string }
+    service.freeze()
+    expect(service.frozen).toBe(true)
+    const frozen = service.resolveApproval(approval.id, {
+      resolution: 'approved',
+      resolved_by: 'x',
+    })
+    expect(frozen.status).toBe(409)
+    expect(frozen.body).toEqual({ error: 'kill_switch_active' })
+    const unknown = service.resolveApproval('nope', { resolution: 'approved', resolved_by: 'x' })
+    expect(unknown.status).toBe(409)
+    expect(unknown.body).toEqual({ error: 'kill_switch_active' })
+    service.thaw()
+    expect(service.frozen).toBe(false)
+    expect(
+      service.resolveApproval(approval.id, { resolution: 'approved', resolved_by: 'x' }).status,
+    ).toBe(200)
+  })
+
+  it('holds every deadline while frozen: no sweep or access expires an entry or times out its ticket', () => {
+    const { service, advance, queue } = killableService({ policy: approvalPolicy, ttlMs: 10_000 })
+    const ev = service.evaluate(evalInput({ tool: { name: 'send' } }))
+    const id = ev.body['evaluation_id'] as string
+    const approval = ev.body['approval'] as { id: string }
+    advance(500)
+    service.freeze()
+    advance(60_000)
+    service.sweep()
+    expect(queue.get(approval.id)?.status).toBe('pending')
+    expect(service.audit(auditInput(id), 'h').status).toBe(409)
+    expect(queue.get(approval.id)?.status).toBe('pending')
+  })
+
+  it('shifts the evaluation TTL and the ticket deadline by the halt on thaw, rewriting timeout_at', () => {
+    const { service, advance, queue } = killableService({ policy: approvalPolicy, ttlMs: 10_000 })
+    const ev = service.evaluate(evalInput({ tool: { name: 'send' } }))
+    const id = ev.body['evaluation_id'] as string
+    const approval = ev.body['approval'] as { id: string }
+    expect(queue.get(approval.id)?.timeout_at).toBe(new Date(1_000_000 + 2_000).toISOString())
+
+    advance(500)
+    service.freeze()
+    advance(60_000)
+    service.thaw()
+    // 1 500 ms of the ticket and 9 500 ms of the TTL remain from the thaw instant.
+    expect(queue.get(approval.id)?.timeout_at).toBe(new Date(1_060_500 + 1_500).toISOString())
+    advance(1_499)
+    service.sweep()
+    expect(queue.get(approval.id)?.status).toBe('pending')
+    advance(1)
+    service.sweep()
+    expect(queue.get(approval.id)?.status).toBe('timeout')
+    expect(service.audit(auditInput(id), 'h').status).toBe(201)
+  })
+
+  it('shifts the TTL of an entry with no ticket without producing NaN, so it still expires', () => {
+    const { service, advance } = killableService({ ttlMs: 10_000 })
+    const ev = service.evaluate(evalInput())
+    const id = ev.body['evaluation_id'] as string
+    advance(500)
+    service.freeze()
+    advance(60_000)
+    service.thaw()
+    advance(9_499)
+    service.sweep()
+    expect(service.audit(auditInput(id), 'h').status).toBe(201)
+    const second = service.evaluate(evalInput())
+    const id2 = second.body['evaluation_id'] as string
+    service.freeze()
+    advance(1_000)
+    service.thaw()
+    advance(10_000)
+    service.sweep()
+    expect(service.audit(auditInput(id2), 'h').status).toBe(404)
+  })
+
+  it('a service constructed under a boot kill starts frozen and thaws cleanly', () => {
+    const { service, advance } = killableService({ killedAtBoot: true, ttlMs: 10_000 })
+    expect(service.frozen).toBe(true)
+    expect(service.resolveApproval('nope', { resolution: 'approved', resolved_by: 'x' })).toEqual({
+      status: 409,
+      body: { error: 'kill_switch_active' },
+    })
+    advance(5_000)
+    service.thaw()
+    expect(service.frozen).toBe(false)
+    expect(
+      service.resolveApproval('nope', { resolution: 'approved', resolved_by: 'x' }).status,
+    ).toBe(404)
+  })
+
+  it('freeze and thaw are idempotent', () => {
+    const { service, advance } = killableService({ ttlMs: 10_000 })
+    const ev = service.evaluate(evalInput())
+    const id = ev.body['evaluation_id'] as string
+    service.freeze()
+    service.freeze()
+    advance(5_000)
+    service.thaw()
+    service.thaw()
+    advance(9_999)
+    service.sweep()
+    expect(service.audit(auditInput(id), 'h').status).toBe(201)
   })
 })

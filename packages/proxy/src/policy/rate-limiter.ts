@@ -10,11 +10,19 @@
 // ---------------------------------------------------------------------------
 
 import { parseRuleIndex } from './bucket-key.js'
+import { KeyCapacity } from '../util/key-capacity.js'
 
 /** Options for constructing a RateLimiter. */
 export interface RateLimiterOptions {
   /** Clock function for testable time. Defaults to `Date.now`. */
   readonly now?: () => number
+  /**
+   * Most keys tracked at once. Past it a call that needs a new key is refused
+   * and nothing is evicted. Default: 10,000 per 512 MiB of heap.
+   */
+  readonly maxKeys?: number
+  /** Operator log for refusals at that bound. Defaults to stderr. */
+  readonly log?: (line: string) => void
   /** Interval (ms) between cleanup sweeps. 0 disables cleanup. Default: 60000. */
   readonly cleanupIntervalMs?: number
   /** Optional callback when utilization exceeds the warning threshold. */
@@ -45,6 +53,8 @@ export interface RateLimitResult {
   readonly windowMs: number
   /** Timestamp (ms) when the oldest entry in the window expires. 0 if no entries. */
   readonly resetAtMs: number
+  /** Set when the call was refused because no further key can be tracked. */
+  readonly reason?: 'capacity'
 }
 
 /**
@@ -75,6 +85,7 @@ export class RateLimiter {
   private readonly now: () => number
   private readonly onWarning: ((state: RateLimitKeyState) => void) | undefined
   private readonly warningThreshold: number
+  private readonly capacity: KeyCapacity
   private timer: ReturnType<typeof setInterval> | null = null
   private closed = false
 
@@ -82,6 +93,16 @@ export class RateLimiter {
     this.now = options.now ?? Date.now
     this.onWarning = options.onWarning
     this.warningThreshold = options.warningThreshold ?? 0.8
+    this.capacity = new KeyCapacity({
+      label: 'rate limits',
+      ...(options.maxKeys !== undefined && { maxKeys: options.maxKeys }),
+      ...(options.log && { log: options.log }),
+      now: this.now,
+      size: () => this.buckets.size,
+      sweep: () => {
+        this.cleanup()
+      },
+    })
 
     const intervalMs = options.cleanupIntervalMs ?? 60_000
     if (intervalMs > 0) {
@@ -102,6 +123,7 @@ export class RateLimiter {
    * Evicts expired timestamps, then checks the count:
    * - Under limit: records the timestamp and returns `allowed: true`
    * - At/over limit: does NOT record (blocked calls don't consume a slot)
+   * - A new key while the table is full: refused with `reason: 'capacity'`
    */
   check(params: RateLimitCheckParams): RateLimitResult {
     const { key, maxCalls, windowMs } = params
@@ -110,6 +132,7 @@ export class RateLimiter {
 
     let bucket = this.buckets.get(key)
     if (!bucket) {
+      if (this.capacity.isFull()) return atCapacity(params, now)
       bucket = { timestamps: [], maxCalls, windowMs }
       this.buckets.set(key, bucket)
     }
@@ -162,6 +185,8 @@ export class RateLimiter {
    * so refusing to record at the limit (as check() does) would let real calls
    * escape accounting and under-count subsequent peeks. (issue #12, D3.)
    *
+   * A new key is tracked even when the table is full, for the same reason.
+   *
    * Warnings fire only while the post-append count stays within the limit —
    * exact parity with check(), which never warns on its over-limit path — so a
    * burst of over-limit audits cannot flood the dashboard's limit_warning feed.
@@ -213,6 +238,7 @@ export class RateLimiter {
 
     const bucket = this.buckets.get(key)
     if (!bucket) {
+      if (this.capacity.isFull()) return atCapacity(params, now)
       // No bucket exists — would be allowed (first call)
       return {
         allowed: true,
@@ -378,5 +404,17 @@ export class RateLimiter {
       this.timer = null
     }
     this.buckets.clear()
+  }
+}
+
+function atCapacity(params: RateLimitCheckParams, now: number): RateLimitResult {
+  const { maxCalls: limit, windowMs } = params
+  return {
+    allowed: false,
+    current: 0,
+    limit,
+    windowMs,
+    resetAtMs: now + windowMs,
+    reason: 'capacity',
   }
 }

@@ -62,6 +62,7 @@ describe('inbound header/body agreement through production wiring (issue #226)',
         url: `http://127.0.0.1:${String(upstream.port)}/mcp`,
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
       },
       environment: 'integration',
     })
@@ -83,7 +84,7 @@ describe('inbound header/body agreement through production wiring (issue #226)',
     )
     // The cli.ts recorder composition, verbatim: callback → builder →
     // pushImmediate.
-    proxy = startOnDynamicPort(
+    proxy = await startOnDynamicPort(
       createApp(config, governedForwarder, {
         onHeaderMismatch: (rejection) => {
           auditWriter.pushImmediate(buildHeaderMismatchAuditRecord(rejection, config.environment))
@@ -144,14 +145,14 @@ describe('inbound header/body agreement through production wiring (issue #226)',
     expect(record?.session_id).toBe('reject-run-a')
     expect(record?.session_source).toBe('header')
     expect(record?.environment).toBe('integration')
-    expect(record?.tool_input['body_method']).toBe('tools/call')
-    expect(record?.tool_input['mismatch_reason']).toContain('mismatched mcp-name')
-    expect(record?.tool_input['headers']).toEqual({
+    expect(record?.tool_input?.['body_method']).toBe('tools/call')
+    expect(record?.tool_input?.['mismatch_reason']).toContain('mismatched mcp-name')
+    expect(record?.tool_input?.['headers']).toEqual({
       'mcp-method': 'tools/call',
       'mcp-name': 'list_orders',
       'mcp-protocol-version': MODERN,
     })
-    expect(record?.tool_input['raw_params']).toEqual({
+    expect(record?.tool_input?.['raw_params']).toEqual({
       name: 'transfer_funds',
       arguments: { amount: 5 },
       _meta: { [MIRROR_KEY]: MODERN },
@@ -219,8 +220,8 @@ describe('inbound header/body agreement through production wiring (issue #226)',
       tool_name: '<header_mismatch>',
     }).records
     expect(records).toHaveLength(1)
-    expect(records[0]?.tool_input['body_method']).toBe('tools/list')
-    expect(records[0]?.tool_input['mismatch_reason']).toContain('missing mcp-method')
+    expect(records[0]?.tool_input?.['body_method']).toBe('tools/list')
+    expect(records[0]?.tool_input?.['mismatch_reason']).toContain('missing mcp-method')
   })
 
   it('(d) rejects a lying mcp-name with no version claim at all (tier 2)', async () => {
@@ -249,7 +250,7 @@ describe('inbound header/body agreement through production wiring (issue #226)',
     expect(records).toHaveLength(1)
     // No version claim on the wire: the record's protocol_version is null.
     expect(records[0]?.protocol_version).toBeNull()
-    expect(records[0]?.tool_input['headers']).toEqual({ 'mcp-name': 'other_tool' })
+    expect(records[0]?.tool_input?.['headers']).toEqual({ 'mcp-name': 'other_tool' })
   })
 
   it('(e) passes a legacy client with no markers end-to-end unchanged', async () => {
@@ -487,6 +488,7 @@ describe('chained proxies keep the era cache stable (issue #226, R1 F1 regressio
         url: `http://127.0.0.1:${String(fixture.port)}/mcp`,
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
       },
     })
     const builtB = await createForwarderFromConfig(configB)
@@ -496,13 +498,14 @@ describe('chained proxies keep the era cache stable (issue #226, R1 F1 regressio
       compilePolicies({ default: 'allow', dry_run: false, rules: [] }).policy,
       {},
     )
-    proxyB = startOnDynamicPort(createApp(configB, governedB))
+    proxyB = await startOnDynamicPort(createApp(configB, governedB))
 
     const configA = makeConfig({
       upstream: {
         url: `http://127.0.0.1:${String(proxyB.port)}/mcp`,
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
       },
     })
     const builtA = await createForwarderFromConfig(configA)
@@ -512,7 +515,7 @@ describe('chained proxies keep the era cache stable (issue #226, R1 F1 regressio
       compilePolicies({ default: 'allow', dry_run: false, rules: [] }).policy,
       {},
     )
-    proxyA = startOnDynamicPort(createApp(configA, governedA))
+    proxyA = await startOnDynamicPort(createApp(configA, governedA))
     proxyAUrl = `http://127.0.0.1:${String(proxyA.port)}/mcp`
   })
 

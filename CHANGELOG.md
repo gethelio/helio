@@ -19,6 +19,1011 @@ Maintainer notes:
 
 ## [Unreleased]
 
+### Fixed
+
+- **A fractional or `NaN` limit no longer makes `AuditStore` throw** (#136).
+  `list()`, `listForExport()` and `iterateForExport()` failed with SQLite's
+  `datatype mismatch`. A fraction is now rounded down, and `NaN` counts as the
+  smallest limit. Only code that calls the store directly was affected. Thanks to
+  @ulrichheringer.
+
+## [0.18.2] - 2026-12-28
+
+### Fixed
+
+- **An `sse` upstream keeps working after `connect_timeout`** (#555). In every
+  release so far, the event stream was cut `upstream.connect_timeout` after start
+  (10 seconds by default), and every later call failed with
+  `SSE forwarder not connected` until the proxy was restarted. The timeout now ends
+  with the upstream's `endpoint` event. The `'24d'` workaround is no longer needed.
+- **A quiet `sse` upstream stays connected** (#555). Node ends a stream that
+  receives nothing for 300 seconds, which cut off an upstream that sends no
+  keepalives of its own. Helio now sends an `sse` upstream an MCP `ping` every 60
+  seconds. The upstream's logs show it; the audit trail does not, and it uses no
+  limit or budget.
+- **A stream that ends during a call no longer stops the proxy.** When an `sse`
+  upstream closed its event stream before it had answered the message POST of a
+  call, the proxy exited with
+  `Unhandled promise rejection: Error: SSE stream ended`, and the call had no audit
+  row. Now only the calls in flight fail. Helio still does not open the stream
+  again: an `sse` upstream that closes it needs a proxy restart.
+- **A very long approval timeout no longer ends at once** (#558). A duration over
+  about 24.8 days does not fit a Node timer, which then fires after 1 ms. With
+  `approval.timeout: '30d'` and `default_on_timeout: allow`, a tool that needed
+  approval ran without one; with `deny`, every approval was refused as timed out.
+  The same overflow made every call time out (`upstream.request_timeout`), and made
+  Helio send `tools/list` or dashboard heartbeats without a pause
+  (`policies.tool_revalidation.interval`, `dashboard.sse_heartbeat_interval`).
+  Such values are now refused, see below.
+- **A malformed duration is reported by name** (#543). In
+  `policies.tool_revalidation.interval`, and in the approval durations when the
+  dashboard is disabled, it ended validation with a bare `Invalid duration string`.
+  The message now names the setting and the format.
+
+### Changed
+
+- **Durations over `596h` are refused where they set a timer** (#558). Helio does
+  not start, and a hot reload keeps the running policy, when one of these is
+  longer: `upstream.connect_timeout`, `upstream.request_timeout`,
+  `approval.timeout` (also on a rule or a budget),
+  `policies.tool_revalidation.interval` and `dashboard.sse_heartbeat_interval`.
+  **Check these before you upgrade:** except for `connect_timeout` on an `sse`
+  upstream, such a config started before, but the setting did not do what it said.
+  Retention, limit and budget windows are not affected.
+
+## [0.18.1] - 2026-12-27
+
+### Security
+
+- **Clients that share a `stdio` or `sse` upstream get their own answers**
+  (GHSA-5pqj-5hrx-2hgh). In every release up to 0.18.0 the answers of such an
+  upstream were matched to calls by the JSON-RPC `id` that the client chose. When
+  two clients used the same id at the same time, one could get the answer to the
+  other's call, and the audit trail recorded it that way. A client could do this
+  on purpose. `streamable-http` upstreams are not affected.
+  - Every call now goes upstream under a number of Helio's own that is not used
+    again, and the answer gets the client's id back. The numbers start at a random
+    value. The logs of a `stdio` or `sse` server show them in place of the ids that
+    clients sent.
+  - A late answer to a call that timed out is dropped. Before, a new call with the
+    same id could get it.
+  - A client that disconnects, or a message the upstream refuses, ends only its own
+    call.
+  - A `notifications/cancelled` is passed on only when it names exactly one waiting
+    call of the same session, also when it is sent with an `id`. Clients without a session identity count as one
+    session, and a session id is not a credential. See
+    [SECURITY.md](SECURITY.md#clients-that-share-an-upstream).
+
+### Changed
+
+- On `stdio` and `sse` upstreams, a cancellation that arrives after Helio's own
+  `request_timeout` no longer reaches the server, because the call is no longer
+  waiting. With `session.identity: meta`, neither does one without the
+  `clientInfo` of its call.
+- On `stdio` and `sse` upstreams, a message with a `method` member is a request or
+  notification of the server's own and is never taken for the answer to a call. If
+  a server puts a `method` on its real answers, those calls now time out.
+
+## [0.18.0] - 2026-12-26
+
+### Security
+
+- **Upstream answers and the state that calls leave behind are limited**
+  (GHSA-2mfw-9vrc-9gwq). In every release up to 0.17.0 a large or compressed
+  answer, clients that do not read, many session ids, or a long list of tools
+  could exhaust the proxy's memory and end the process, which stops governance
+  on every port. A long enough list of tools ended it again at every restart.
+  The session ids needed no credentials.
+  - An answer over the new `upstream.max_response` is discarded (default `8mb`,
+    from `64kb` to `64mb`, per upstream, needs a restart). The agent is told that
+    the call was made: `failure_class: upstream_response_too_large`,
+    `forwarded: true`, `retry_allowed: false`. The call keeps its audit record,
+    and what it charged stays charged.
+  - The answer bytes held at once are bounded. An answer that does not fit waits.
+    A client that stops reading is disconnected, but only while others wait.
+  - Rate limits, spend limits and budgets each track 10,000 keys for every 512 MiB
+    of heap. Past that a call that needs a new key is refused and says why. No
+    tracked key is dropped, so no spent limit is given back.
+  - Session state is limited to 8 MiB in all and 2 MiB per session. A full session
+    gets `507` from `POST /evidence` and `POST /context`; when all are full the one
+    unused for longest is dropped, and rules that need what it held deny.
+  - Tool baselines are limited to 10,000 tools and 4 MiB of definitions per
+    upstream. Past that, calls to a tool without a baseline are handled as drift.
+  - On the adapter API, pending evaluations hold 8 MiB (was 64 MiB), tool
+    definitions 4 MiB over all origins, distinct senders follow the heap (was
+    50,000), and the latest 50,000 finished evaluations are remembered.
+- **An answer nested too deeply to relay leaves an audit record.** The tool had
+  run, the client got a bare `500`, and the trail had nothing.
+
+### Changed
+
+- **Helio needs a heap of 640 MiB or more** at the default limits (was 512 MiB),
+  and a container of at least 2 GiB (was 1.5 GiB). It warns at startup when the
+  heap is too small, and starts either way. In a small container, set
+  `NODE_OPTIONS=--max-old-space-size=640`.
+- The audit trail stores a response over 256 KiB without its large fields and
+  marks the record in `evidence_chain.upstream_response_truncated`. The client
+  still gets the answer whole.
+- A drift record stores a changed value over 4 KiB as its size and digest.
+
+### Fixed
+
+- The heap warning at startup no longer reads too small a heap in a container with
+  2 GiB of memory or less, where it asked for a size that was already set.
+
+## [0.17.0] - 2026-12-25
+
+### Security
+
+- **Request bodies are limited in size, and in how many are handled at once**
+  (GHSA-jmw6-fhp3-5m83). In every release up to 0.16.1 a request could exhaust
+  the proxy's memory and end the process, which stops governance on every port.
+  No credentials were needed, and a web page the operator visits could send one
+  to the dashboard login.
+  - `/mcp` and `/sse` refuse a body over the new `listen.max_body` with `413`
+    (default `4mb`, from `64kb` to `64mb`, needs a restart). `/slack/actions`
+    takes 1 MiB and every dashboard route 64 KiB.
+  - The main port also bounds the body bytes it works on at once and answers
+    `503` with `Retry-After: 1` past that. Calls held on an approval count.
+  - A client has 30 seconds to send a whole request, on every port.
+  - A `tools/call` whose tool name is longer than 1,024 characters is refused
+    and recorded as `tool_name_too_long`.
+  - The audit trail stores arguments over 64 KiB without their large fields and
+    marks the record in `evidence_chain.tool_input_truncated`. Policy, approvers
+    and the upstream still see the whole call.
+  - The feed and the audit list bound the bodies they send, so a database that
+    already holds very large records can be read. The dashboard export is
+    streamed and still returns every record whole, so read a record of tens of
+    MiB with `helio export`, outside the proxy's process.
+
+### Changed
+
+- **Helio needs a heap of 512 MiB or more** at the default `listen.max_body`.
+  It warns at startup when the heap is too small for the setting. In a small
+  container, set the heap with `NODE_OPTIONS=--max-old-space-size=512`.
+- **A list row can come without its bodies.** On `GET /api/feed`,
+  `GET /api/audit` and `GET /api/audit/:id`, a record too large to send has no
+  `tool_input`, `evidence_chain` or `upstream_response`, and carries
+  `body_omitted_bytes`.
+- **`helio policy simulate` has a seventh fidelity dimension,**
+  `call arguments`, for calls whose stored arguments were truncated and whose
+  candidate policy reads them. They count as unverified.
+- **Resolved approval tickets keep at most 1 MiB of arguments** between them, so
+  one can leave the approvals list before its hour is up.
+
+## [0.16.1] - 2026-12-24
+
+### Changed
+
+- **Two config errors say more than `Invalid input`.** An entry under
+  `session.identity` with a missing or unknown `source` now lists the accepted
+  values
+  (`Invalid discriminator value. Expected 'header' | 'meta' | 'legacy_header'`),
+  and an unknown key inside a `match.metadata` condition is named. Which
+  configs are accepted is unchanged.
+
+### Fixed
+
+- **An output path that cannot be written is refused in one line.**
+  `helio init -o` and `helio report activation --out` pointed at a path that
+  cannot be written (a missing directory, a directory in the file's place, a
+  read-only directory) now print one line naming the path and the error code,
+  the line `helio init --demo` already prints, for example
+  `Error: cannot write missing/helio.yaml (ENOENT).`
+  and exit 1, where they printed an unhandled-rejection stack before. Neither
+  command creates the directory. `helio report activation` refuses a missing
+  directory, or a file where the directory should be, before it opens the
+  audit database; `helio init` prints no dashboard secret when its write is
+  refused.
+
+### Security
+
+- **`hono` `4.13.7` → `4.13.28`, `@hono/node-server` `2.0.12` → `2.1.13`**, the
+  first versions no published advisory affects. The advisories that reach Helio:
+  - GHSA-mw99-gmf7-9h45 (high): a `HEAD` request to a streaming route left the
+    stream open. `HEAD` on `/sse` and `/api/events` no longer holds a slot.
+  - GHSA-39q9-qp46-w8xg: the request size limit did not bound the memory a
+    chunked body could take.
+  - GHSA-jpvv-r467-5p4w, GHSA-2qhq-466j-6xf6 and GHSA-9p9w-j23h-x3px: a request
+    could pass a path rule in a reverse proxy and reach another path behind it.
+
+  The proxy, dashboard and sideband ports now answer `400` when the path holds
+  a backslash or an encoded dot segment (`%2e%2e`), or when the `Host` header
+  would change the path. A backslash in the query string is still accepted. A `POST` to a
+  dashboard asset gets a `404` instead of the file.
+
+- **`zod` `4.3.6` → `4.6.6`** (GHSA-mrhx-c7xc-m3w5: validating an oversized
+  collection could exhaust memory). zod validates `helio.yaml` and the request
+  bodies of the sideband and dashboard APIs. zod 4.5 began running further
+  checks after an unknown key, so the config schema now holds its cross-field
+  checks back until the keys are clean: a typo is still reported once, as the
+  typo.
+- **`axios` lifted to `1.22.0`, `follow-redirects` to `1.16.2`** (eight high
+  advisories in axios: GHSA-6746-99mh-37fc, GHSA-96x6-9jq2-jqcp,
+  GHSA-wwgw-vggh-5g74, GHSA-g987-ghpm-49w8, GHSA-2m9r-3c99-8x45,
+  GHSA-hxh7-q3v4-r388, GHSA-r7r7-378m-mqq3 and GHSA-vwp8-gcp6-rrjw; three in
+  follow-redirects, which let credential headers follow a cross-origin
+  redirect: GHSA-q3jh-wrc6-jgq8, GHSA-8r9p-f939-6h3c and
+  GHSA-mrwp-f3q8-3g9p). The Slack SDK's HTTP transport is the one path, used
+  only under a configured Slack channel. GHSA-5gxj-9r28-x6r4 (medium) has no
+  patched axios version; it is in the fetch adapter, which that path does not
+  use.
+- **`react-router` `7.18.2` → `7.18.5`, `es-toolkit` refreshed to `1.54.0`**,
+  both in the dashboard bundle (GHSA-2rq8-3rm6-2w8f and GHSA-qhgm-jj2j-75wj:
+  faults of the router's framework mode, which the dashboard does not use;
+  GHSA-x8j4-g9rr-8j87: slow route matching on a path with many trailing
+  slashes; GHSA-mc5p-3gj7-h877: code injection through the options of
+  es-toolkit's `template`, which the dashboard does not use).
+- **Development-only packages lifted past two critical and eleven high
+  advisories:** `vite` `6.4.6`, `cross-spawn` `7.1.2`,
+  `@modelcontextprotocol/sdk` `1.32.0`, `undici` `7.30.4`, `body-parser`
+  `2.4.0` and `parse5` `8.1.1`. None reaches the shipped proxy or the
+  dashboard bundle.
+
+## [0.16.0] - 2026-10-19
+
+### Added
+
+- **The policy generation model and its `policy_generation` audit record.**
+  The classifier reads tool definitions alone: the name's first token, the
+  description's whole words, the hints a definition presents (read with
+  `pickHints()` and tested `=== true`, never an MCP default), execute-shaped
+  argument paths and the running proxy's baseline state, under the frozen
+  lexicons of issue #487, into three classes with one primary reason each
+  (confident read, confident restrict, needs decision). Every generation run
+  that classified definitions writes one `policy_generation` record into the
+  audit database it read, stamped with the candidate's hash when a candidate
+  was written and carrying none otherwise; the kind is excluded from the
+  decision aggregates, the top-tools ranking, the status counts and the
+  last-policy-write check, and the activation report's `First generation`
+  stage is dated from the earliest such record and reads
+  `none: no policy_generation record within retention` without one. The model
+  writes a rule only for an eligible pair observed in the window that no source
+  rule already matches (by name or by annotation) and that the
+  `flag_destructive: require_approval` posture does not already decide: `allow`
+  for a confident read, `require_approval` for a confident restrict, never
+  `deny`, with no call-count gate and nothing inferred from maxima or approval
+  history. The rule matches the tool by its exact name under a rule name
+  that writes a dollar sign as an underscore (so the loader never reads the
+  name as a `${VAR}` placeholder), is scoped to its door in multi-upstream
+  mode, and is appended after the last source rule into a verbatim copy of
+  the source text, so comments and `${VAR}` placeholders
+  survive and no interpolated value is ever written; a shape the splice will
+  not touch is refused by name and the rules are listed to write by hand. A
+  `require_approval` candidate is written only when the source already carries
+  `dashboard.api_secret` and has the dashboard enabled; otherwise the pair is
+  reported under the failing half. The report prints `Policy coverage` for the
+  source and, when a candidate was written, for the candidate, lists every
+  pair by class with its reason and its call count as a column, and the
+  dashboard labels the record `Generation`. The command that runs generation
+  ships separately.
+- **`helio policy simulate [candidate]`: replay the audit trail against a
+  candidate policy and report what would change, without a running proxy.**
+  The candidate is any complete `helio.yaml` (default `helio.candidate.yaml`
+  when exactly one is present); the deployed `-c` config names the database,
+  the retention and the environment. The report prints the decisions that
+  would change, grouped by tool and rule with their instants, the three
+  frozen fidelity sentences with each unverified call's instants, the
+  multi-epoch notice with the flags that move it (`--across-configs`,
+  `--config-sha`), and a first-policy framing when the replayed baseline
+  had no rule and no budget and the candidate changes a decision (a run
+  that changes nothing names the baseline on one line). `--since`,
+  `--until`, `--upstream` and `--session` bound the window; `--audit-db`
+  replays a copy, opened with the deployed retention (older rows are purged
+  at open) and written into; `--format json` prints the same object;
+  `--fail-on-change` exits 2 when any decision would change; `--demo`
+  replays the `helio init --demo` corpus with the sample server's listed
+  definitions as the annotation source. Every run writes one
+  `record_kind: policy_simulation` provenance record, keyed by the
+  candidate's hash, into the database it replayed; the record stays out of
+  every decision aggregate, the observed counts and the activation report's
+  last-policy-write check. The open purges with the deployed retention, as
+  the other read commands do, and the report says how many rows it deleted.
+
+- **`docs/policy-simulate.md`, the reference for `helio policy simulate`, with a
+  deterministic CI example.** What the command reads and writes, the candidate
+  and its default rule, the window and the config epochs, the report section by
+  section with the counterfactual limitation stated first, the JSON a CI step
+  may parse, the exit codes, the provenance record and what the report carries.
+  The CI example seeds the sample corpus with `helio init --demo` and replays
+  its current epoch against its own policy under `--demo --fail-on-change`;
+  no database is checked in, no `--at` is needed, and the repository's own CI
+  re-runs the same two commands on every push to main and every pull request
+  from the built proxy.
+
+- **The policy simulation harness.** `policy/simulate/` replays the audit
+  trail against a candidate policy row by row on a virtual clock, with the
+  limiter, budget, evidence and dependency state rebuilt in the order the
+  doors applied it, and reports what it could not verify in the fidelity
+  matrix's words. Read-only: it never writes the database or the ledger and
+  never calls an upstream. `helio policy simulate` (issue #490) prints its
+  result.
+
+- **A fidelity matrix for policy simulation, `docs/policy-fidelity.md`.**
+  Which `decide()` inputs an audit record can rebuild, per
+  door; the rows a replay skips; the cumulative state it rebuilds; and
+  the warnings a simulation prints when it cannot. Written ahead of
+  `helio policy simulate`, as the specification its harness is built from.
+
+- **The demo recordings: the approval card and the three-merchant budget
+  demo, with the pipeline that re-records them under
+  `examples/agent-budget/demo/`.** Both recordings are served from
+  helio.so and linked from the READMEs; each is one live session captured
+  twice, the terminal and the dashboard, with the real pointer on the
+  dashboard's own controls.
+
+### Changed
+
+- **`helio init --demo` names `helio policy simulate --demo --fail-on-change`
+  in its printed next steps and its generated README.** The printed block
+  gains step 3 (no proxy needed, `0 changed` over the current epoch) and
+  renumbers the proxy steps to 4 and 5; the README's no-proxy list and its
+  surface list gain the command; both say it is the one command in the
+  directory that takes no `-c`, because `--demo` names the file.
+
+- **The Slack approval card shows up to 2,000 characters of tool input.**
+  The cap was 200, which truncated any real command line; the fenced input
+  is also clamped so the card's first section stays under Slack's
+  3,000-character limit however many backticks the arguments carry.
+
+### Fixed
+
+- **A `regex` that does not compile is reported as invalid, not catastrophic.**
+  On a rule's `match.input`, a rule's `match.metadata` and a budget
+  contributor's `match.input`, a pattern the engine rejects is now reported
+  as `invalid regex` with the engine's reason, where it was reported as
+  catastrophic backtracking before. For `regex: '(abc'` the line is now
+  `invalid regex "(abc" for input path "$.memo": Invalid regular expression: /(abc/: Unterminated group`
+  instead of the ReDoS advice to bound a quantifier that is not there. The
+  pattern is compiled first and analyzed second, so the set of accepted
+  patterns does not change.
+- **One tag push now leaves one Release run.** `release.yml` carries a
+  concurrency group keyed on the tag with `cancel-in-progress: true`: when
+  GitHub delivers a tag push twice, one run survives and the other is
+  cancelled where it is; on `v0.15.0` the twin ran CI and Docker again,
+  pushed the image a second time and waited on the environment approvals
+  beside the real run.
+- **The demo corpus's current epoch is now what `helio-demo.yaml` decides.**
+  `helio init --demo` wrote rows under the current config that the config
+  cannot produce: dry-run denies (the file has no `dry_run`), a sideband
+  `send_message` row on no door, a `flagged_destructive` mark the file
+  never sets, and a budget ledger of invented amounts (540 of 500) beside
+  one labeled refusal. Every row of that epoch now carries the columns the
+  proxy writes under the file, and the ledger is the calls' own amounts
+  walked through the pot the way the engine walks it: the pot fills 2 h
+  52 min before the seed, 19 contributor calls are refused, and the ledger
+  holds 498 of 500 USD at the base, so the documented `create_charge` of
+  60 is refused for the same reason live. A test replays the epoch through
+  the real decision pipeline and budget engine and pins the six decision
+  columns and the ledger rows. The command also seeds the `tool_baselines`
+  rows for the ten tools the sample upstream lists, first seen at the base,
+  so the first `helio start` in the directory restores them
+  (`5 restored, 0 new` per door) instead of baselining the upstream anew.
+- **A sideband tool result is summarized as the outcome the adapter
+  reported.** Under `audit.include_responses: false` the store read every
+  stored body as a JSON-RPC envelope, so an executed sideband success whose
+  adapter supplied a bare `result` was stored as `success: false` with no
+  content. A row whose `origin` is not `mcp` is now summarized from the row
+  itself: `has_error: true` when the adapter reported `status: error`,
+  `success: true` when it did not, and the content types from
+  `result.content`. Nothing changes under the default `true`.
+
+### Security
+
+- **`@modelcontextprotocol/sdk` lifted to `1.31.0`** (GHSA-6qxp-vccf-f47h:
+  the SDK's OAuth client could send credentials to an authorization server
+  chosen by the MCP server). The SDK is the proxy's devDependency, the
+  library of the test MCP servers and clients, and Helio runs no SDK OAuth
+  client; it reaches neither the shipped proxy nor the dashboard bundle. The
+  direct exact pin moved, with no override.
+- **`proxy-addr` refreshed to `2.0.8`, `source-map-js` lifted to `1.2.2`**
+  (GHSA-jqcg-44mw-7w3h: IP spoofing through an IPv4-mapped IPv6 trust subnet
+  in proxy-addr, under `express` via the MCP SDK devDependency;
+  GHSA-68fv-2mgg-jv7q: an event-loop denial of service in source-map-js, on
+  the dashboard's Tailwind and Vite paths, under jsdom's css-tree and under
+  tsup's postcss). Neither reaches the shipped proxy or the dashboard bundle.
+  proxy-addr moved by a lockfile refresh alone; source-map-js takes a ranged
+  override because the installed `postcss@8.5.26` keeps its edge on `1.2.1`
+  after a refresh, and the override self-retires once natural resolution
+  passes `1.2.2`.
+
+## [0.15.0] - 2026-10-02
+
+### Added
+
+- **Helio is published to the official MCP registry as `so.helio/helio`.** The
+  entry is `packages/proxy/server.json`: an npm package the client spawns as
+  `npx @gethelio/proxy start`, reached at `http://127.0.0.1:3000/mcp`, the
+  `listen` defaults (a `helio.yaml` that moves the port or lists named
+  `upstreams:` changes the URL the client must use). Every tagged release
+  republishes the entry from the release pipeline after the npm publish, so
+  the registry's latest version follows the tag; `mcpName` in the package
+  manifest is the registry's ownership proof, and the root README carries the
+  registry badge.
+- **The no-telemetry claim has a guard:** `pnpm check:no-telemetry`
+  (`scripts/check-no-telemetry.mjs`, run by the pre-commit hook and CI) fails
+  on any `http://` or `https://` literal in shipped source that is not a
+  loopback or example address or a row of `scripts/no-telemetry-allowlist.txt`
+  (keyed by file and literal; a stale row fails), on a network-shaped import
+  outside three named files, on a `fetch(` or `new WebClient(` in a file not on
+  its list, and on a tsup setting that would bundle a dependency into
+  `dist/cli.js`; the build now fails if the dashboard bundle carries a URL
+  literal that is not a known library string or a request sink the dashboard
+  does not use; and a `cli.test.ts` suite runs every CLI command under Node's
+  socket trace and asserts that the only hosts it names are the ones its
+  fixture configures.
+- **`docs/availability.md` publishes the availability and failure-mode
+  posture:** what the agent sees at the wire and what the operator does when
+  Helio is never started, refuses to start, crashes, is stopped, loses its
+  upstream or its sideband, is halted, or is handed a bad config while
+  running; what every gate does with the upstream down; what survives a
+  restart (audit records, the budget ledger, tool baselines, held approvals,
+  pending sideband evaluations, the adapter registry); and the supervisor
+  guidance (exit codes, the three health probes and what none of them
+  proves, the Docker HEALTHCHECK port caveat, pinned tokens, the 5 s stop
+  grace). Every claim names the test that pins it or is marked "not
+  currently guaranteed", and the gaps found on the way are filed as #458 to
+  #461. SECURITY.md, the two tier recipes and the kill-switch page link it,
+  and the configuration reference now documents the MCP port's `GET /healthz`.
+- **`helio scan --upstream <url>` reports an MCP server's real tool surface
+  before the proxy runs:** every tool with its `readOnlyHint` and its
+  `destructiveHint`, saying whether each was set by the server or is the
+  MCP default, the action an argument-less call gets and the rule that
+  decides it, and the arguments a rule could match (amount-like, path,
+  URL and SQL candidates read from the `inputSchema`), under a summary
+  line such as `7 tools exposed, 1 destructive (0 by MCP default), 0 governed`.
+  With a config (`helio scan -c helio.yaml`, an entry named
+  with `--upstream <name>` on a named list) the coverage column is
+  cross-checked against the live surface and a section lists the rules
+  and budget contributors whose `match.tool` matches no tool the upstream
+  exposes, a warning that never blocks. The JSON form is one document
+  (`--format json`, `schema_version: 1`). The command opens no audit
+  database and starts nothing; a target read from a config fails with a
+  line that names it as written in the file plus an error code or an
+  `HTTP <status>` or `timeout` token, never the transport message, so a
+  `${VAR}` value never reaches the terminal.
+- **`helio scan --write [path]` scaffolds a starter `helio.yaml` from the
+  scanned surface:** the target as the upstream (a config entry copied as
+  written, placeholders intact and headers never copied), a live
+  `require_approval` rule through the dashboard for every tool the server
+  annotates destructive, a live `allow` rule for every read-only tool, a
+  commented rule per tool that is destructive by MCP default, a commented
+  budget over the amount-like candidates, and a live dashboard block with
+  a dashboard secret minted and printed once, as `helio init` does. The
+  file passes `helio validate` as written; an existing file is refused
+  without `--force`, and nothing is written when the list failed.
+- **Drift-escalated approval tickets carry `tool_drift`: what changed in
+  the tool's definition, and the call's `on_tool_drift` mode.** Every
+  ticket a drifted call raises gets the field, whether the drift gate, a
+  rule, a budget or `flag_destructive` escalated it. The dashboard card
+  renders a Definition Drift section with both sides of every changed
+  aspect and a caption naming the hold, Slack messages render a section
+  with each value cut to 160 characters, and the webhook payload and
+  `GET /api/approvals` carry the field verbatim.
+- **`helio baseline list [--upstream <name>]` lists the tool definition
+  baselines the running proxy holds, per upstream door**, through
+  `GET /api/baselines`, a read that serves in open mode: each tool's state
+  (`ok`, `drifted`, `absent`, with markers for restored and still-drifted
+  rows), its fingerprint digest, and the persisted first-seen, last-confirmed
+  and accepted instants. `--format json` prints the route body.
+- **`helio baseline accept <tool> [--upstream <name>]` accepts a drifted
+  tool definition as its new baseline on the running proxy**, through the
+  authenticated `POST /api/baselines/accept`; the acceptance replaces the
+  persisted row, lifts the block at once and lands as a `baseline_accepted`
+  drift record, which the dashboard renders with a Baseline Accepted chip.
+  Set `policies.persist_baselines` to `false` (restart-required) to keep
+  baselines in memory only.
+- **`helio kill` halts every governed call without editing policy, and
+  the `helio resume` verb lifts it.** One marker file, `<config>.kill`, is
+  the state: the kill verb writes it without parsing the config, the proxy
+  polls it once a second, a restart under the marker starts killed, and
+  the resume verb, the authenticated `POST`/`DELETE /api/kill-switch` and
+  deleting the file are the same resume. Setting `HELIO_KILL_SWITCH=1`
+  starts a process killed without a marker. Refused calls answer the
+  self-repair body (`-32001`, `reason: kill_switch`) on the MCP door and
+  a `decision: deny, reason: kill_switch` body on the sideband; pending
+  approvals freeze with their remaining time and continue on resume; kill
+  and resume land as `kill_switch` audit records; the report, the
+  aggregates, `helio policy status` and the dashboard name them. The
+  accepted limits are in `docs/kill-switch.md`.
+- **`helio init --demo` writes a directory of sample traffic to try every
+  surface before the first real call.** It writes a `helio-demo.yaml` with
+  two named upstreams, two rules and one budget, an audit database of about
+  360 governed calls over 45 days in three config epochs (a first epoch with
+  no rule, a second under an approval rule, the current one under the
+  written file), 19 budget ledger rows with the pot past its limit, and a
+  dependency-free sample MCP upstream serving the same tools on two doors.
+  Every governed call carries a `demo-` upstream name or session id, the
+  config is `helio-demo.yaml` so its reload records are titled after it,
+  every row carries the environment label `demo`, and the command says on
+  its face that the traffic is not yours. `helio report activation`,
+  `helio export`, `helio start`, `helio policy status` and the dashboard
+  read the directory as they read any other, each with
+  `-c helio-demo.yaml`; the report's default output stays nameless, so
+  share a demo report with `--include-names`. Two runs with one `--at`
+  instant write byte-identical audit rows and reports; rerun with `--force`
+  after an upgrade to regenerate the file against the current schema.
+- **`helio report activation` says whether the kill switch is active.**
+  One header line and one JSON field (`kill_switch`, four values: state,
+  since, surface and durable) read from the running proxy's status report
+  and print `ACTIVE since <instant> (<surface>, durable|memory-only)`, or
+  else `not active`, or `unknown` when the report got no status. The line
+  never reads the audit rows: a file-backed halt stays in force across a
+  crash and the line reads `ACTIVE` after the next start, while a halt that
+  ended with no proxy to record it (a resume or a hand removal of the
+  marker while stopped, a memory-only halt that ended with its process) is
+  never reported as current; the rows stay the record of the kills and
+  resumes a proxy saw.
+- **`helio report activation` writes a redacted activation report a user
+  can hand over.** It reads the audit database on disk for a timeline
+  (first call observed, first rule, first enforcement decision, with
+  generation, simulation and apply marked as not available in this
+  version) and the windowed counts (calls, sessions, decision classes,
+  config versions seen), and asks the running proxy for the same authority
+  surface and policy coverage `helio policy status` reports; when no proxy
+  answers, the report says so and prints the rest. The default output
+  carries counts, dates and decision classes only; `--include-names`
+  restores tool, door and rule names and the report states on its face
+  that it did. `--out <file>` writes the same bytes the terminal would
+  show. The command opens no socket except one loopback request to the
+  configured dashboard port, and none without a proxy; whether the file
+  leaves the machine is the user's decision.
+- **`helio init --client` adopts an existing MCP client configuration.**
+  It reads the project's `.mcp.json` (Claude Code, or VS Code's portable
+  file), `.cursor/mcp.json` (Cursor) and `.vscode/mcp.json` (VS Code),
+  backs each client file up to a `.helio-backup` sibling, writes a
+  `helio.yaml` whose `upstreams:` list is every server found, rewrites
+  every adopted server to its `http://127.0.0.1:3000/mcp/<name>` door,
+  and prints what changed, the variables `helio start` needs, and the
+  undo command. `helio init --client <path>` adopts one named file, the
+  only way a user-level file such as `~/.claude.json` is touched;
+  `helio init --client --undo` reads the `.helio-init-client.json`
+  manifest the adoption wrote and restores every backup byte for byte;
+  both are local files, not for version control. A second run refuses
+  rather than wrapping Helio in Helio. Stdio upstream entries gain an
+  `env` field, passed to the spawned server over the proxy's own
+  environment, so an adopted server keeps the variables its client gave
+  it.
+- **Every release now attaches a second SBOM, `sbom-dashboard.json`,
+  for the dashboard bundle.** The dashboard the proxy serves is built
+  by Vite from `react`, `react-dom`, `react-router`, and `recharts`,
+  none of which is in the proxy's own tree or in `sbom.json`. The
+  release pipeline now writes a second CycloneDX 1.6 document with
+  `pnpm sbom` for `@gethelio/dashboard` at the tag's version: that
+  package's production dependency tree as `pnpm-lock.yaml` pins it,
+  under the same checks as the proxy's document, and the release
+  fails if either document is missing. CI runs both on every change.
+- **Every release image now carries an SBOM attestation.** BuildKit's
+  syft scanner writes an SPDX document of the image's filesystem per
+  platform, the base image's packages included, and attaches it to the
+  image index next to the build provenance, where
+  `docker buildx imagetools inspect --format '{{ json .SBOM }}'` and
+  registry scanners read it. The release pipeline asserts that the
+  proxy's tree in it equals the lockfile's before signing, CI asserts
+  the same on every build, and the signature covers the attestation.
+  The release assets `sbom.json` and `sbom-dashboard.json` are
+  unchanged.
+- **`helio start` now reports the authority surface it primed and the
+  policy's coverage of it, and `helio policy status` prints the full
+  report.** After the annotation caches are primed and the listening
+  line is out, two lines follow `Policies:`:
+  `Authority surface: N tool-door pairs across M upstreams, K annotated destructive`
+  (a door with no annotations reads `none annotated`; a door not
+  primed gets its own line naming the reason) and
+  `Policy coverage: C of N have a rule that can match them, default allow|deny`,
+  computed through the same rule matcher as live calls; a hot reload
+  reprints the coverage line under `[helio] Policy reloaded:`. Once
+  per boot, when the policy enforces nothing and the audit store holds
+  at least 100 tool calls across 3 tool-door pairs persisted in the
+  last four hours, a third line states that and names
+  `helio policy status`; the dashboard shows the same sentence as a
+  dismissable notice. `helio policy status [--format json] [--window 4h]`
+  reads the running proxy through the new `GET /api/policy/status`
+  (schema version 1, documented in `docs/sideband-api.md`) with the
+  secret from `HELIO_DASHBOARD_SECRET` or a plaintext
+  `dashboard.api_secret`, and prints the surface, the coverage with
+  each pair's effective action, and the calls persisted in the window.
+  Nothing is generated or applied, `helio validate` is unchanged, and
+  the request path is untouched.
+
+### Changed
+
+- **A tool whose definition drifted stays blocked across a restart on
+  every MCP upstream door.** Tool definition baselines now persist in the
+  audit database (`tool_baselines`, keyed by upstream and tool), so a
+  definition that changes while Helio is down is reported as drift at the
+  next start and governed by `policies.on_tool_drift` like drift seen live;
+  a restart no longer re-baselines. Accept a reviewed change with
+  `helio baseline accept <tool> [--upstream <name>]`, which replaces the
+  baseline, writes a `baseline_accepted` drift record and lifts the block
+  without a restart; the command reads the running proxy through the
+  dashboard API, so it needs `dashboard.enabled: true` and a secret (open
+  mode is refused, as for `POST /api/kill-switch`), and a `block`-only
+  deployment running with the dashboard off turns it on, one restart,
+  before the command can clear a block. Adapter-origin (sideband) baselines
+  stay per-process for now. The primed line no longer says baselines are
+  per-process. Set `policies.persist_baselines: false` (restart-required)
+  for the previous behavior.
+- **`helio export`, `helio policy status` and `helio report activation`
+  name the action when a `${VAR}` placeholder in the config is unset.**
+  Each prints one line naming the variable, the field that reads it and
+  what to do, before any open or socket, in place of the loader's
+  `Environment variable "<VAR>" is not set`; on the dashboard secret, the
+  two commands that present it to the running proxy say to export the
+  secret `helio init` printed (or the value exported before `helio start`)
+  and rerun. `helio start`, `helio validate` and the hot reload keep the
+  loader's line and now name the field under it
+  (`  dashboard.api_secret: reads ${HELIO_DASHBOARD_SECRET}`), as every
+  other config failure already names its path. The first unset variable
+  in file order is the one named.
+- **The dashboard shows every time in UTC and says so.** Audit rows, the
+  detail panel, every approval ticket time and the budgets ledger print
+  `2026-09-23 14:23:45 UTC`; the analytics hour axis is UTC under the
+  heading `Actions Per Hour (UTC)` and its tooltip reads `14:00 UTC`.
+  The tables had shipped the browser's local time with no zone label
+  and the ledger a locale time of day, beside CLI lines and a readiness
+  banner that already said UTC. The Audit tab's custom time range is
+  still entered in the browser's local time (its `datetime-local`
+  control) and converted for the query; a hint beside the inputs says
+  so.
+- **The audit store gains one index, `idx_audit_kind_created_at` on
+  `(record_kind, created_at)`, built once on the next open of an
+  existing database.** The persisted-window statements behind
+  `helio policy status` filter on
+  `record_kind = 'tool_call' AND created_at >= ?`; with the
+  single-column indexes SQLite chose the `record_kind` index and
+  visited every row (1.4 to 2.6 s per statement at one million rows,
+  measured), and with the composite index a four-hour window costs
+  under 2 ms. The build runs inside the store constructor, about two
+  seconds per million rows, before `helio start` prints its listening
+  line and before `helio export` writes its first byte; on a non-empty
+  database the store prints
+  `[helio] Audit DB migrated: adding index "idx_audit_kind_created_at" (once; about two seconds per million rows)`
+  first. A fresh file builds it silently, and every later open finds
+  it in place.
+- **The README, the package README, and the npm package description
+  now lead with the outcome:
+  `Open-source governance for MCP agents: useful autonomy without unlimited authority.`**
+  The stateless-protocol argument moves from "How Helio Compares" to
+  directly under the intro, and a five-line authority example
+  (`ALLOW`, `APPROVE`, `DENY`, `BUDGET`, `REQUIRE`) follows the install
+  command. The `@gethelio/proxy` description and the README npm ships
+  with this version now read the same; GitHub shows them from this
+  commit, npm when this version is published. Nothing else in the
+  READMEs changes.
+- **The README Features section states dependency chains and evidence
+  grounding as two claims.** Dependency chains (`requires`) are
+  proxy-observed: a dependency is satisfied by a routed tool call that
+  returned an upstream result rather than an error. Evidence grounding
+  (`evidence.requires`) is cooperative: the proxy checks that an
+  allowlisted evidence key is present for the session and not expired,
+  not what it contains. The retired sentence made one claim over both.
+  The section also gains a Multi-Upstream Governance subsection with
+  the named `upstreams:` shape, and its evidence example now pairs the
+  evidence block with `action: allow`, because the evidence block of a
+  deny rule is never evaluated. The package README npm ships changes
+  with it.
+
+### Fixed
+
+- **The drift baseline no longer aliases the caller's tool
+  definition.** A library embedder of `GovernanceService` that reused
+  one `tool` object across `evaluate()` calls could rewrite the
+  baseline by mutating that object after the call returned:
+  `tool.annotations.destructiveHint = false` disarmed
+  `flag_destructive: require_approval` for every later call on the
+  tool, and the drift guard stayed silent on those calls because its
+  fingerprint was computed before the rewrite (only a resend of the
+  rewritten object itself read as drift). The per-tool merge the
+  sideband uses, `ToolAnnotationCache.updateSingle`, now snapshots the
+  definition it stores, with the helper the audit records and the
+  evidence store already use; the snapshot tolerates values that
+  cannot be cloned by falling back to their JSON form, never mutates
+  the caller's objects, and never throws. The whole-list `update()`
+  the MCP door feeds is unchanged: its `tools/list` body is the
+  proxy's own, and the HTTP `/evaluate` route parses a fresh body per
+  request, so neither door was reachable. (#380)
+- **The evidence store no longer aliases the caller's `evidence_data`
+  and context values.** A library embedder of `GovernanceService` or
+  `EvidenceStore` could mutate the object it had passed to `audit()`,
+  `putEvidence`, or `putContext` after the call returned, and the
+  stored entry changed with it, so the session-state routes and any
+  direct read showed the rewrite. Both writes now snapshot the value
+  at the store's boundary with the helper the audit records already
+  use; the snapshot tolerates values that cannot be cloned by falling
+  back to their JSON form, never mutates the caller's objects, and
+  never throws. Policy decisions were never affected: evidence gates
+  check presence and expiry, not content. The HTTP routes parse a
+  fresh body per request, so remote clients never had this alias.
+- **An empty or whitespace-only `audit.path` is now refused by the
+  schema with the field named.** A blank `path` under `audit:` (or a
+  `${VAR}` that interpolated to nothing) opened a private temporary
+  database, so the proxy booted and recorded an audit trail and a
+  budget ledger that vanished on exit; since #404 the empty string was
+  refused, but as `<cwd> is a directory, not a file`, naming the
+  working directory instead of the blank field, and a whitespace-only
+  value still booted. The schema now trims the value and requires at
+  least one character, so all three commands print
+  `audit.path: Too small: expected string to have >=1 characters`
+  under the usual `Invalid configuration` line and exit 1. A path with
+  leading or trailing spaces is trimmed to the file SQLite opens, which
+  is also what the `Audit:` startup line and the directory check now
+  use (a padded `:memory:` is the in-memory store it always was to
+  SQLite).
+- **`helio start` and `helio export` now refuse an `audit.path` whose
+  directory is missing on one line, before any upstream is touched.**
+  A path whose directory did not exist, was not a directory, could not
+  be searched, or could not be written by the proxy user when the
+  database had to be created (or that named an existing directory)
+  passed `helio validate` and crashed `helio start` and `helio export`
+  as `[helio] Unhandled promise rejection: TypeError: Cannot open database because the directory does not exist`
+  (or `SqliteError: unable to open database file`). On `helio start`
+  the crash came after every upstream had been connected, which left a
+  stdio upstream's child process running after the exit. `helio start`
+  and `helio export` now print
+  `Invalid config: audit.path: directory <dir> does not exist` (or the
+  matching line for the other cases), naming the resolved path, and
+  exit 1; `helio start` checks before it connects to any upstream and
+  never creates the directory. `helio validate` prints the same
+  diagnosis as a `Warning:` and still reports the file valid, since it
+  is often run on a machine that will not run the proxy. An existing
+  database keeps opening as before, whatever its directory's
+  permissions. `helio export` now also prints the audit store's own
+  refusals, such as the schema mismatch line, verbatim instead of
+  inside the rejection wrapper.
+- **`helio start` now refuses a config that does not compile on one
+  line, before any upstream is touched.** A file whose YAML validates
+  but whose policy rule or budget contributor carries a `regex` that
+  is rejected as catastrophic or malformed used to be reported as
+  `[helio] Unhandled promise rejection: PolicyParseError: ...` (or
+  `BudgetParseError`) with a stack trace, after every upstream had
+  been connected, which left a stdio upstream's child process running
+  after the exit. The proxy now compiles the file right after the
+  config pin check and prints `Invalid policy: ...` or
+  `Invalid budget: ...` and exits 1 with nothing started, the same
+  line `helio validate` prints. `helio validate` now prints
+  `Invalid budget: ...` for a budget that does not compile (it printed
+  `Error: ...`). Hot reload of such a file was already refused on one
+  line and is unchanged.
+- **A lost config watch now re-arms and reloads once the file can be
+  read again.** When the config file was replaced by one the proxy
+  user cannot read, chokidar's re-watch of the new inode failed, the
+  loss was recorded as `watch_failed` once, and the watch was never
+  re-armed, so a repaired file was not observed until a restart. The
+  proxy now keeps the running policy, logs
+  `Config watch failed (keeping current configuration; retrying every 1s until the file can be read again)`,
+  checks once a second whether it can read the file, arms a fresh
+  watch, prints the `Watching` line again, and reloads the file at
+  once: a replaced file applies, or is refused as `rejected_pinned`
+  under `HELIO_CONFIG_SHA256`. A replacement the proxy can read keeps
+  working as before.
+- **Sideband audit records no longer alias the caller's request
+  objects.** A library embedder of `GovernanceService` could mutate the
+  `arguments`, `metadata`, `result`, or install `package` objects it had
+  passed after the call returned, and the buffered audit record changed
+  with them until the flush. Every record now snapshots those fields
+  before buffering; the snapshot tolerates values that cannot be cloned
+  by falling back to their JSON form, never mutates the caller's
+  objects, and never blocks a decision. The HTTP adapter API's route
+  builds a fresh object per request, so remote clients never had this
+  alias.
+- **`helio start` now reports a port that is already in use as a
+  startup error, before its listening line.** The three servers were
+  started without waiting for their binds and nothing listened for a
+  bind error, so a held `listen.port`, `dashboard.port`, or `sdk.port`
+  printed `Helio proxy listening` and then crashed through the
+  uncaught-exception path 4 to 8 ms later. The start command now waits
+  for each server to be listening, prints one line naming the setting,
+  the host, and the port when a bind fails, closes what it had started
+  (a stdio upstream's child included), and exits 1; the listening lines
+  print only once the servers are bound. The exported `startServer` and
+  `startSidebandServer` return a promise that resolves once the server
+  is listening and rejects with the bind error.
+- **The test suite no longer fails on ports other processes hold.**
+  Every in-process test fixture bound the IPv6 wildcard on port 0, and
+  macOS hands such a bind a port another process already holds on
+  `127.0.0.1`; connections to the fixture then reached that process,
+  which answered with its own bytes or reset the socket. The fixtures
+  now bind `127.0.0.1`, where the kernel skips every held port, and
+  the CLI tests' spawned proxies pick ports below every ephemeral
+  range so they cannot land on one a port-0 listener holds. The stdio
+  crash-restart test waits for the restarted child through a marker
+  file instead of sleeping a fixed 500 ms before it forwards a request,
+  and the full end-to-end test polls the approval queue instead of
+  sleeping a fixed 100 ms before it reads a pending approval.
+  The governance integration test no longer asserts end-to-end latency
+  percentiles that measured the box rather than the proxy (the
+  benchmark script's governed-overhead gate is the latency check); it
+  still requires its thousand governed calls to complete and be
+  audited. The audit writer test pins that `push` never writes
+  synchronously instead of timing a hundred calls, and the CLI tests
+  that poll a spawned proxy's health endpoint fail at once with the
+  child's stderr when it exits first.
+- **The release SBOM now inventories the proxy's production
+  dependency tree.** Every `sbom.json` attached to a release so far
+  listed zero components: the generator ran at the workspace root,
+  whose package has no runtime dependencies. The release pipeline
+  now writes the CycloneDX 1.6 document with `pnpm sbom` for
+  `@gethelio/proxy` at the tag's version, straight from
+  `pnpm-lock.yaml`, and fails the release if the inventory is empty,
+  names the wrong package or version, misses a direct dependency, or
+  carries an unlicensed component. The same check runs in CI.
+- **The Docker image now holds only the proxy's production dependency
+  tree.** The `prod-deps` stage reinstalled over the modules tree it
+  inherited from the `deps` stage, which unlinked the dev packages but
+  left their directories in place, and it installed every workspace
+  package's dependencies, so the runtime image carried the dashboard's
+  dependency tree and the whole dev virtual store, none of it loaded.
+  The stage now installs the proxy's production tree alone into an
+  empty modules directory, the same packages the release `sbom.json`
+  lists, and CI asserts that the image holds exactly that set.
+
+### Security
+
+- **SECURITY.md publishes the no-telemetry reasoning:** a `## No telemetry`
+  section records the decision (2026-09-14, reconfirmed 2026-09-17), its three
+  reasons, the rejected alternatives, the accepted cost (no denominator and no
+  product-led growth funnel), the local report that replaces it, exactly what
+  Helio connects to, and the guard that holds it. One destination is not
+  written in your config and the section says so: a configured Slack approval
+  channel talks to the Slack API at `slack.com`, through the official SDK, and
+  only when you configure that channel.
+- **`axios` lifted to `1.20.0`** (seven high advisories through
+  `@slack/web-api`: GHSA-c29m-xwm3-cm6r, GHSA-mghh-pgcx-3jjj,
+  GHSA-x97p-jq2g-jp4f, GHSA-3pq3-5fj3-cg6v, GHSA-542g-h47m-68v8,
+  GHSA-m8m8-qj5v-23w3 and GHSA-r4gj-5m52-g5wh: two ReDoS, two prototype
+  pollution gadgets, two HTTP/2 adapter faults and a fetch-adapter redirect
+  SSRF). The Slack SDK's HTTP transport is the one path, used only under a
+  configured Slack channel; the pin keeps the audit gate honest.
+- **js-yaml `4.3.1` → `4.3.2`** (GHSA-2883-xcg3-v3hh: `maxTotalMergeKeys`
+  did not bound CPU use for a sequence of empty merge sources). js-yaml
+  parses `helio.yaml`, which is operator-authored, so there is no remote
+  input path; the parser of a governance proxy is upgraded regardless.
+  The patch ships on the maintained v4 line, so no API changes.
+- **hono `4.12.34` → `4.13.7`** (GHSA-crvj-82cr-hjcx: the query parser
+  read parameters after the URL fragment; GHSA-g6gw-c38x-mqfc: unbounded
+  dot-notation nesting in `parseBody()`; GHSA-gqvv-2mrq-wpjv: `toSSG()`
+  path normalization). The proxy reads query strings through Hono on its
+  dashboard and SSE routes, the one served path the fixes reach; it does
+  not use `parseBody()`, `toSSG()`, or `hono/jsx` (whose XSS 4.13.7 also
+  closes). A minor release within the v4 line.
+- **`brace-expansion` lifted to `1.1.20` and `5.0.11`, `undici` to `7.29.1`**
+  (GHSA-6j4f-fj2g-mc7p and GHSA-qhr7-859c-m2p7: stack exhaustion through
+  uncontrolled recursion in brace-expansion, on dev-only paths under eslint
+  and typescript-eslint; GHSA-rfgv-xxqx-mfg5 and GHSA-w293-vg96-wgc3: a
+  denial of service via an unrequested WebSocket subprotocol and a TLS
+  certificate validation bypass in undici's BalancedPool, on the dashboard's
+  jsdom test path only). None of the four reaches the shipped proxy or the
+  dashboard bundle; the overrides keep the audit gate honest and self-retire
+  once natural resolution passes the patched versions.
+
+## [0.14.0] - 2026-09-07
+
+### Added
+
+- **`helio init --sandbox [dir]` writes the sidecar layout.** Three
+  files (`compose.yaml`, `helio/helio.yaml`, `helio/README.md`) in a
+  new directory (`helio-sandbox` by default) that the agent container
+  never mounts: four services on three networks, the agent on `edge`
+  only, Helio attached to no network the agent is on, the config
+  mounted read-only into Helio alone, the dashboard published to the
+  host's loopback (unreachable from the agent by service name or
+  address; a host-published port stays reachable through Docker
+  Desktop's host gateway, with the control-plane routes behind the
+  secret), and a README with the hard constraints, the four checks, and
+  a `devcontainer.json` snippet. Refuses to overwrite
+  without `--force`.
+
+- **Every policy reload attempt is an audit record.** A hot reload,
+  applied or refused, writes a `record_kind: policy_reload` record
+  through the immediate queue with the outcome (`applied`,
+  `rejected_invalid`, `rejected_unroutable`, `rejected_budget_flush`,
+  `rejected_pinned`, `watch_failed`), the file hash before and after, the rule and
+  budget counts, the names of the rules the edit removed, and the
+  error, under `evidence_chain.policy_reload`. The stderr line stays.
+  Reload records are excluded from the allowed, blocked, dry-run, and
+  applied totals, the decision and block-reason breakdowns, and the
+  top-tools ranking, and counted in the overall total and the per-hour
+  series.
+
+- **`policy_reload` on the dashboard event stream, and a Reload chip in
+  the feed.** `GET /api/events` emits `policy_reload` with the record's
+  facts beside the record's own `action` event; the dashboard labels
+  and filters the new record kind, and a refused reload renders as
+  Rejected, never Allow.
+
+- **`HELIO_CONFIG_SHA256` pins the config.** When set to the SHA-256 of
+  the file bytes (bare hex or `sha256:`-prefixed), a start under a file
+  with a different hash exits with both hashes before serving anything,
+  and a reload whose bytes hash differently is refused before parsing,
+  recorded as `rejected_pinned`, and leaves the running policy in
+  place. A set but malformed value refuses to start. The watcher stays
+  on under the pin as the tamper detector; changing policy on a pinned
+  proxy is edit, re-pin, restart. The pin holds for the process the
+  operator started; a same-user process can still restart the proxy
+  without it.
+
+- **`helio config hash [-c path]`** prints the SHA-256 of the config file
+  bytes, the value to pin, on stdout, so
+  `export HELIO_CONFIG_SHA256=$(helio config hash)` is the whole setup.
+
+- **One enforcement-posture line at startup.** When the config file is
+  writable by the user the proxy runs as, `helio start` prints
+  `[helio] Enforcement posture: <path> is writable by this user` with what
+  that means (live changes, the next restart, or a restart dropping the
+  pin) and the two ways up a tier; silent when the file is not writable.
+
+### Changed
+
+- **The sidecar recipe keeps the config out of the agent's reach and
+  the dashboard off its network.** `docs/deployment-sidecar.md` now
+  describes a layout where Helio's config lives in a directory the
+  agent container never mounts (a read-only directory bind mount into
+  the `helio` service only), Helio is attached to no network the agent
+  is on (a small forwarder relays the MCP port, so the dashboard on
+  `:3100` is unreachable from the agent by service name or address; a
+  port published to the host stays reachable through Docker Desktop's
+  host gateway; control-plane routes stay behind the secret,
+  `/api/health` answers without it), and the verification section runs
+  four checks from inside the agent container: no route to the
+  upstream, no mount holding the config, no route to the dashboard, no
+  credential in the environment. The page says what a read-only bind
+  mount does and does not protect. The Docker quickstart's security
+  model says the same about its own mount.
+- **A separate-user recipe that has been run.** New page
+  `docs/deployment-separate-user.md`: the proxy as a dedicated system
+  user on Ubuntu 24.04, config `root:helio 0640` under `/etc/helio`,
+  audit database under `/var/lib/helio`, started under `sudo` with an
+  absolute path, edited with `sudoedit`, and the four questions from
+  SECURITY.md answered from a second account. The production checklist
+  and SECURITY.md point at the recipes instead of at the tracking
+  issue.
+
+- **Every audit record carries `config_sha256`.** The hash of the config
+  bytes in force when the record was written, stamped by the writer, so
+  any decision can be attributed to the exact policy text it ran under.
+  It is the trailing CSV column and a new index. A v0.13 database,
+  complete except for this column, is migrated in place on first open
+  with one `ALTER TABLE` and the notice
+  `[helio] Audit DB migrated: added column "config_sha256"`; a v0.12.0
+  database gets `upstream` and `config_sha256`, one notice each.
+  Databases older than v0.12.0 still hit the clean break.
+- **The README states the enforcement claims by tier.** "Why Helio?"
+  now carries the two claims that hold at every tier (a rule in the
+  proxy cannot be forgotten, and enforcement is in the path rather than
+  in the prompt) and "cannot be weakened silently" with the mechanism
+  behind it; the enforcement-grades section states that claim's one
+  condition in the same-user install and names the deployments where
+  it falls away. The proxy package README mirrors it.
+- **The docs say where the audit database must not be opened from.**
+  On Docker Desktop, a host process that opens a bind-mounted audit
+  database while the container holds it leaves the container on a
+  stale write-ahead log, and the container's next write and shutdown
+  checkpoint corrupt the file (`docs/audit.md`, `docker/README.md`).
+  The shipped recipes keep the database on a named volume and are not
+  affected; export from inside the container or stop it first. The
+  adapter API page states the structural grade with the co-located
+  process qualifier the README carries, and the Docker quickstart says
+  its single-file config mount reloads on in-place saves only.
+
+### Fixed
+
+- **A lost config watch no longer takes the proxy down or goes
+  unrecorded.** When the file watcher fails (the config replaced by a
+  file the proxy cannot read is the observed case), the proxy logs it,
+  writes a `policy_reload` record with `outcome: watch_failed`, and
+  keeps serving the running policy instead of exiting on an unhandled
+  rejection. It does not re-arm the watch: no later edit reloads until
+  a restart.
+- **The stdio forwarder's death-line tests no longer race a fixed
+  sleep.** Three tests in `stdio-wrapper.test.ts` waited 100 ms for a
+  crashing child to exhaust its retries before asserting; on a slow or
+  loaded runner the assertion ran first and `pnpm test` went red with
+  nothing wrong in the proxy. They now wait for the death line itself,
+  up to the test's own budget.
+
+## [0.13.1] - 2026-09-03
+
 ### Added
 
 - **The benchmark runs in CI and at the release gate (#333).** Every
@@ -37,6 +1042,38 @@ Maintainer notes:
   upstream, which exceeds the budget on its own on a loaded machine.
   The latency decomposition's `Proxy Total` column now reports
   `total_duration_ms` rather than repeating the overhead figure.
+- **SECURITY.md states the process and filesystem boundary.** A new
+  section describes what a process sharing the proxy's user or
+  filesystem can do (change policy live through hot reload, read the
+  config), what the audit trail shows today, the four questions that
+  decide which tier a deployment is on, and the residuals. The
+  sidecar, quickstart, getting-started, and README enforcement-grade
+  copy scope their non-bypass claims to that boundary, the production
+  checklist gains a separate-user bullet, the reload table lists
+  `policies.install`, and the policy guide documents evidence
+  grounding as cooperative.
+
+### Security
+
+- **`helio init` now stores only a SHA-256 digest of the dashboard secret
+  (GHSA-5hpf-j7jh-7x44).** `dashboard.api_secret` gates the operator
+  control plane, including ticket approval, and every release through
+  0.13.0 wrote the secret itself into `helio.yaml`, which `init` creates
+  with the process umask (usually world-readable). Any local process
+  that could read the file, including the governed agent in the default
+  single-user install, held the credential and could approve its own
+  pending tickets. The field now accepts `sha256:<hex>` and the proxy
+  verifies the presented secret against it in constant time; `init`
+  writes the digest and prints the secret once; the new `helio secret`
+  command prints a fresh secret and digest pair for hand-written
+  configs and rotation; a plaintext value in the file still works and
+  draws a startup warning naming the file, while a value supplied
+  through `${VAR}` interpolation does not; session cookies are signed
+  with a per-process key rather than the secret; the login card and the
+  two config error messages say which value to enter. A value injected
+  through `${HELIO_DASHBOARD_SECRET}` may resolve to either form.
+  Upgrade, run `helio secret`, store the digest, and rotate the old
+  value.
 
 ## [0.13.0] - 2026-08-31
 
@@ -1252,7 +2289,16 @@ Helio's first public release.
 - Secret scanning is now part of the default quality gate (pre-commit + CI),
   designed to prevent accidental credential commits before merge.
 
-[Unreleased]: https://github.com/gethelio/helio/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/gethelio/helio/compare/v0.18.2...HEAD
+[0.18.2]: https://github.com/gethelio/helio/compare/v0.18.1...v0.18.2
+[0.18.1]: https://github.com/gethelio/helio/compare/v0.18.0...v0.18.1
+[0.18.0]: https://github.com/gethelio/helio/compare/v0.17.0...v0.18.0
+[0.17.0]: https://github.com/gethelio/helio/compare/v0.16.1...v0.17.0
+[0.16.1]: https://github.com/gethelio/helio/compare/v0.16.0...v0.16.1
+[0.16.0]: https://github.com/gethelio/helio/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/gethelio/helio/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/gethelio/helio/compare/v0.13.1...v0.14.0
+[0.13.1]: https://github.com/gethelio/helio/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/gethelio/helio/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/gethelio/helio/compare/v0.11.1...v0.12.0
 [0.11.1]: https://github.com/gethelio/helio/compare/v0.11.0...v0.11.1

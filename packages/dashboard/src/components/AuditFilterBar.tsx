@@ -73,6 +73,7 @@ const BLOCK_REASON_FILTERS: ReadonlyArray<{ label: string; value: string | null 
   { label: 'Shutdown Cancelled', value: 'shutdown_cancelled' },
   { label: 'Install Denied', value: 'install_denied' },
   { label: 'Missing Tool Name', value: 'missing_tool_name' },
+  { label: 'Tool Name Too Long', value: 'tool_name_too_long' },
   { label: 'Header Mismatch', value: 'header_mismatch' },
   { label: 'Rate Limited', value: 'rate_limited' },
   { label: 'Spend Limited', value: 'spend_limited' },
@@ -255,6 +256,10 @@ export function AuditFilterBar({
           <option value="install_scan">Install Scan</option>
           <option value="drift_event">Drift</option>
           <option value="evaluation_expired">Expired</option>
+          <option value="policy_reload">Reload</option>
+          <option value="kill_switch">Kill Switch</option>
+          <option value="policy_simulation">Simulation</option>
+          <option value="policy_generation">Generation</option>
         </select>
 
         {/* Session identity source (issue #250) — the raw five-value config
@@ -330,6 +335,7 @@ export function AuditFilterBar({
               }}
               className="rounded-md border border-gray-200 bg-white px-2 py-1 text-xs text-gray-900 focus:border-gray-300 focus:outline-none"
             />
+            <span className="text-xs text-gray-400">entered in your local time; rows show UTC</span>
           </>
         )}
 

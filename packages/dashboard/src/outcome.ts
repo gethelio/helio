@@ -65,15 +65,28 @@ export function deriveDisplayOutcome(record: DecisionLike): DisplayOutcome {
       // dedicated chip. Pinned here so a blocked install never falls through to
       // "allow" regardless of policy_decision.
       return 'deny'
+    case 'kill_switch':
+      // A call refused by the kill switch, or the operator's kill record
+      // itself (issue #402). The kill record rides the constant decision
+      // 'kill_switch', so without this pin it would render Allow; the resume
+      // record (a null reason) falls through to Allow beside its chip, the
+      // applied-reload precedent.
+      return 'deny'
     default:
       break
   }
 
+  // A refused policy reload (record_kind policy_reload, issue #341) rides
+  // policy_decision 'policy_reload' with the outcome in block_reason and
+  // must never render as Allow (the #276 hazard class). An applied reload
+  // keeps the drift precedent: an Allow badge beside the Reload chip.
+  if (record.policy_decision === 'policy_reload' && record.block_reason != null) return 'rejected'
   if (record.policy_decision === 'deny') return 'deny'
   // Decision-first fallback (issue #276): a rejected record must never render
   // as Allow, whatever its block_reason. Reason pins above exist only where a
   // distinct outcome needs its own rendering; structural rejections
-  // (missing_tool_name, header_mismatch, and every future class) land here.
+  // (missing_tool_name, tool_name_too_long, header_mismatch, and every future
+  // class) land here.
   if (record.policy_decision === 'rejected') return 'rejected'
   return 'allow'
 }
@@ -114,6 +127,9 @@ export function deriveOutcomeContext(record: DecisionLike): string | null {
 
   if (record.policy_decision === 'rate_limit') return 'Rate Limit Rule'
   if (record.policy_decision === 'spend_limit') return 'Spend Limit Rule'
+  // An operator's acceptance of a drifted definition (issue #60) is a
+  // drift_event whose null block_reason reads Allow; the chip says what it is.
+  if (record.policy_decision === 'baseline_accepted') return 'Baseline Accepted'
   if (
     record.policy_decision === 'require_approval' ||
     record.approval_status === 'approved' ||

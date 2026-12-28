@@ -5,9 +5,12 @@ const sseCtor = vi.fn()
 const streamableCtor = vi.fn()
 const stdioCtor = vi.fn()
 
+const stdioStart = vi.fn().mockResolvedValue(undefined)
+const sseConnect = vi.fn().mockResolvedValue(undefined)
+
 vi.mock('./transport/stdio-wrapper.js', () => ({
   StdioForwarder: class {
-    start = vi.fn().mockResolvedValue(undefined)
+    start = stdioStart
     close = vi.fn().mockResolvedValue(undefined)
     constructor(opts: unknown) {
       stdioCtor(opts)
@@ -18,7 +21,7 @@ vi.mock('./transport/stdio-wrapper.js', () => ({
 vi.mock('./upstream/index.js', () => ({
   UpstreamForwarder: upstreamCtor,
   SseUpstreamForwarder: class {
-    connect = vi.fn().mockResolvedValue(undefined)
+    connect = sseConnect
     close = vi.fn().mockResolvedValue(undefined)
     constructor(opts: unknown) {
       sseCtor(opts)
@@ -42,6 +45,41 @@ describe('createForwarderFromConfig', () => {
     sseCtor.mockClear()
     streamableCtor.mockClear()
     stdioCtor.mockClear()
+    stdioStart.mockClear()
+    sseConnect.mockClear()
+  })
+
+  it('hands the connect signal to the sse connect and the stdio start (issue #299)', async () => {
+    const signal = new AbortController().signal
+    await createForwarderFromConfig(
+      makeConfig({
+        upstream: {
+          url: 'http://upstream/sse',
+          transport: 'sse',
+          connect_timeout: '10s',
+          request_timeout: '30s',
+          max_response: '8mb',
+        },
+      }),
+      undefined,
+      { signal },
+    )
+    expect(sseConnect).toHaveBeenCalledWith(signal)
+
+    await createForwarderFromConfig(
+      makeConfig({
+        upstream: {
+          transport: 'stdio',
+          command: 'node',
+          args: [],
+          request_timeout: '30s',
+          max_response: '8mb',
+        },
+      }),
+      undefined,
+      { signal },
+    )
+    expect(stdioStart).toHaveBeenCalledWith(signal)
   })
 
   it('passes upstream.headers to the streamable-http forwarder', async () => {
@@ -50,6 +88,7 @@ describe('createForwarderFromConfig', () => {
         url: 'http://upstream/mcp',
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
         headers: { Authorization: 'Bearer t' },
       },
     })
@@ -69,6 +108,7 @@ describe('createForwarderFromConfig', () => {
         url,
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
         headers,
       },
     })
@@ -98,6 +138,7 @@ describe('createForwarderFromConfig', () => {
         transport: 'sse',
         connect_timeout: '10s',
         request_timeout: '30s',
+        max_response: '8mb',
         headers: { Authorization: 'Bearer t' },
       },
     })
@@ -120,6 +161,7 @@ describe('createForwarderFromConfig', () => {
           url: 'http://upstream/mcp',
           transport: 'streamable-http',
           request_timeout: '30s',
+          max_response: '8mb',
           protocol_version: '2025-06-18',
         },
       })
@@ -145,6 +187,7 @@ describe('createForwarderFromConfig', () => {
           url: 'http://upstream/mcp',
           transport: 'streamable-http',
           request_timeout: '30s',
+          max_response: '8mb',
           protocol_version: '2025-06-18',
         },
       })
@@ -165,6 +208,7 @@ describe('createForwarderFromConfig', () => {
         url: 'http://upstream/mcp',
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
       },
     })
     await createForwarderFromConfig(streamable, 'files')
@@ -175,9 +219,24 @@ describe('createForwarderFromConfig', () => {
         transport: 'stdio',
         command: 'node',
         request_timeout: '30s',
+        max_response: '8mb',
       },
     })
     await createForwarderFromConfig(stdio, 'github')
     expect(stdioCtor).toHaveBeenCalledWith(expect.objectContaining({ upstreamName: 'github' }))
+  })
+
+  it('passes upstream.env into the stdio forwarder options (issue #398)', async () => {
+    const stdio = makeConfig({
+      upstream: {
+        transport: 'stdio',
+        command: 'node',
+        request_timeout: '30s',
+        max_response: '8mb',
+        env: { FILES_ROOT: '/tmp' },
+      },
+    })
+    await createForwarderFromConfig(stdio, 'files')
+    expect(stdioCtor).toHaveBeenCalledWith(expect.objectContaining({ env: { FILES_ROOT: '/tmp' } }))
   })
 })

@@ -1,13 +1,13 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { AuditWriter } from './writer.js'
 import { AuditStore } from './store.js'
-import type { AuditRecord } from './types.js'
+import type { AuditRecordInput } from './types.js'
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-type InsertRecord = Omit<AuditRecord, 'id' | 'created_at'>
+type InsertRecord = AuditRecordInput
 
 function makeRecord(overrides: Partial<InsertRecord> = {}): InsertRecord {
   const defaults: InsertRecord = {
@@ -240,17 +240,18 @@ describe('AuditWriter', () => {
   // -----------------------------------------------------------------------
 
   describe('non-blocking', () => {
-    it('push returns synchronously without waiting for DB', () => {
+    it('push returns synchronously without waiting for DB', async () => {
       writer = new AuditWriter({ store, flushIntervalMs: 0 })
 
-      const start = performance.now()
       for (let i = 0; i < 100; i++) {
         writer.push(makeRecord())
       }
-      const elapsed = performance.now() - start
 
-      // 100 pushes (with 2 threshold flushes at 50 and 100) should complete very fast
-      expect(elapsed).toBeLessThan(50)
+      // The threshold at push 50 scheduled one setTimeout(0) flush (later
+      // pushes coalesce into it); nothing ran inside push().
+      expect(store.count()).toBe(0)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(store.count()).toBe(100)
     })
   })
 
@@ -413,6 +414,103 @@ describe('AuditWriter', () => {
       expect(errorSpy.mock.calls[0]?.[0]).toContain('AuditWriter')
 
       errorSpy.mockRestore()
+    })
+  })
+
+  describe('config_sha256 stamp (issue #341)', () => {
+    it('stamps the active hash on records that leave the field unset or null, and follows setConfigSha256', () => {
+      const first = 'a'.repeat(64)
+      const second = 'b'.repeat(64)
+      const persisted: Array<string | null | undefined> = []
+      writer = new AuditWriter({
+        store,
+        flushIntervalMs: 60_000,
+        configSha256: first,
+        onPersist: (record) => persisted.push(record.config_sha256),
+      })
+      writer.push(makeRecord())
+      writer.push(makeRecord({ config_sha256: null }))
+      writer.flush()
+      writer.setConfigSha256(second)
+      writer.pushImmediate(makeRecord())
+      writer.flush()
+      expect(persisted).toEqual([first, first, second])
+      expect(
+        store
+          .list()
+          .records.map((row) => row.config_sha256)
+          .sort(),
+      ).toEqual([first, first, second].sort())
+    })
+
+    it('leaves the field null when no hash was ever set', () => {
+      writer = new AuditWriter({ store, flushIntervalMs: 60_000 })
+      writer.push(makeRecord())
+      writer.flush()
+      expect(store.list().records[0]?.config_sha256).toBeNull()
+    })
+  })
+
+  // -----------------------------------------------------------------------
+  // Large tool arguments
+  // -----------------------------------------------------------------------
+
+  describe('large tool arguments', () => {
+    const large = { path: '/srv/a.txt', content: 'x'.repeat(100_000) }
+
+    it.each(['push', 'pushImmediate'] as const)(
+      '%s truncates before the record is buffered, so no callback or buffer holds the rest',
+      (method) => {
+        const pushed: AuditRecordInput[] = []
+        writer = new AuditWriter({
+          store,
+          flushIntervalMs: 60_000,
+          onPush: (record) => pushed.push(record),
+        })
+
+        writer[method](makeRecord({ tool_input: large, evidence_chain: { rate_limit: { n: 1 } } }))
+
+        expect(pushed[0]?.tool_input).toEqual({ path: '/srv/a.txt' })
+        expect(pushed[0]?.evidence_chain).toMatchObject({
+          rate_limit: { n: 1 },
+          tool_input_truncated: { omitted_fields: 1 },
+        })
+
+        // What was buffered is what is stored: the second bound changes nothing.
+        writer.flush()
+        const [stored] = store.list().records
+        expect(stored?.tool_input).toEqual(pushed[0]?.tool_input)
+        expect(stored?.evidence_chain).toEqual(pushed[0]?.evidence_chain)
+      },
+    )
+
+    it('leaves the caller its own record', () => {
+      writer = new AuditWriter({ store, flushIntervalMs: 60_000 })
+      const record = makeRecord({ tool_input: large })
+      writer.push(record)
+      expect(record.tool_input).toBe(large)
+      expect(record.evidence_chain).toBeNull()
+    })
+
+    it('never throws into the request path on arguments that cannot be serialized', () => {
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const depth = 100_000
+      const deep = JSON.parse(`{"a":${'['.repeat(depth)}${']'.repeat(depth)}}`) as Record<
+        string,
+        unknown
+      >
+      writer = new AuditWriter({ store, flushIntervalMs: 60_000 })
+
+      expect(() => {
+        writer.push(makeRecord({ tool_input: deep }))
+      }).not.toThrow()
+
+      writer.flush()
+      expect(errors).toHaveBeenCalledWith(
+        '[helio] AuditWriter: failed to insert record:',
+        expect.any(RangeError),
+      )
+      errors.mockRestore()
     })
   })
 })

@@ -19,6 +19,10 @@ const RECORD_KIND_LABELS: Record<string, string> = {
   install_scan: 'Install Scan',
   drift_event: 'Drift',
   evaluation_expired: 'Expired',
+  policy_reload: 'Reload',
+  kill_switch: 'Kill Switch',
+  policy_simulation: 'Simulation',
+  policy_generation: 'Generation',
 }
 
 export function formatRecordKind(kind: string): string | null {

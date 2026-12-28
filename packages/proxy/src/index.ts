@@ -1,6 +1,12 @@
 export { VERSION } from './version.js'
 
-export { loadConfig, ConfigError, isSingularConfig, isNamedConfig } from './config/index.js'
+export {
+  loadConfig,
+  ConfigError,
+  EnvVarUnsetError,
+  isSingularConfig,
+  isNamedConfig,
+} from './config/index.js'
 export type { HelioConfig, SingularHelioConfig, NamedHelioConfig } from './config/index.js'
 export { createApp, createMultiApp, startServer, startSidebandServer } from './server.js'
 export type { ServerHandle, CreateAppOptions, CreateMultiAppOptions } from './server.js'
@@ -8,6 +14,9 @@ export type { ServerHandle, CreateAppOptions, CreateMultiAppOptions } from './se
 export { UpstreamForwarder } from './upstream/index.js'
 export type { UpstreamForwarderOptions } from './upstream/index.js'
 export { StreamableHttpForwarder } from './upstream/index.js'
+export { ResponseBudget } from './upstream/response-budget.js'
+export type { ResponseBudgetOptions, ResponseLease } from './upstream/response-budget.js'
+export { ResponseDiscardedError } from './upstream/discarded-response.js'
 export type { StreamableHttpForwarderOptions } from './upstream/index.js'
 export { SseUpstreamForwarder } from './upstream/index.js'
 export type { SseUpstreamForwarderOptions } from './upstream/index.js'

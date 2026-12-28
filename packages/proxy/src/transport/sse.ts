@@ -17,18 +17,37 @@ import {
 } from '../mcp/session-resolver.js'
 import { isJsonContentType } from './content-type.js'
 import { buildForwardHeaders } from './forward-headers.js'
+import {
+  BodyBudget,
+  createBodyGate,
+  DEFAULT_MAX_BODY_BYTES,
+  holdBodyUntil,
+  jsonRpcRefusal,
+} from './body-gate.js'
 import { createOriginGuard } from './origin-guard.js'
 import { normalizeUpstreamOutcome } from './response-normalizer.js'
-
-const encoder = new TextEncoder()
+import { slicesOf } from './send-answer.js'
+import {
+  DEFAULT_MAX_RESPONSE_BYTES,
+  ResponseBudget,
+  SMALL_RESPONSE_BYTES,
+} from '../upstream/response-budget.js'
+import type { ResponseLease } from '../upstream/response-budget.js'
+import { serializeAnswer } from '../upstream/discarded-response.js'
+import { displayCap } from '../util/display-cap.js'
 
 const MCP_SESSION_HEADER = 'mcp-session-id'
 
-// Stale-session sweeper tuning. Mirrors the dashboard SSE sweep in
-// dashboard/api.ts: a session that has not had a successful write in
-// STALE_THRESHOLD_MS (~3 missed heartbeats at 30s cadence) is evicted so
-// the session map cannot grow unboundedly when clients disappear without
-// a clean abort signal.
+// Stale-session sweeper tuning. A session whose lastActivity is older than
+// STALE_THRESHOLD_MS is evicted (the map entry dropped and the writer
+// closed) so the session map cannot grow unboundedly when clients
+// disappear without a clean abort signal. lastActivity is set when the
+// session is created and refreshed at every write ATTEMPT in
+// writeSessionEvent, before the write settles, not on success. The
+// dashboard SSE sweep in dashboard/api.ts lands on the same numbers at its
+// 30 s heartbeat default (a 90 s threshold, a 60 s sweep) but derives them
+// from that heartbeat, heartbeats its connections, and refreshes lastWrite
+// only when a write completes, so this block is not a mirror of that one.
 const STALE_THRESHOLD_MS = 90_000
 const SWEEP_INTERVAL_MS = 60_000
 
@@ -43,10 +62,11 @@ const SWEEP_INTERVAL_MS = 60_000
 // disables the cap silently disables a governance control.
 //
 // Do NOT add a periodic keepalive/heartbeat write to the downstream /sse
-// stream. lastActivity is refreshed only on successful writes, so a
-// held-open unproven session goes idle and is swept within
-// STALE_THRESHOLD_MS + SWEEP_INTERVAL_MS; a heartbeat would refresh it
-// forever and let held-open connections pin the cap indefinitely.
+// stream. lastActivity is refreshed only when writeSessionEvent attempts a
+// write, and a held-open unproven session receives no writes at all, so it
+// goes idle and is swept within STALE_THRESHOLD_MS + SWEEP_INTERVAL_MS; a
+// heartbeat would refresh it forever and let held-open connections pin the
+// cap indefinitely.
 const MAX_CONCURRENT_SESSIONS = 1024
 
 // Cap-refusal log window. Deliberately time-based, unlike the origin
@@ -58,8 +78,10 @@ const MAX_CONCURRENT_SESSIONS = 1024
 const REFUSAL_LOG_WINDOW_MS = 10_000
 
 interface SseSession {
-  writer: WritableStreamDefaultWriter<Uint8Array>
+  readonly writer: WritableStreamDefaultWriter<Uint8Array>
   lastActivity: number
+  /** Settles when every event handed over so far has been written or has failed. */
+  written: Promise<void>
 }
 
 /** Options for SSE route request-forwarding behavior. */
@@ -68,6 +90,12 @@ export interface SseRouteOptions {
   readonly forwardHeadersAllowlist?: readonly string[]
   /** Origins allowed to send an `Origin` header (issue #213). Default: none. */
   readonly allowedOrigins?: readonly string[]
+  /** Largest accepted request body, in bytes. Default: 4 MiB. */
+  readonly maxBodyBytes?: number
+  /** Bytes in flight, shared with the port's other routes. Default: this route's own. */
+  readonly bodyBudget?: BodyBudget
+  /** Answer bytes in flight, shared with every door and upstream. Default: this route's own. */
+  readonly responseBudget?: ResponseBudget
   /** Compiled session identity chain (issue #218). Default: the schema default chain. */
   readonly session?: CompiledSessionIdentity
   /**
@@ -88,9 +116,13 @@ const ssePostQuerySchema = z.object({
   sessionId: z.string().min(1),
 })
 
-/** Format an SSE event string. */
-function sseEvent(event: string, data: string): string {
-  return `event: ${event}\ndata: ${data}\n\n`
+/** The writes that make up one SSE event: a single one when it is small. */
+function sseEvent(event: string, data: Buffer): readonly Buffer[] {
+  const head = Buffer.from(`event: ${event}\ndata: `)
+  const end = Buffer.from('\n\n')
+  return data.length <= SMALL_RESPONSE_BYTES
+    ? [Buffer.concat([head, data, end])]
+    : [head, ...slicesOf(data), end]
 }
 
 /**
@@ -106,6 +138,8 @@ export function createSseRoute(forwarder: McpForwarder, options: SseRouteOptions
   const sessionIdentity = options.session ?? DEFAULT_SESSION_IDENTITY
   const maxConcurrentSessions = options.maxConcurrentSessions ?? MAX_CONCURRENT_SESSIONS
   const routeLabel = options.routeLabel ?? '/sse'
+  const responseBudget =
+    options.responseBudget ?? ResponseBudget.forMaxResponse(DEFAULT_MAX_RESPONSE_BYTES)
 
   // Time-based cap-refusal throttle: the first refusal logs immediately,
   // then at most one summary per window carrying the cumulative count.
@@ -123,21 +157,64 @@ export function createSseRoute(forwarder: McpForwarder, options: SseRouteOptions
     )
   }
 
-  // Hono runs middleware in registration order — the guard must stay above
-  // the handlers or it never runs for matched requests.
+  // Hono runs middleware in registration order — the guard and the gate must
+  // stay above the handlers or they never run for matched requests, and the
+  // guard comes first so a disallowed Origin is refused whatever it sends.
   app.use('*', createOriginGuard(options.allowedOrigins ?? []))
+  const maxBytes = options.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES
+  app.use(
+    '*',
+    createBodyGate({
+      maxBytes,
+      budget: options.bodyBudget ?? BodyBudget.forMaxBody(maxBytes),
+      label: routeLabel,
+      refusalBody: jsonRpcRefusal,
+    }),
+  )
 
-  const writeSessionEvent = (sessionId: string, eventPayload: string): void => {
-    const session = sessions.get(sessionId)
-    if (!session) return
-    session.lastActivity = Date.now()
-
-    void session.writer.write(encoder.encode(eventPayload)).catch(() => {
-      sessions.delete(sessionId)
-      void session.writer.close().catch(() => {
-        // Expected if the writer is already closed.
-      })
+  /** Drop a session and fail whatever was still being written to it. */
+  const endSession = (sessionId: string, writer: WritableStreamDefaultWriter<Uint8Array>): void => {
+    sessions.delete(sessionId)
+    void writer.abort(new Error('SSE session ended')).catch(() => {
+      // Expected if the writer is already closed.
     })
+  }
+
+  /**
+   * Queue an event behind the ones already being written, so the slices of
+   * two answers never mix. The answer stays counted on `lease` until the
+   * client has taken it, and this releases it in every case.
+   */
+  const writeSessionEvent = (
+    sessionId: string,
+    event: string,
+    data: Buffer,
+    lease: ResponseLease,
+  ): void => {
+    const session = sessions.get(sessionId)
+    if (!session) {
+      lease.release()
+      return
+    }
+    session.lastActivity = Date.now()
+    const end = (): void => {
+      endSession(sessionId, session.writer)
+    }
+
+    const write = async (): Promise<void> => {
+      await lease.send(data.length, end)
+      for (const slice of sseEvent(event, data)) {
+        await session.writer.write(slice)
+        lease.progress()
+        session.lastActivity = Date.now()
+      }
+    }
+    session.written = session.written
+      .then(write)
+      .catch(end)
+      .finally(() => {
+        lease.release()
+      })
   }
 
   const sweepInterval = setInterval(() => {
@@ -170,18 +247,19 @@ export function createSseRoute(forwarder: McpForwarder, options: SseRouteOptions
     const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>()
     const writer = writable.getWriter()
 
-    sessions.set(sessionId, { writer, lastActivity: Date.now() })
+    sessions.set(sessionId, { writer, lastActivity: Date.now(), written: Promise.resolve() })
 
     // Send the endpoint event so the client knows where to POST
-    const endpointData = sseEvent('endpoint', `?sessionId=${sessionId}`)
-    writeSessionEvent(sessionId, endpointData)
+    writeSessionEvent(
+      sessionId,
+      'endpoint',
+      Buffer.from(`?sessionId=${sessionId}`),
+      responseBudget.lease(),
+    )
 
     // Clean up on disconnect
     c.req.raw.signal.addEventListener('abort', () => {
-      sessions.delete(sessionId)
-      void writer.close().catch(() => {
-        // Expected on client disconnect — writer already closed
-      })
+      endSession(sessionId, writer)
     })
 
     return new Response(readable, {
@@ -261,7 +339,9 @@ export function createSseRoute(forwarder: McpForwarder, options: SseRouteOptions
       sessionIdentity,
     )
 
-    // Build MCP request
+    // Build MCP request. What its answer holds is given back when the event
+    // stream has taken it, or below when there is nothing to write.
+    const lease = responseBudget.lease()
     const mcpRequest: McpRequest = {
       jsonrpc: '2.0',
       id,
@@ -271,6 +351,7 @@ export function createSseRoute(forwarder: McpForwarder, options: SseRouteOptions
       transportSessionId,
       headers: forwardHeaders,
       signal: c.req.raw.signal,
+      responseLease: lease,
     }
 
     // JSON-RPC notifications (no id) are fire-and-forget.
@@ -278,36 +359,36 @@ export function createSseRoute(forwarder: McpForwarder, options: SseRouteOptions
     // return 202 Accepted with an empty body.
     if (id === undefined) {
       const notificationRequest: McpRequest = { ...mcpRequest, signal: undefined }
-      void forwarder.forward(notificationRequest).catch((err: unknown) => {
-        const message = err instanceof Error ? err.message : String(err)
-        // eslint-disable-next-line no-console -- operational error logging
-        console.error(`[helio] Upstream notification forward failed (${method}): ${message}`)
-      })
+      const work = forwarder
+        .forward(notificationRequest)
+        .catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err)
+          // eslint-disable-next-line no-console -- operational error logging
+          console.error(
+            `[helio] Upstream notification forward failed (${displayCap(method)}): ${message}`,
+          )
+        })
+        .finally(() => {
+          lease.release()
+        })
+      holdBodyUntil(c, work)
       return c.body(null, 202)
     }
 
-    // Forward to upstream
-    let result
+    let bytes: Buffer
     try {
-      result = await forwarder.forward(mcpRequest)
+      const { response, serialized } = await forwarder.forward(mcpRequest)
+      const outcome = normalizeUpstreamOutcome({ requestId: id, upstreamResponse: response })
+      bytes = serialized && !outcome.wrapped ? serialized : serializeAnswer(outcome.body)
     } catch (err) {
       const forwardingError = err instanceof Error ? err : new Error(String(err))
       // eslint-disable-next-line no-console -- operational error logging
       console.error('[helio] Upstream forwarding failed:', forwardingError.message)
-      const normalized = normalizeUpstreamOutcome({ requestId: id, forwardingError })
-      const errorEvent = sseEvent('message', JSON.stringify(normalized.body))
-      writeSessionEvent(sessionId, errorEvent)
-      return c.body(null, 202)
+      bytes = serializeAnswer(normalizeUpstreamOutcome({ requestId: id, forwardingError }).body)
     }
 
     // Write response to SSE stream
-    const normalized = normalizeUpstreamOutcome({
-      requestId: id,
-      upstreamResponse: result.response,
-    })
-    const messageEvent = sseEvent('message', JSON.stringify(normalized.body))
-    writeSessionEvent(sessionId, messageEvent)
-
+    writeSessionEvent(sessionId, 'message', bytes, lease)
     return c.body(null, 202)
   })
 
