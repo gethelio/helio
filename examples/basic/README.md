@@ -12,7 +12,7 @@ A minimal Helio configuration that logs everything, denies destructive operation
 
 ## Prerequisites
 
-- Node.js 22+
+- Node.js 24+
 - `jq` (optional) for pretty-printing JSON command output. If unavailable, remove `| jq` from curl commands.
 - Build the proxy from the repo root:
 
@@ -29,11 +29,11 @@ pnpm start
 
 This starts:
 
-1. A local MCP echo server on port 8080 (5 demo tools)
+1. A local MCP echo server on port 8080 (7 demo tools)
 2. The Helio proxy on port 3000
 3. The dashboard on port 3100
 
-> **Note:** All examples use the same ports (8080, 3000, 3100). Stop any running example before starting another.
+> **Note:** This example uses ports 8080, 3000, and 3100. Stop any running example before starting another.
 
 ## Try It Out
 
@@ -85,6 +85,7 @@ Navigate to [http://localhost:3100](http://localhost:3100) to see (no login prom
 - **Audit**: Searchable log of every action with full details
 - **Approvals**: Pending approval queue (empty in this example)
 - **Limits**: Rate and spend limit status (none configured in this example)
+- **Budgets**: Named cross-tool spend pots (none configured in this example)
 - **Analytics**: Charts showing action volume, decision breakdown, and top tools
 
 ## Configuration Walkthrough
@@ -112,45 +113,31 @@ listen:
 Where the Helio proxy listens. Point your MCP client here instead of directly at the upstream server.
 
 ```yaml
-dashboard:
-  enabled: true
-  port: 3100
-  allow_open_mode: true
-```
-
-The web dashboard for real-time visibility. Served on a separate port. This example intentionally uses local open mode (`allow_open_mode: true`) so `pnpm start` works without secret setup; keep this loopback-only.
-
-```yaml
 policies:
   default: allow
   flag_destructive: log
+  rules:
+    - name: block-destructive
+      match:
+        annotations:
+          destructiveHint: true
+      action: deny
+      feedback:
+        message: 'Destructive operations are blocked by policy.'
+        suggestion: 'Use a non-destructive alternative or request manual action.'
+
+    - name: allow-reads
+      match:
+        annotations:
+          readOnlyHint: true
+      action: allow
 ```
 
-`default: allow` means any tool call that doesn't match a rule is permitted. `flag_destructive: log` adds an audit flag when tools have `destructiveHint: true` (even if they're explicitly denied by a rule).
+`default: allow` means any tool call that doesn't match a rule is permitted. `flag_destructive: log` marks the audit record (`flagged_destructive: true`) of a call no rule matched when the tool is destructive, by its own `destructiveHint: true` or by the MCP default for an omitted hint; a call `block-destructive` already denied is not marked. In this config the first rule matches every such tool, so no row carries the flag.
 
-```yaml
-rules:
-  - name: block-destructive
-    match:
-      annotations:
-        destructiveHint: true
-    action: deny
-    feedback:
-      message: 'Destructive operations are blocked by policy.'
-      suggestion: 'Use a non-destructive alternative or request manual action.'
-```
+The `rules:` array is nested inside the `policies:` section. The first rule, `block-destructive`, denies any tool with `destructiveHint: true` in its MCP annotations; its `feedback` block provides structured self-repair information to the calling agent.
 
-First rule evaluated. Any tool with `destructiveHint: true` in its MCP annotations is denied. The `feedback` block provides structured self-repair information to the calling agent.
-
-```yaml
-- name: allow-reads
-  match:
-    annotations:
-      readOnlyHint: true
-  action: allow
-```
-
-Explicitly allows read-only tools. This is redundant with `default: allow` but demonstrates the pattern — in production you'd typically use `default: deny` and explicitly allow specific tools.
+The `allow-reads` rule explicitly allows read-only tools. Against this echo server it allows what `default: allow` already allows, because `get_weather` also sets `destructiveHint: false`; a tool that sets only `readOnlyHint: true` is destructive by MCP default and is denied by the first rule before `allow-reads` is reached. The rule demonstrates the pattern; in production you'd typically use `default: deny` and explicitly allow specific tools.
 
 ```yaml
 approval:
@@ -172,7 +159,18 @@ audit:
 
 Every tool call is recorded to a local SQLite database. `include_responses: true` captures the full upstream response (set to `false` for privacy-sensitive deployments). Records older than 90 days are automatically cleaned up.
 
+```yaml
+dashboard:
+  enabled: true
+  port: 3100
+  # Local demo mode: allow unauthenticated dashboard access on loopback only.
+  allow_open_mode: true
+```
+
+The web dashboard for real-time visibility. Served on a separate port. This example intentionally uses local open mode (`allow_open_mode: true`) so `pnpm start` works without secret setup; keep this loopback-only.
+
 ## Next Steps
 
 - [Slack Approvals](../slack-approvals/) — Route sensitive actions to Slack for human approval
 - [Spend Limits](../spend-limits/) — Cap monetary spend across payment tools
+- [Budgets](../budgets/) — One cross-tool budget with break-glass overage approvals

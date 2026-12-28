@@ -12,7 +12,7 @@ pip install helio-client
 
 ## Quick Start
 
-The proxy prints a per-boot SDK token to stderr on startup (`SDK token (pass as HELIO_SDK_TOKEN env var to your SDK clients): ...`). Export it in the environment where your SDK client runs — the client reads `HELIO_SDK_TOKEN` automatically and attaches it as `Authorization: Bearer <token>` on every sideband call. Without it, requests to the proxy sideband are rejected with `401`.
+When the proxy runs with `sdk.enabled: true` (off by default), it prints a per-boot SDK token to stderr on startup (`SDK token (generated per-boot HELIO_SDK_TOKEN; pass as HELIO_SDK_TOKEN env var to your SDK clients): ...`); if the proxy's environment already has `HELIO_SDK_TOKEN` set, that value is reused instead and not echoed. Export the same token in the environment where your SDK client runs — the client reads `HELIO_SDK_TOKEN` automatically and attaches it as `Authorization: Bearer <token>` on every sideband call. Without it, requests to the proxy sideband are rejected with `401`.
 
 ```bash
 export HELIO_SDK_TOKEN=<token-from-proxy-startup-logs>
@@ -90,6 +90,8 @@ Caught error types:
 | `proxy_url` | `http://127.0.0.1:3200` | Sideband API base URL |
 | `session_id` | Auto-generated UUID | Correlation key for evidence/context |
 | `timeout` | `5.0` | HTTP request timeout in seconds |
+
+**Correlating with MCP traffic:** `session_id` is the canonical correlation key between the SDK and the proxy's MCP door. Give the SDK an **explicit** `session_id` and send the same value as the `x-helio-session-id` header on every MCP request — the default [session identity](https://github.com/gethelio/helio/blob/main/docs/configuration.md#session) chain resolves it with zero proxy configuration. The auto-generated UUID default cannot satisfy evidence or dependency gates on its own: the proxy never sees it on the MCP side, so gated calls fail closed until both sides share one id.
 
 ## Constraints
 

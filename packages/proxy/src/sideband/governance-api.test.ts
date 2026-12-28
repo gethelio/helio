@@ -2,7 +2,16 @@ import { describe, it, expect, afterEach } from 'vitest'
 import { createSidebandApp } from '../evidence/api.js'
 import { EvidenceStore } from '../evidence/store.js'
 import { GovernanceService } from './governance-service.js'
+import { BudgetEngine } from '../budget/engine.js'
+import type { BudgetLedgerSink } from '../budget/engine.js'
+import { BudgetLedger } from '../budget/ledger.js'
+import { compileBudgets } from '../budget/parser.js'
 import { compilePolicies } from '../policy/parser.js'
+import { ApprovalRouter } from '../approval/router.js'
+import { ApprovalQueue } from '../approval/queue.js'
+import type { AuditRecordInput } from '../audit/types.js'
+import type { AuditWriter } from '../audit/writer.js'
+import { auditBackedDb } from '../__tests__/helpers/audit-backed-db.js'
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -13,6 +22,7 @@ const ADAPTER_TOKEN = 'adapter-token-bbbbbbbbbbbb'
 
 function setup(opts?: {
   withGovernance?: boolean
+  withApprovals?: boolean
   tokens?: boolean
   policy?: Parameters<typeof compilePolicies>[0]
 }) {
@@ -25,12 +35,21 @@ function setup(opts?: {
     },
   ).policy
 
+  const approvalRouter = opts?.withApprovals
+    ? new ApprovalRouter({
+        defaultTimeoutMs: 300_000,
+        defaultOnTimeout: 'deny',
+        channels: new Map(),
+        queue: new ApprovalQueue({ cleanupIntervalMs: 0 }),
+      })
+    : undefined
+
   const governance =
     opts?.withGovernance === false
       ? undefined
       : // Wire the same EvidenceStore into the service, mirroring production
         // (cli.ts) so the /audit evidence path is exercised end-to-end.
-        new GovernanceService({ policy, sweepIntervalMs: 0, evidenceStore: store })
+        new GovernanceService({ policy, sweepIntervalMs: 0, evidenceStore: store, approvalRouter })
 
   const app = createSidebandApp(store, {
     token: opts?.tokens ? SDK_TOKEN : undefined,
@@ -104,6 +123,63 @@ describe('sideband governance routes', () => {
 
     const allowed = await ctx.post('/evaluate', evalBody({ metadata: { channel_id: 'C2' } }))
     expect(((await allowed.json()) as { decision: string }).decision).toBe('allow')
+  })
+
+  it('carries configured rule feedback on a dry_run decision end-to-end', async () => {
+    const ctx = setup({
+      policy: {
+        default: 'allow',
+        dry_run: false,
+        rules: [
+          {
+            name: 'shadow-send',
+            match: { tool: 'send' },
+            action: 'dry_run',
+            feedback: { message: 'Shadow mode: send would be governed' },
+          },
+        ],
+      },
+    })
+    store = ctx.store
+    governance = ctx.governance ?? null
+    const res = await ctx.post('/evaluate', evalBody())
+    expect(res.status).toBe(200)
+    const json = (await res.json()) as { decision: string; feedback?: { message: string } }
+    expect(json.decision).toBe('dry_run')
+    expect(json.feedback).toStrictEqual({ message: 'Shadow mode: send would be governed' })
+  })
+
+  it('carries configured rule feedback on a require_approval decision end-to-end', async () => {
+    const ctx = setup({
+      withApprovals: true,
+      policy: {
+        default: 'allow',
+        dry_run: false,
+        rules: [
+          {
+            name: 'approve-send',
+            match: { tool: 'send' },
+            action: 'require_approval',
+            feedback: { message: 'Manager sign-off required', suggestion: 'Ask in #ops' },
+          },
+        ],
+      },
+    })
+    store = ctx.store
+    governance = ctx.governance ?? null
+    const res = await ctx.post('/evaluate', evalBody())
+    expect(res.status).toBe(200)
+    const json = (await res.json()) as {
+      decision: string
+      feedback?: { message: string; suggestion?: string }
+      approval?: { id: string }
+    }
+    expect(json.decision).toBe('require_approval')
+    expect(json.feedback).toStrictEqual({
+      message: 'Manager sign-off required',
+      suggestion: 'Ask in #ops',
+    })
+    expect(json.approval?.id).toBeTruthy()
   })
 
   it('denies a matching install through /install-scan end-to-end (deny_install)', async () => {
@@ -379,5 +455,195 @@ describe('sideband governance routes', () => {
     })
     expect(res.status).toBe(413)
     expect(((await res.json()) as { error: string }).error).toBe('request_body_too_large')
+  })
+})
+
+describe('POST /evaluate — budget_exceeded over HTTP (issue #14)', () => {
+  it('returns the budget decision, limits block, and feedback through the route layer', async () => {
+    const policy = compilePolicies({ default: 'allow', dry_run: false, rules: [] }).policy
+    const budgetEngine = new BudgetEngine({
+      budgets: compileBudgets([
+        {
+          name: 'cap',
+          limit: 10,
+          currency: 'USD',
+          window: '24h',
+          key: 'global',
+          on_exceed: 'deny',
+          contributors: [{ match: { tool: 'send' }, field: '$.amount' }],
+        },
+      ]),
+      cleanupIntervalMs: 0,
+    })
+    const governance = new GovernanceService({ policy, budgetEngine, sweepIntervalMs: 0 })
+    const store = new EvidenceStore()
+    const app = createSidebandApp(store, { governance })
+
+    const res = await app.request('/evaluate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        origin: 'openclaw',
+        tool: { name: 'send' },
+        arguments: { amount: 50 },
+      }),
+    })
+
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body['decision']).toBe('budget_exceeded')
+    const limits = body['limits'] as { budgets: Array<Record<string, unknown>> }
+    expect(limits.budgets[0]?.['name']).toBe('cap')
+    expect(limits.budgets[0]?.['reset_at_ms']).toBeDefined()
+    const feedback = body['feedback'] as { message: string }
+    expect(feedback.message).toContain('"cap"')
+
+    budgetEngine.close()
+    governance.close()
+    store.close()
+  })
+
+  it('a budget ledger fault maps to a 500 on /audit; the adapter retry gets 201 (PR 2)', async () => {
+    const policy = compilePolicies({ default: 'allow', dry_run: false, rules: [] }).policy
+    const db = auditBackedDb()
+    const ledger = new BudgetLedger({ database: db })
+    let failNext = true
+    const failOnce: BudgetLedgerSink = {
+      commitAll: (rows) => {
+        if (failNext) {
+          failNext = false
+          throw new Error('disk full')
+        }
+        ledger.commitAll(rows)
+      },
+    }
+    const budgetEngine = new BudgetEngine({
+      budgets: compileBudgets([
+        {
+          name: 'cap',
+          limit: 100,
+          currency: 'USD',
+          window: '24h',
+          key: 'global',
+          on_exceed: 'deny',
+          contributors: [{ match: { tool: 'send' }, field: '$.amount' }],
+        },
+      ]),
+      cleanupIntervalMs: 0,
+      ledger: failOnce,
+    })
+    const governance = new GovernanceService({ policy, budgetEngine, sweepIntervalMs: 0 })
+    const store = new EvidenceStore()
+    const app = createSidebandApp(store, { governance })
+    const post = (path: string, body: unknown) =>
+      app.request(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+
+    const evalRes = await post('/evaluate', {
+      origin: 'openclaw',
+      tool: { name: 'send' },
+      arguments: { amount: 30 },
+    })
+    const evaluationId = ((await evalRes.json()) as Record<string, unknown>)['evaluation_id']
+
+    // First /audit: the durable write fails → 500, nothing committed, the
+    // pending entry survives for the idempotent retry.
+    const failed = await post('/audit', { evaluation_id: evaluationId, status: 'success' })
+    expect(failed.status).toBe(500)
+    const countRows = () =>
+      (db.prepare('SELECT COUNT(*) AS count FROM budget_events').get() as { count: number }).count
+    expect(countRows()).toBe(0)
+
+    const retry = await post('/audit', { evaluation_id: evaluationId, status: 'success' })
+    expect(retry.status).toBe(201)
+    expect(countRows()).toBe(1)
+
+    budgetEngine.close()
+    governance.close()
+    store.close()
+  })
+
+  it('a post-commit fault maps to a 500; the unretried expiry lands under the committed id (issue #149)', async () => {
+    const policy = compilePolicies({ default: 'allow', dry_run: false, rules: [] }).policy
+    let time = 1_000_000
+    const db = auditBackedDb()
+    const ledger = new BudgetLedger({ database: db })
+    const budgetEngine = new BudgetEngine({
+      budgets: compileBudgets([
+        {
+          name: 'cap',
+          limit: 100,
+          currency: 'USD',
+          window: '24h',
+          key: 'global',
+          on_exceed: 'deny',
+          contributors: [{ match: { tool: 'send' }, field: '$.amount' }],
+        },
+      ]),
+      now: () => time,
+      cleanupIntervalMs: 0,
+      ledger,
+    })
+    const store = new EvidenceStore({ cleanupIntervalMs: 0 })
+    let failNext = true
+    const originalRecord = store.recordToolCall.bind(store)
+    store.recordToolCall = (...args: Parameters<EvidenceStore['recordToolCall']>) => {
+      if (failNext) {
+        failNext = false
+        throw new Error('disk full')
+      }
+      originalRecord(...args)
+    }
+    const captured: Array<{ id: string | undefined; kind: string }> = []
+    const capturingWriter = {
+      push: (record: AuditRecordInput, id?: string) =>
+        captured.push({ id, kind: record.record_kind }),
+      pushImmediate: (record: AuditRecordInput, id?: string) =>
+        captured.push({ id, kind: record.record_kind }),
+    } as unknown as AuditWriter
+    const governance = new GovernanceService({
+      policy,
+      budgetEngine,
+      evidenceStore: store,
+      auditWriter: capturingWriter,
+      now: () => time,
+      ttlMs: 600_000,
+      sweepIntervalMs: 0,
+    })
+    const app = createSidebandApp(store, { governance })
+    const post = (path: string, body: unknown) =>
+      app.request(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+
+    const evalRes = await post('/evaluate', {
+      origin: 'openclaw',
+      session_id: 's1',
+      tool: { name: 'send' },
+      arguments: { amount: 30 },
+    })
+    const evaluationId = ((await evalRes.json()) as Record<string, unknown>)['evaluation_id']
+
+    // Commit lands, finalization dies → 500 the adapter could retry.
+    const failed = await post('/audit', { evaluation_id: evaluationId, status: 'success' })
+    expect(failed.status).toBe(500)
+    const row = db.prepare('SELECT * FROM budget_events').get() as Record<string, unknown>
+    expect(row['audit_record_id']).toBeTruthy()
+
+    // No retry: the evaluation ages out.
+    time += 600_001
+    governance.sweep()
+
+    const expired = captured.find((c) => c.kind === 'evaluation_expired')
+    expect(expired?.id).toBe(row['audit_record_id'])
+
+    budgetEngine.close()
+    governance.close()
+    store.close()
   })
 })

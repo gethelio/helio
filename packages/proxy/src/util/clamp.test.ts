@@ -22,6 +22,21 @@ describe('clamp', () => {
     expect(clamp(1, 1, 100)).toBe(1)
     expect(clamp(100, 1, 100)).toBe(100)
   })
+
+  it('returns min for NaN', () => {
+    expect(clamp(NaN, 1, 100)).toBe(1)
+  })
+
+  it('returns the bound on its side for an infinite value', () => {
+    // A caller that asks for everything gets the cap, not a single record.
+    expect(clamp(Infinity, 1, 100)).toBe(100)
+    expect(clamp(-Infinity, 1, 100)).toBe(1)
+  })
+
+  it('floors fractional input', () => {
+    expect(clamp(2.5, 1, 100)).toBe(2)
+    expect(clamp(0.5, 1, 100)).toBe(1)
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -62,6 +77,8 @@ describe('clampInt', () => {
 
   it('clamps above-max input down to max', () => {
     expect(clampInt('10000', 50, 1, 1000)).toBe(1000)
+    // parseInt gives Infinity for a number this long.
+    expect(clampInt('9'.repeat(400), 50, 1, 1000)).toBe(1000)
   })
 
   it('truncates float-like strings via parseInt semantics', () => {

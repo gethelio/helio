@@ -23,6 +23,7 @@ describe('Streamable HTTP session-enforcing upstream', () => {
         url: `http://127.0.0.1:${String(upstreamPort)}/mcp`,
         transport: 'streamable-http',
         request_timeout: '30s',
+        max_response: '8mb',
       },
     })
     const built = await createForwarderFromConfig(config)
@@ -31,7 +32,7 @@ describe('Streamable HTTP session-enforcing upstream', () => {
       built.forwarder,
       compilePolicies({ default: 'allow', dry_run: false, rules: [] }).policy,
     )
-    proxy = startOnDynamicPort(createApp(config, governedForwarder))
+    proxy = await startOnDynamicPort(createApp(config, governedForwarder))
     proxyUrl = `http://127.0.0.1:${String(proxy.port)}/mcp`
   })
 

@@ -21,9 +21,12 @@ function defaultProps() {
       record_kind: '',
       channel: '',
       sender: '',
+      upstream: '',
+      session_source: '',
     },
     setFilter: vi.fn(),
     setBulkFilters: vi.fn(),
+    hasAttributedRows: false,
   } as const
 }
 
@@ -109,10 +112,13 @@ describe('AuditFilterBar', () => {
 
   it('shows custom date inputs when Custom is clicked', () => {
     render(<AuditFilterBar {...defaultProps()} />)
+    expect(screen.queryByText('entered in your local time; rows show UTC')).toBeNull()
     fireEvent.click(screen.getByText('Custom'))
     const dateInputs = screen.getAllByDisplayValue('')
     // At minimum the two datetime-local inputs are present
     expect(dateInputs.length).toBeGreaterThanOrEqual(2)
+    // The inputs are the browser's local control; the hint beside them says so.
+    expect(screen.getByText('entered in your local time; rows show UTC')).toBeTruthy()
   })
 
   it('renders export button and dropdown', () => {
@@ -195,9 +201,87 @@ describe('AuditFilterBar', () => {
     expect(props.setBulkFilters).toHaveBeenCalledWith({ from: '', to: '' })
   })
 
+  it('renders the upstream input when the current page has attributed rows (issue #297)', () => {
+    const setFilter = vi.fn()
+    renderBar({ setFilter, hasAttributedRows: true })
+    const input = screen.getByPlaceholderText('Filter by upstream…')
+    fireEvent.change(input, { target: { value: 'alpha' } })
+    expect(setFilter).toHaveBeenCalledWith('upstream', 'alpha')
+  })
+
+  it('hides the upstream input for all-null data with no filter set (issue #297)', () => {
+    renderBar()
+    expect(screen.queryByPlaceholderText('Filter by upstream…')).toBeNull()
+  })
+
+  it('keeps the upstream input rendered when its filter matches zero rows (issue #297)', () => {
+    // The disappearing-control trap: filtering to a door with no rows must
+    // not hide the control that caused the empty result set.
+    renderBar({ filters: { upstream: 'ghost' } })
+    expect(screen.getByPlaceholderText('Filter by upstream…')).toBeTruthy()
+  })
+
+  it('renders the session source select with the five identity sources (issue #250)', () => {
+    const setFilter = vi.fn()
+    renderBar({ setFilter })
+    expect(screen.getByRole('option', { name: 'All Sources' })).toBeTruthy()
+    for (const value of ['header', 'meta', 'legacy_header', 'transport', 'sideband']) {
+      expect(screen.getByRole('option', { name: value })).toBeTruthy()
+    }
+    const select = screen.getByLabelText('Session Source')
+    fireEvent.change(select, { target: { value: 'legacy_header' } })
+    expect(setFilter).toHaveBeenCalledWith('session_source', 'legacy_header')
+  })
+
+  it('includes upstream and session_source in the export URL (issues #297/#250)', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response('[]', {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    const createObjectURLMock = vi.fn(() => 'blob:http://localhost/fake')
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: createObjectURLMock,
+      revokeObjectURL: vi.fn(),
+    })
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => undefined)
+
+    renderBar({ filters: { upstream: 'alpha', session_source: 'header' } })
+    fireEvent.click(screen.getByText('Export'))
+    fireEvent.click(screen.getByText('Export JSON'))
+
+    await waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('upstream=alpha'))
+    })
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('session_source=header'))
+
+    clickSpy.mockRestore()
+  })
+
   it('exposes an Install Denied block-reason option (#16)', () => {
     renderBar()
     expect(screen.getByRole('option', { name: 'Install Denied' })).toBeTruthy()
+  })
+
+  it('exposes a Header Mismatch block-reason option and applies its filter value (#226)', () => {
+    const setFilter = vi.fn()
+    renderBar({ setFilter })
+    const option = screen.getByRole('option', { name: 'Header Mismatch' })
+    expect(option.getAttribute('value')).toBe('header_mismatch')
+    const select = option.closest('select')
+    if (!select) throw new Error('Header Mismatch option not inside a select')
+    fireEvent.change(select, { target: { value: 'header_mismatch' } })
+    expect(setFilter).toHaveBeenCalledWith('reason', 'header_mismatch')
+  })
+
+  it('exposes a Tool Name Too Long block-reason option', () => {
+    renderBar()
+    const option = screen.getByRole('option', { name: 'Tool Name Too Long' })
+    expect(option.getAttribute('value')).toBe('tool_name_too_long')
   })
 
   it('renders an origin free-text input and a record-kind select, calling setFilter (#16)', () => {
@@ -207,6 +291,28 @@ describe('AuditFilterBar', () => {
     expect(setFilter).toHaveBeenCalledWith('origin', 'some_future_adapter')
     fireEvent.change(screen.getByLabelText('Record Kind'), { target: { value: 'install_scan' } })
     expect(setFilter).toHaveBeenCalledWith('record_kind', 'install_scan')
+    fireEvent.change(screen.getByLabelText('Record Kind'), { target: { value: 'policy_reload' } })
+    expect(setFilter).toHaveBeenCalledWith('record_kind', 'policy_reload')
+  })
+
+  it('exposes a Kill Switch record-kind option and applies its filter value (#402)', () => {
+    const setFilter = vi.fn()
+    renderBar({ setFilter })
+    const option = screen.getByRole('option', { name: 'Kill Switch' })
+    expect(option.getAttribute('value')).toBe('kill_switch')
+    fireEvent.change(screen.getByLabelText('Record Kind'), { target: { value: 'kill_switch' } })
+    expect(setFilter).toHaveBeenCalledWith('record_kind', 'kill_switch')
+  })
+
+  it('exposes a Simulation record-kind option and applies its filter value (#490)', () => {
+    const setFilter = vi.fn()
+    renderBar({ setFilter })
+    const option = screen.getByRole('option', { name: 'Simulation' })
+    expect(option.getAttribute('value')).toBe('policy_simulation')
+    fireEvent.change(screen.getByLabelText('Record Kind'), {
+      target: { value: 'policy_simulation' },
+    })
+    expect(setFilter).toHaveBeenCalledWith('record_kind', 'policy_simulation')
   })
 
   it('renders channel and sender free-text inputs, calling setFilter (#16)', () => {

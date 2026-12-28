@@ -6,8 +6,10 @@ The core governance proxy package. Intercepts MCP `tools/call` requests, evaluat
 
 ```
 src/
-├── cli.ts                   → CLI entry point (helio start/init/validate/export)
+├── cli.ts                   → CLI entry point (helio start/init/validate/secret/config hash/export)
+├── cli-forwarder.ts         → Build upstream McpForwarder from config (streamable-http / sse / stdio)
 ├── server.ts                → Hono app factory + HTTP server lifecycle
+├── shutdown.ts              → Ordered resource teardown (drain traffic doors before clearing governance state)
 ├── index.ts                 → Public API surface (re-exports from all modules)
 ├── version.ts               → VERSION constant (read from package.json)
 ├── crash-drain.ts           → Crash-drain registry: flush buffered state (audit writer) before process.exit
@@ -24,11 +26,17 @@ src/
 │   ├── streamable-http.ts   → Streamable HTTP MCP transport (primary)
 │   ├── sse.ts               → SSE MCP transport (legacy compat)
 │   ├── stdio-wrapper.ts     → Stdio transport for local MCP servers
+│   ├── content-type.ts      → Media type essence match for the inbound JSON requirement (substring matching is a cross-site hole)
 │   ├── forward-headers.ts   → Allowlist for headers crossing the proxy to upstream (authorization + `x-*` allowlist)
 │   └── response-normalizer.ts → Normalize an upstream forwarding outcome (success/error) into a JSON-RPC response
 ├── upstream/
-│   ├── forwarder.ts         → HTTP upstream forwarder (Streamable HTTP)
+│   ├── streamable-http-forwarder.ts → Spec-compliant Streamable HTTP upstream client (JSON + SSE responses, session relay)
+│   ├── forwarder.ts         → Deprecated alias: UpstreamForwarder extends StreamableHttpForwarder
 │   ├── sse-forwarder.ts     → SSE upstream forwarder
+│   ├── upstream-session-manager.ts → Lazy initialize handshake for Helio-internal sessionless requests
+│   ├── merge-headers.ts     → Merge base / forwarded / static upstream headers (static wins)
+│   ├── connection-error.ts  → Operator-facing messages for unreachable upstreams
+│   ├── sse-parse.ts         → SSE chunk parser + JSON-RPC response reader
 │   ├── response.ts          → Response parsing/capture utilities
 │   ├── response-summary.ts  → Response summarization utilities
 │   └── index.ts             → Re-exports
@@ -41,6 +49,7 @@ src/
 │   ├── parser.ts            → YAML config → compiled policy (pre-builds matchers, regexes, durations)
 │   ├── matchers.ts          → Rule matching: tool glob, annotations, input conditions, environment
 │   ├── engine.ts            → First-match-wins policy evaluator
+│   ├── decision-pipeline.ts → Side-effect-free decide() shared by MCP path and sideband governance API
 │   ├── annotation-cache.ts  → Caches tools/list annotations per upstream
 │   ├── governed-forwarder.ts → McpForwarder wrapper that applies policy before forwarding
 │   ├── rate-limiter.ts      → Sliding window rate limiter with injectable clock
@@ -53,9 +62,12 @@ src/
 │   ├── api.ts               → Sideband HTTP API (Hono app on SDK port, bearer-protected)
 │   ├── types.ts             → EvidenceEntry, SessionState, etc.
 │   └── index.ts             → Re-exports
+├── sideband/
+│   ├── governance-service.ts → Engine for hook-based adapters: evaluate / audit / install-scan / native approval resolve
+│   ├── governance-api.ts    → Hono routes for the governance sideband endpoints (Zod-validated)
+│   └── errors.ts            → GovernanceConfigError (fail-closed miswiring, e.g. approval without router)
 ├── feedback/
-│   ├── self-repair.ts       → Structured block feedback builders (discriminated union)
-│   └── index.ts             → Re-exports
+│   └── self-repair.ts       → Structured block feedback builders (discriminated union)
 ├── approval/
 │   ├── types.ts             → ApprovalTicket, ApprovalOutcome, ApprovalStatus, ApprovalChannel interface
 │   ├── queue.ts             → In-memory approval queue (Map, injectable clock, cleanup)
@@ -72,6 +84,13 @@ src/
 │   ├── writer.ts            → AuditWriter: async buffered writer (batch flush to SQLite)
 │   ├── csv.ts               → CSV serialization for audit export
 │   └── index.ts             → Re-exports
+├── budget/
+│   ├── types.ts             → CompiledBudget + contributor/window types
+│   ├── parser.ts            → YAML budgets → compiled budgets (BudgetParseError)
+│   ├── engine.ts            → BudgetEngine: pots, charges, breach decisions, replay/hydrate
+│   ├── ledger.ts            → BudgetLedger: SQLite persistence in the audit DB (budget_* tables)
+│   ├── csv.ts               → CSV serialization for ledger export
+│   └── index.ts             → Re-exports
 ├── dashboard/
 │   ├── api.ts               → createDashboardApp() factory: REST + SSE API on dashboard port
 │   ├── session.ts           → Dashboard auth sessions: secret login, CSRF token issue/verify, TTL cleanup
@@ -79,7 +98,8 @@ src/
 │   └── index.ts             → Re-exports
 ├── util/
 │   ├── clamp.ts             → Numeric clamp + clamped query-int parsing for pagination
-│   └── format-zod-errors.ts → Flatten ZodError issues into `{ path, message }` for CLI/validation output
+│   ├── format-zod-errors.ts → Flatten ZodError issues into `{ path, message }` for CLI/validation output
+│   └── canonical-json.ts    → Deterministic key-sorted JSON (drift fingerprints, /audit idempotency hashes)
 └── __tests__/
     ├── helpers/
     │   ├── mcp-test-server.ts   → Mock MCP server (Hono app with canned JSON-RPC)
@@ -91,15 +111,17 @@ src/
     ├── integration-stdio.test.ts
     ├── integration-governance.test.ts
     ├── integration-sideband.test.ts
+    ├── integration-streamable-http-session.test.ts
+    ├── sideband-shared-limiter.test.ts
     ├── e2e-full.test.ts
     └── e2e-python-sdk-sideband.test.ts
 ```
 
-(`cli.ts` and most behavior-bearing modules have colocated `*.test.ts` unit tests next to them; type-only/barrel files may not. Cross-cutting integration/e2e suites live in `__tests__/`.)
+(`cli.ts` and most behavior-bearing modules have colocated `*.test.ts` unit tests next to them; type-only/barrel files may not. `config-samples-guard.test.ts` exercises `scripts/validate-config-samples.mjs`. Cross-cutting integration/e2e suites live in `__tests__/`.)
 
 ## Build & Entry Points
 
-Two tsup entry points, both ESM targeting Node 22:
+Two tsup entry points, both ESM targeting Node 24:
 
 - `src/index.ts` → `dist/index.js` (library, with `.d.ts`)
 - `src/cli.ts` → `dist/cli.js` (CLI binary, with `#!/usr/bin/env node` banner; no `.d.ts`)
@@ -116,7 +138,7 @@ interface McpForwarder {
 }
 ```
 
-Implementations: `UpstreamForwarder`, `SseUpstreamForwarder`, `StdioForwarder`, `GovernedForwarder` (decorator).
+Implementations: `StreamableHttpForwarder` (preferred; `UpstreamForwarder` is a deprecated alias), `SseUpstreamForwarder`, `StdioForwarder`, `GovernedForwarder` (decorator).
 
 **`CompiledPolicy`** (`policy/types.ts`) — engine-ready policy with pre-built matchers:
 
@@ -208,7 +230,7 @@ The proxy is the single enforcement point for all governance decisions. Security
 ```bash
 pnpm --filter @gethelio/proxy test        # Run all proxy tests (vitest run)
 pnpm --filter @gethelio/proxy test:watch  # Vitest watch mode
-pnpm --filter @gethelio/proxy typecheck   # tsc --noEmit
+pnpm --filter @gethelio/proxy typecheck   # tsc --noEmit && tsc -p scripts/tsconfig.json
 pnpm --filter @gethelio/proxy build       # Build library + CLI (tsup)
 pnpm --filter @gethelio/proxy dev         # Dev mode with watch (tsup --watch)
 pnpm --filter @gethelio/proxy benchmark   # Run performance benchmark (tsx scripts/benchmark.ts)
@@ -226,18 +248,20 @@ pnpm --filter @gethelio/proxy benchmark   # Run performance benchmark (tsx scrip
 
 ## CLI Commands
 
-| Command                                                                                                     | Description                                                                                        |
-| ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `helio start [-c path] [--no-hot-reload]`                                                                   | Load config, compile policies, start proxy server (`--no-hot-reload` disables config-watch reload) |
-| `helio init [-o path] [-f]`                                                                                 | Scaffold helio.yaml with commented defaults                                                        |
-| `helio validate [-c path]`                                                                                  | Validate config + compile policies, report errors/warnings                                         |
-| `helio export [-c path] [-f format] [--tool] [--decision] [--reason] [--session] [--from] [--to] [--limit]` | Export audit records as JSON or CSV                                                                |
+| Command                                                                                                                 | Description                                                                                                                                                            |
+| ----------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `helio start [-c path] [--no-hot-reload]`                                                                               | Load config, compile policies, start proxy server (`--no-hot-reload` disables config-watch reload)                                                                     |
+| `helio init [-o path] [-f] [--sandbox [dir]]`                                                                           | Scaffold helio.yaml with commented defaults, or with --sandbox the sidecar layout (compose.yaml, helio/helio.yaml, helio/README.md) into <dir> (default helio-sandbox) |
+| `helio validate [-c path]`                                                                                              | Validate config + compile policies, report errors/warnings                                                                                                             |
+| `helio secret`                                                                                                          | Generate a dashboard secret and the digest to store as `dashboard.api_secret`, on stdout                                                                               |
+| `helio config hash [-c path]`                                                                                           | Print the SHA-256 of the config file bytes, the value to set as `HELIO_CONFIG_SHA256`, on stdout                                                                       |
+| `helio export [-c path] [-f format] [--budgets] [--tool] [--decision] [--reason] [--session] [--from] [--to] [--limit]` | Export audit records — or one budget's spend ledger via `--budgets <name>` — as JSON or CSV                                                                            |
 
 ## Performance Constraints
 
 These are hard requirements — every change must preserve them:
 
 - Policy evaluation: <1ms
-- Total proxy overhead: <5ms p99
+- Total proxy overhead: <5ms p99 (the benchmark gates on the governed overhead p99 — `proxy_compute_ms`, the pipeline inside the forwarder net of the upstream call)
 - Audit writes: 0ms impact on request path (must be async/non-blocking)
 - Pass-through (non-tool methods): <0.5ms

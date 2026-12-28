@@ -15,8 +15,11 @@ import {
   fetchAuditRecord,
   fetchApprovals,
   fetchLimits,
+  fetchBudgets,
+  fetchBudgetEvents,
   fetchAnalytics,
   fetchEvidence,
+  fetchPolicyStatus,
   approveTicket,
   denyTicket,
   breakGlassTicket,
@@ -222,6 +225,26 @@ describe('read endpoints', () => {
     expect('page' in res).toBe(false)
   })
 
+  it('fetchFeed passes the upstream filter (#297)', async () => {
+    mockFetch.mockReturnValue(okJson({ data: [], total: 0, limit: 200, offset: 0 }))
+    await fetchFeed({ limit: 200, upstream: 'alpha' })
+    expect(calledUrl()).toContain('upstream=alpha')
+  })
+
+  it('fetchFeed passes the session_source filter (#316)', async () => {
+    mockFetch.mockReturnValue(okJson({ data: [], total: 0, limit: 200, offset: 0 }))
+    await fetchFeed({ limit: 200, session_source: 'header' })
+    expect(calledUrl()).toContain('session_source=header')
+  })
+
+  it('fetchAudit serializes upstream and session_source into the query (#297, #250)', async () => {
+    mockFetch.mockReturnValue(okJson({ data: [], total: 0, limit: 50, offset: 0 }))
+    await fetchAudit({ upstream: 'alpha', session_source: 'header' })
+    const url = calledUrl()
+    expect(url).toContain('upstream=alpha')
+    expect(url).toContain('session_source=header')
+  })
+
   it('fetchAudit serializes origin/record_kind/channel/sender into the query (#16)', async () => {
     mockFetch.mockReturnValue(okJson({ data: [], total: 0, limit: 50, offset: 0 }))
     await fetchAudit({
@@ -261,6 +284,44 @@ describe('read endpoints', () => {
     expect(mockFetch).toHaveBeenCalledWith('/api/limits', { credentials: 'same-origin' })
   })
 
+  it('fetchBudgets calls /api/budgets', async () => {
+    mockFetch.mockReturnValue(okJson({ budgets: [] }))
+    await fetchBudgets()
+    expect(mockFetch).toHaveBeenCalledWith('/api/budgets', { credentials: 'same-origin' })
+  })
+
+  it('fetchBudgetEvents encodes the name and passes pagination', async () => {
+    mockFetch.mockReturnValue(okJson({ data: [], total: 0, limit: 20, offset: 0 }))
+    await fetchBudgetEvents('team/cap', { limit: 20, offset: 5 })
+    const url = calledUrl()
+    expect(url).toContain('/api/budgets/team%2Fcap/events')
+    expect(url).toContain('limit=20')
+    expect(url).toContain('offset=5')
+  })
+
+  it('fetchBudgetEvents omits pagination when not given', async () => {
+    mockFetch.mockReturnValue(okJson({ data: [], total: 0, limit: 50, offset: 0 }))
+    await fetchBudgetEvents('cap')
+    expect(calledUrl()).toBe('/api/budgets/cap/events')
+  })
+
+  it('fetchBudgets and fetchBudgetEvents forward an abort signal', async () => {
+    mockFetch.mockReturnValue(okJson({ budgets: [] }))
+    const controller = new AbortController()
+    await fetchBudgets({ signal: controller.signal })
+    expect(mockFetch).toHaveBeenCalledWith('/api/budgets', {
+      credentials: 'same-origin',
+      signal: controller.signal,
+    })
+
+    mockFetch.mockReturnValue(okJson({ data: [], total: 0, limit: 50, offset: 0 }))
+    await fetchBudgetEvents('cap', undefined, { signal: controller.signal })
+    expect(mockFetch).toHaveBeenLastCalledWith('/api/budgets/cap/events', {
+      credentials: 'same-origin',
+      signal: controller.signal,
+    })
+  })
+
   it('fetchAnalytics passes from and to', async () => {
     mockFetch.mockReturnValue(
       okJson({ total: 0, by_decision: [], top_tools: [], approval_rate: null, per_hour: [] }),
@@ -269,6 +330,18 @@ describe('read endpoints', () => {
     const url = calledUrl()
     expect(url).toContain('from=')
     expect(url).toContain('to=')
+  })
+
+  it('fetchPolicyStatus hits /api/policy/status with no query by default', async () => {
+    mockFetch.mockReturnValue(okJson({ schema_version: 1 }))
+    await fetchPolicyStatus()
+    expect(calledUrl()).toBe('/api/policy/status')
+  })
+
+  it('fetchPolicyStatus passes the window when given', async () => {
+    mockFetch.mockReturnValue(okJson({ schema_version: 1 }))
+    await fetchPolicyStatus('7d')
+    expect(calledUrl()).toBe('/api/policy/status?window=7d')
   })
 
   it('fetchEvidence encodes session ID', async () => {

@@ -2,9 +2,9 @@
   "name": "helio",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@10.11.0",
+  "packageManager": "pnpm@11.13.0",
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   },
   "scripts": {
     "dev": "pnpm --parallel --filter @gethelio/proxy --filter @gethelio/dashboard dev",
@@ -18,7 +18,9 @@
     "format:check": "prettier --check .",
     "secrets:scan": "bash ./scripts/secret-scan-ci.sh",
     "secrets:scan:staged": "bash ./scripts/secret-scan-staged.sh",
-    "docs:check:ci": "bash ./scripts/check-docs-drift-ci.sh",
+    "docs:check:ci": "bash ./scripts/check-docs-drift-ci.sh && node ./scripts/validate-config-samples.mjs --enforce-order --enforce-completeness",
+    "docs:check:samples": "node ./scripts/validate-config-samples.mjs --enforce-order --enforce-completeness",
+    "check:no-telemetry": "node ./scripts/check-no-telemetry.mjs",
     "prepare": "husky"
   },
   "devDependencies": {
@@ -26,20 +28,9 @@
     "eslint": "9.39.4",
     "eslint-plugin-react-hooks": "7.0.1",
     "husky": "9.1.7",
+    "js-yaml": "4.3.2",
     "prettier": "3.8.1",
     "typescript": "5.9.3",
     "typescript-eslint": "8.57.1"
-  },
-  "pnpm": {
-    "auditConfig": {
-      "ignoreGhsas": [
-        "GHSA-gv7w-rqvm-qjhr",
-        "GHSA-fx2h-pf6j-xcff",
-        "GHSA-vmh5-mc38-953g"
-      ]
-    },
-    "overrides": {
-      "form-data@>=4.0.0 <4.0.6": ">=4.0.6"
-    }
   }
 }
