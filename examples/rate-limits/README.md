@@ -5,14 +5,14 @@ A Helio configuration that demonstrates sliding-window rate limits for repeated 
 ## What This Demonstrates
 
 - Per-tool rate limiting with a shared bucket across all sessions
-- The accepted `key: agent` configuration shape, including the current MCP fallback behavior
+- Per-session rate limiting, where each session has a bucket of its own
 - Structured self-repair feedback when a request exceeds its limit
 - The dashboard Limits page for live bucket state
 - Audit trail recording for allowed and rate-limited tool calls
 
 ## Prerequisites
 
-- Node.js 22+
+- Node.js 24+
 - `jq` (optional) for pretty-printing JSON command output. If unavailable, remove `| jq` from curl commands.
 - Build the proxy from the repo root:
 
@@ -29,7 +29,7 @@ pnpm start
 
 This starts:
 
-1. A local MCP echo server on port 8080 (5 demo tools)
+1. A local MCP echo server on port 8080 (7 demo tools)
 2. The Helio proxy on port 3000
 3. The dashboard on port 3100
 
@@ -74,22 +74,33 @@ This rule uses:
 
 `key: tool` means all `get_weather` calls share one bucket, regardless of session.
 
-### See the agent-scoped config shape
+### Hit the per-session limit
 
-The `limit-email-by-agent` rule shows the `key: agent` shape requested by agent-governance deployments:
+The `limit-email-by-session` rule allows 2 `send_email` calls per five-minute window for each session. The session comes from the `x-helio-session-id` header. Session `a` is blocked on its third call, and session `b` can still send:
+
+```bash
+for session in a a a b; do
+  curl -s -X POST http://localhost:3000/mcp \
+    -H 'Content-Type: application/json' \
+    -H "x-helio-session-id: $session" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_email","arguments":{"to":"alice@example.com","body":"Hi"}}}' | jq
+done
+```
+
+This rule uses:
 
 ```yaml
-- name: limit-email-by-agent
+- name: limit-email-by-session
   match:
     tool: 'send_email'
   action: rate_limit
   limits:
     max_calls: 2
     window: 5m
-    key: agent
+    key: session
 ```
 
-Current MCP requests do not carry agent identity through `McpRequest`, so Helio accepts this config and logs a startup warning that `key: agent` falls back to `key: tool` at runtime. If you need isolation that works today, use `key: session` and pass an MCP session ID with each request.
+A call without a session identity is refused by this rule, because `session.on_unresolved` is `deny` by default. `key: agent` is not supported yet: Helio warns about it and uses the shared tool bucket.
 
 ## Configuration Walkthrough
 
@@ -106,15 +117,6 @@ upstream:
 ```
 
 The MCP server to govern. All tool calls are forwarded here after policy evaluation.
-
-```yaml
-dashboard:
-  enabled: true
-  port: 3100
-  allow_open_mode: true
-```
-
-The dashboard shows live rate-limit buckets on the Limits page. This example intentionally uses local open mode so `pnpm start` works without extra setup; keep this loopback-only.
 
 ```yaml
 policies:
@@ -152,6 +154,15 @@ audit:
 ```
 
 Allowed and blocked calls are recorded to a local SQLite database for dashboard review and export.
+
+```yaml
+dashboard:
+  enabled: true
+  port: 3100
+  allow_open_mode: true
+```
+
+The dashboard shows live rate-limit buckets on the Limits page. This example intentionally uses local open mode so `pnpm start` works without extra setup; keep this loopback-only.
 
 ## Next Steps
 

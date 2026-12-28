@@ -13,12 +13,6 @@ listen:
   port: 3000
   host: '127.0.0.1'
 
-dashboard:
-  enabled: true
-  port: 3100
-  # Local demo mode: allow unauthenticated dashboard access on loopback only.
-  allow_open_mode: true
-
 policies:
   default: allow
   rules:
@@ -44,19 +38,17 @@ policies:
         message: 'Weather lookup rate limit exceeded.'
         suggestion: 'Wait for the current window to reset before retrying.'
 
-    # Agent-scoped shape: accepted by the config parser today. MCP requests do
-    # not currently carry agent identity, so Helio warns and falls back to the
-    # tool bucket at runtime. Use key: session for isolation available today.
-    - name: limit-email-by-agent
+    # Per-session limit: every session has a bucket of its own.
+    - name: limit-email-by-session
       match:
         tool: 'send_email'
       action: rate_limit
       limits:
         max_calls: 2
         window: 5m
-        key: agent
+        key: session
       feedback:
-        message: 'Email send rate limit exceeded.'
+        message: 'Email send rate limit exceeded for this session.'
         suggestion: 'Wait for the current window to reset before retrying.'
 
     - name: allow-reads
@@ -76,3 +68,9 @@ audit:
   path: ./helio-audit.db
   retention: 90d
   include_responses: true
+
+dashboard:
+  enabled: true
+  port: 3100
+  # Local demo mode: allow unauthenticated dashboard access on loopback only.
+  allow_open_mode: true

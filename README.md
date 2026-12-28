@@ -229,13 +229,6 @@ That's it. Every tool call now passes through Helio with a full audit trail, rat
 
 Want human-in-the-loop approvals for write operations? See [docs/approvals.md](./docs/approvals.md) for the full Slack and dashboard approval flow, or copy [examples/slack-approvals/](./examples/slack-approvals/) as a starting point.
 
-Standalone examples:
-
-- [Basic](./examples/basic/) - Log, allow, and deny tool calls with a local MCP echo server
-- [Rate Limits](./examples/rate-limits/) - Cap repeated tool calls with sliding-window limits
-- [Spend Limits](./examples/spend-limits/) - Cap cumulative spend across payment and refund tools
-- [Slack Approvals](./examples/slack-approvals/) - Route sensitive actions to Slack approval workflows
-
 ## Features
 
 ### Policy Engine
@@ -411,6 +404,7 @@ Ready-made configurations for common patterns:
 
 - **[Basic](./examples/basic/)**: Deny destructive operations, allow everything else
 - **[Slack Approvals](./examples/slack-approvals/)**: Route destructive actions to Slack
+- **[Rate Limits](./examples/rate-limits/)**: Cap repeated tool calls with sliding-window limits, shared or per session
 - **[Spend Limits](./examples/spend-limits/)**: Govern payment tool usage
 - **[Budgets](./examples/budgets/)**: A cross-tool budget across Stripe and PayPal tools with break-glass overage approvals, paired with a category cap that only charges calls declaring their spend category
 - **[Multi-Upstream](./examples/multi-upstream/)**: Two named upstreams behind one proxy, with a door-scoped rate limit and budget

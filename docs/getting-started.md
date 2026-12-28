@@ -581,4 +581,4 @@ The local steps above (`helio start`) run the proxy as the same user as your age
 - [Policy Guide](./policies.md) — Rule syntax, matchers, actions, rate limits, spend limits, and common patterns
 - [Approval Workflows](./approvals.md) — Route sensitive actions to humans via Slack, webhook, or dashboard
 - [Audit Trail](./audit.md) — What's recorded, how to search, and how to export
-- [Examples](../examples/) — Five runnable configurations: basic, slack-approvals, spend-limits, budgets, multi-upstream
+- [Examples](../examples/) — Seven runnable configurations: basic, slack-approvals, rate-limits, spend-limits, budgets, multi-upstream, agent-budget
