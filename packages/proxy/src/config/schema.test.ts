@@ -52,6 +52,154 @@ describe('durationSchema', () => {
 })
 
 // ---------------------------------------------------------------------------
+// Every duration setting: malformed values, and values too long for a timer
+// (issues #543 and #558)
+// ---------------------------------------------------------------------------
+
+describe('duration settings', () => {
+  const upstream = { url: 'http://localhost:8080/sse', transport: 'sse' }
+  // With the dashboard off, the routing checks parse the approval durations too.
+  const viaSlack = {
+    dashboard: { enabled: false, api_secret: 'test-secret' },
+    approval: {
+      channels: [{ type: 'slack', bot_token: 't', signing_secret: 's', channel: '#c' }],
+    },
+  }
+  const withRule = (rule: Record<string, unknown>, approval: Record<string, unknown> = {}) =>
+    minimalConfig({
+      ...viaSlack,
+      approval: { ...viaSlack.approval, ...approval },
+      policies: { rules: [{ match: { tool: 'x' }, ...rule }] },
+    })
+  const withBudget = (budget: Record<string, unknown>) =>
+    minimalConfig({
+      ...viaSlack,
+      budgets: [
+        {
+          name: 'b',
+          limit: 1,
+          currency: 'USD',
+          window: '1h',
+          contributors: [{ match: { tool: 'x' }, field: '$.amount' }],
+          ...budget,
+        },
+      ],
+    })
+  const breakGlass = (approval: Record<string, unknown>) =>
+    withBudget({ on_exceed: 'require_approval', approval: { channel: 'slack', ...approval } })
+  const named = (entry: Record<string, unknown>) => ({
+    version: '1',
+    upstreams: [{ name: 'a', ...upstream, ...entry }],
+    dashboard: { enabled: false },
+  })
+  const requireApproval = { action: 'require_approval' }
+
+  /** Settings whose value becomes the delay of a timer. */
+  const timers: [path: string, config: (value: string) => unknown][] = [
+    [
+      'upstream.connect_timeout',
+      (v) => minimalConfig({ upstream: { ...upstream, connect_timeout: v } }),
+    ],
+    [
+      'upstream.request_timeout',
+      (v) => minimalConfig({ upstream: { ...upstream, request_timeout: v } }),
+    ],
+    ['upstreams.0.connect_timeout', (v) => named({ connect_timeout: v })],
+    ['upstreams.0.request_timeout', (v) => named({ request_timeout: v })],
+    [
+      'dashboard.sse_heartbeat_interval',
+      (v) => minimalConfig({ dashboard: { enabled: false, sse_heartbeat_interval: v } }),
+    ],
+    [
+      'policies.tool_revalidation.interval',
+      (v) => minimalConfig({ policies: { tool_revalidation: { interval: v } } }),
+    ],
+    [
+      'approval.timeout',
+      (v) =>
+        withRule(
+          { ...requireApproval, approval: { channel: 'slack', escalation_after: '1s' } },
+          { timeout: v },
+        ),
+    ],
+    [
+      'policies.rules.0.approval.timeout',
+      (v) =>
+        withRule({
+          ...requireApproval,
+          approval: { channel: 'slack', timeout: v, escalation_after: '1s' },
+        }),
+    ],
+    ['budgets.0.approval.timeout', (v) => breakGlass({ timeout: v, escalation_after: '1s' })],
+  ]
+
+  /** Settings that are only compared with a clock, so any length is fine. */
+  const windows: typeof timers = [
+    ['audit.retention', (v) => minimalConfig({ audit: { retention: v } })],
+    ['sdk.evaluation_ttl', (v) => minimalConfig({ sdk: { evaluation_ttl: v } })],
+    [
+      'policies.tool_revalidation.max_advertised_ttl',
+      (v) => minimalConfig({ policies: { tool_revalidation: { max_advertised_ttl: v } } }),
+    ],
+    [
+      'policies.rules.0.limits.window',
+      (v) => withRule({ action: 'rate_limit', limits: { max_calls: 1, window: v } }),
+    ],
+    [
+      'policies.rules.0.limits.max_spend.window',
+      (v) =>
+        withRule({
+          action: 'spend_limit',
+          limits: { max_spend: { field: '$.amount', limit: 1, currency: 'USD', window: v } },
+        }),
+    ],
+    ['budgets.0.idle_ttl', (v) => withBudget({ window: 'session', key: 'session', idle_ttl: v })],
+    ['budgets.0.window', (v) => withBudget({ window: v })],
+  ]
+
+  const escalations: typeof timers = [
+    [
+      'policies.rules.0.approval.escalation_after',
+      (v) => withRule({ ...requireApproval, approval: { channel: 'slack', escalation_after: v } }),
+    ],
+    ['budgets.0.approval.escalation_after', (v) => breakGlass({ escalation_after: v })],
+  ]
+
+  const issuesOf = (config: unknown): string[] =>
+    helioConfigSchema
+      .safeParse(config)
+      .error?.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`) ?? []
+
+  it.each(timers)('%s takes 596h and refuses anything longer, by name', (path, config) => {
+    expect(issuesOf(config('596h'))).toEqual([])
+    for (const tooLong of ['597h', '30d', '50d', `${'9'.repeat(400)}d`]) {
+      expect(issuesOf(config(tooLong))).toEqual([
+        `${path}: Duration must be at most 596h (about 24.8 days)`,
+      ])
+    }
+  })
+
+  it.each(windows)('%s takes 90d', (_path, config) => {
+    expect(issuesOf(config('90d'))).toEqual([])
+  })
+
+  it.each([...timers, ...escalations, ...windows.filter(([path]) => path !== 'budgets.0.window')])(
+    '%s names itself and the format when the value is malformed',
+    (path, config) => {
+      expect(issuesOf(config('zz'))).toEqual([
+        `${path}: Duration must be a number followed by s, m, h, or d (e.g. "300s", "1h", "90d")`,
+      ])
+    },
+  )
+
+  it('budgets.0.window also names its other form when the value is malformed', () => {
+    expect(issuesOf(withBudget({ window: 'zz' }))).toEqual([
+      'budgets.0.window: Window must be "session" or a number followed by s, m, h, or d (e.g. "300s", "1h", "90d")',
+    ])
+  })
+})
+
+// ---------------------------------------------------------------------------
 // parseDuration
 // ---------------------------------------------------------------------------
 

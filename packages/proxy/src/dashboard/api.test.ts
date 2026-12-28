@@ -2248,6 +2248,23 @@ describe('GET /api/events — write liveness and sweep-time sever (issue #327)',
     expect(resumedBytes).toBeLessThan(500)
   }, 20_000)
 
+  it('keeps the sweep inside what a timer can hold when the heartbeat is very long', async () => {
+    // The sweep runs at twice the heartbeat. Node replaces a longer delay
+    // with 1 ms, and says so in a warning (issue #558).
+    const overflows: string[] = []
+    const onWarning = (warning: Error): void => {
+      if (warning.name === 'TimeoutOverflowWarning') overflows.push(warning.message)
+    }
+    process.on('warning', onWarning)
+    try {
+      makeLivenessApp({ sseHeartbeatMs: 20 * 86_400_000, maxSseConnections: 1 })
+      await sleep(20)
+      expect(overflows).toEqual([])
+    } finally {
+      process.off('warning', onWarning)
+    }
+  })
+
   it('default sweep interval keeps the 10 s production floor and still reclaims', async () => {
     // Two-sided pin on the DEFAULT sweep cadence (no sweepIntervalMs
     // override): a floorless heartbeatMs * 2 default would sweep by ~4 s

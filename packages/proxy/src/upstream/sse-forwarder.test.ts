@@ -2,10 +2,12 @@ import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
 import { Hono } from 'hono'
 import { serve } from '@hono/node-server'
 import type { ServerType } from '@hono/node-server'
+import { getEventListeners } from 'node:events'
 import { createServer } from 'node:http'
 import type { ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { SseUpstreamForwarder } from './sse-forwarder.js'
+import type { SseUpstreamForwarderOptions } from './sse-forwarder.js'
 import { ResponseBudget } from './response-budget.js'
 import type { ResponseLease } from './response-budget.js'
 import type { McpRequest } from '../mcp/types.js'
@@ -688,25 +690,6 @@ describe('SseUpstreamForwarder', () => {
 
     await expect(forwarder.forward(request)).rejects.toThrow('request aborted by downstream client')
   })
-
-  it('surfaces connect timeout with explicit message', async () => {
-    const originalFetch = globalThis.fetch
-    globalThis.fetch = () => {
-      const timeoutError = new Error('connect timeout')
-      timeoutError.name = 'TimeoutError'
-      return Promise.reject(timeoutError)
-    }
-
-    try {
-      forwarder = new SseUpstreamForwarder({
-        url: 'http://127.0.0.1:65535/',
-        connectTimeoutMs: 1234,
-      })
-      await expect(forwarder.connect()).rejects.toThrow('timed out after 1234ms')
-    } finally {
-      globalThis.fetch = originalFetch
-    }
-  })
 })
 
 // ---------------------------------------------------------------------------
@@ -815,6 +798,483 @@ describe('SseUpstreamForwarder.connect before the endpoint event', () => {
       await stand.close()
     }
   }, 5_000)
+})
+
+// ---------------------------------------------------------------------------
+// How long the stream lasts, and how a connect ends (issue #555)
+// ---------------------------------------------------------------------------
+
+const ENDPOINT = 'event: endpoint\ndata: /messages\n\n'
+
+interface StreamUpstream {
+  readonly url: string
+  /** Every POSTed message, in order. */
+  readonly received: { readonly id?: number; readonly method: string }[]
+  /** The response of the latest GET. */
+  readonly stream: () => ServerResponse
+  readonly gets: () => number
+  /** GETs whose connection is still open. */
+  readonly open: () => number
+}
+
+describe('SseUpstreamForwarder stream lifetime', () => {
+  const servers: ReturnType<typeof createServer>[] = []
+  const forwarders: SseUpstreamForwarder[] = []
+
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    for (const forwarder of forwarders.splice(0)) await forwarder.close()
+    for (const server of servers.splice(0)) {
+      server.closeAllConnections()
+      await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
+  const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+  function sendEvents(res: ServerResponse, events = ''): void {
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.flushHeaders()
+    if (events) res.write(events)
+  }
+
+  /**
+   * An upstream that opens each stream with `onGet` and answers every request,
+   * except one that `onPost` says it has dealt with.
+   */
+  async function startUpstream(
+    onGet: (res: ServerResponse, nth: number) => void = (res) => {
+      sendEvents(res, ENDPOINT)
+    },
+    onPost: (message: StreamUpstream['received'][number], res: ServerResponse) => boolean = () =>
+      false,
+  ): Promise<StreamUpstream> {
+    const received: StreamUpstream['received'] = []
+    let stream: ServerResponse
+    let gets = 0
+    let open = 0
+    const server = createServer((req, res) => {
+      if (req.method === 'GET') {
+        gets++
+        open++
+        res.on('close', () => open--)
+        stream = res
+        onGet(res, gets)
+        return
+      }
+      let raw = ''
+      req.on('data', (chunk: Buffer) => (raw += chunk.toString()))
+      req.on('end', () => {
+        const message = JSON.parse(raw) as { id?: number; method: string }
+        received.push(message)
+        if (onPost(message, res)) return
+        res.writeHead(202).end()
+        if (message.id === undefined) return
+        const answer = { jsonrpc: '2.0', id: message.id, result: 'answered' }
+        stream.write(`event: message\ndata: ${JSON.stringify(answer)}\n\n`)
+      })
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    servers.push(server)
+    return {
+      url: `http://127.0.0.1:${String((server.address() as AddressInfo).port)}/sse`,
+      received,
+      stream: () => stream,
+      gets: () => gets,
+      open: () => open,
+    }
+  }
+
+  function forwarderFor(
+    upstream: Pick<StreamUpstream, 'url'>,
+    options: Partial<SseUpstreamForwarderOptions> = {},
+  ): SseUpstreamForwarder {
+    const forwarder = new SseUpstreamForwarder({
+      url: upstream.url,
+      requestTimeoutMs: 1_000,
+      ...options,
+    })
+    forwarders.push(forwarder)
+    return forwarder
+  }
+
+  async function expectAnswer(forwarder: SseUpstreamForwarder): Promise<void> {
+    const { response } = await forwarder.forward(makeRequest(1, 'tools/call'))
+    expect(response.body).toEqual({ jsonrpc: '2.0', id: 1, result: 'answered' })
+  }
+
+  it('keeps the stream open after the connect timeout has passed', async () => {
+    const forwarder = forwarderFor(await startUpstream(), { connectTimeoutMs: 200 })
+    await forwarder.connect()
+    await sleep(500)
+    await expectAnswer(forwarder)
+  })
+
+  it('stops the connect timer once connected', async () => {
+    const started = vi.spyOn(globalThis, 'setTimeout')
+    const cleared = vi.spyOn(globalThis, 'clearTimeout')
+    const forwarder = forwarderFor(await startUpstream(), { connectTimeoutMs: 54_321 })
+    await forwarder.connect()
+    const at = started.mock.calls.findIndex(([, delay]) => delay === 54_321)
+    expect(at).toBeGreaterThanOrEqual(0)
+    expect(cleared).toHaveBeenCalledWith(started.mock.results[at]?.value)
+  })
+
+  it('keeps the stream open when the connect signal aborts later', async () => {
+    const forwarder = forwarderFor(await startUpstream())
+    const controller = new AbortController()
+    await forwarder.connect(controller.signal)
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+    controller.abort()
+    await sleep(50)
+    await expectAnswer(forwarder)
+  })
+
+  it('makes no request when the connect signal has already aborted', async () => {
+    const upstream = await startUpstream()
+    const forwarder = forwarderFor(upstream)
+    await expect(forwarder.connect(AbortSignal.abort())).rejects.toThrow(
+      'SSE connection aborted before the endpoint event',
+    )
+    await sleep(50)
+    expect(upstream.gets()).toBe(0)
+    await forwarder.connect()
+    await expectAnswer(forwarder)
+  })
+
+  it('times out when the upstream never sends its headers, and closes the connection', async () => {
+    const upstream = await startUpstream(() => {
+      // Accepted, never answered.
+    })
+    const forwarder = forwarderFor(upstream, { connectTimeoutMs: 200 })
+    await expect(forwarder.connect()).rejects.toThrow(
+      'SSE connection timed out after 200ms while waiting for endpoint',
+    )
+    await vi.waitFor(() => {
+      expect(upstream.open()).toBe(0)
+    })
+  })
+
+  it.each([
+    {
+      failure: 'an HTTP error',
+      onGet: (res: ServerResponse) => {
+        res.writeHead(500)
+        res.flushHeaders()
+      },
+      message: 'SSE connection failed: HTTP 500',
+    },
+    {
+      failure: 'a malformed endpoint',
+      onGet: (res: ServerResponse) => {
+        sendEvents(res, 'event: endpoint\ndata: http://[\n\n')
+      },
+      message: 'SSE stream ended before the endpoint event',
+    },
+  ])('closes the connection after $failure, and can connect again', async (failed) => {
+    const upstream = await startUpstream((res, nth) => {
+      if (nth === 1) failed.onGet(res)
+      else sendEvents(res, ENDPOINT)
+    })
+    // Far longer than the test: the timeout must not be what closes it.
+    const forwarder = forwarderFor(upstream, { connectTimeoutMs: 60_000 })
+    await expect(forwarder.connect()).rejects.toThrow(failed.message)
+    await vi.waitFor(() => {
+      expect(upstream.open()).toBe(0)
+    })
+    await forwarder.connect()
+    await expectAnswer(forwarder)
+  })
+
+  it.each([
+    { when: 'headers', onGet: () => undefined },
+    { when: 'endpoint event', onGet: sendEvents },
+  ])('rejects the connect when closed before the $when', async ({ onGet }) => {
+    const upstream = await startUpstream((res) => {
+      onGet(res)
+    })
+    const forwarder = forwarderFor(upstream)
+    const outcome = expect(forwarder.connect()).rejects.toThrow(
+      'SSE connection aborted before the endpoint event',
+    )
+    await vi.waitFor(() => {
+      expect(upstream.gets()).toBe(1)
+    })
+    await sleep(50)
+    await forwarder.close()
+    await outcome
+  })
+
+  it('stays closed when the endpoint event arrives together with close()', async () => {
+    let events: ReadableStreamDefaultController<Uint8Array> | undefined
+    vi.spyOn(globalThis, 'fetch').mockImplementation((_url, init) => {
+      const body = new ReadableStream<Uint8Array>({
+        start: (controller) => {
+          events = controller
+          init?.signal?.addEventListener('abort', () => {
+            controller.error(init.signal?.reason)
+          })
+        },
+      })
+      return Promise.resolve(new Response(body))
+    })
+    const forwarder = forwarderFor({ url: 'http://127.0.0.1:1/sse' })
+    const outcome = expect(forwarder.connect()).rejects.toThrow('aborted before the endpoint event')
+    await sleep(10)
+    events?.enqueue(new TextEncoder().encode(ENDPOINT))
+    await forwarder.close()
+    await outcome
+    await expect(forwarder.forward(makeRequest(1, 'x'))).rejects.toThrow('not connected')
+  })
+
+  it('refuses a second connect while the stream is open', async () => {
+    const upstream = await startUpstream()
+    const forwarder = forwarderFor(upstream)
+    await forwarder.connect()
+    await expect(forwarder.connect()).rejects.toThrow('already connected')
+    expect(upstream.gets()).toBe(1)
+    await expectAnswer(forwarder)
+  })
+
+  it('connects again after close(), and the end of the old stream does not touch it', async () => {
+    const upstream = await startUpstream()
+    const forwarder = forwarderFor(upstream)
+    await forwarder.connect()
+    await forwarder.close()
+    await forwarder.connect()
+    await vi.waitFor(() => {
+      expect(upstream.gets()).toBe(2)
+      expect(upstream.open()).toBe(1)
+    })
+    await sleep(50)
+    await expectAnswer(forwarder)
+  })
+
+  it('connects again after the upstream closed the stream', async () => {
+    const upstream = await startUpstream()
+    const forwarder = forwarderFor(upstream)
+    await forwarder.connect()
+    upstream.stream().end()
+    await vi.waitFor(async () => {
+      await expect(forwarder.forward(makeRequest(1, 'x'))).rejects.toThrow('not connected')
+    })
+    await forwarder.connect()
+    await expectAnswer(forwarder)
+  })
+
+  it('fails only the call when the stream ends before its POST is answered', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const upstream = await startUpstream(undefined, (message, res) => {
+        if (message.method !== 'hold') return false
+        upstream.stream().end()
+        setTimeout(() => res.writeHead(202).end(), 100)
+        return true
+      })
+      const forwarder = forwarderFor(upstream)
+      await forwarder.connect()
+      await expect(forwarder.forward(makeRequest(1, 'hold'))).rejects.toThrow('SSE stream ended')
+      // The CLI exits on an unhandled rejection, which would end every upstream's calls.
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
+  })
+
+  describe('keepalive ping', () => {
+    const pingsOf = (upstream: StreamUpstream) =>
+      upstream.received.filter((message) => message.method === 'ping')
+    /** Polls often, because the caller acts before that ping's own limit or the next one. */
+    const firstPing = (upstream: StreamUpstream): Promise<void> =>
+      vi.waitFor(
+        () => {
+          expect(pingsOf(upstream)).toHaveLength(1)
+        },
+        { interval: 5 },
+      )
+    const accept = (res: ServerResponse): true => {
+      res.writeHead(202).end()
+      return true
+    }
+
+    it('pings a quiet upstream, each time under a number of its own', async () => {
+      const upstream = await startUpstream()
+      const forwarder = forwarderFor(upstream, { pingIntervalMs: 50 })
+      await forwarder.connect()
+      await vi.waitFor(() => {
+        expect(pingsOf(upstream).length).toBeGreaterThanOrEqual(3)
+      })
+      const ids = pingsOf(upstream).map((message) => message.id)
+      expect(ids.every((id) => typeof id === 'number')).toBe(true)
+      expect(new Set(ids).size).toBe(ids.length)
+      await expectAnswer(forwarder)
+    })
+
+    it('lets no client cancel a ping', async () => {
+      // Never answered, so that a ping is waiting nearly all the time.
+      const upstream = await startUpstream(undefined, (message, res) =>
+        message.method === 'ping' ? accept(res) : false,
+      )
+      const forwarder = forwarderFor(upstream, { pingIntervalMs: 200 })
+      await forwarder.connect()
+      await firstPing(upstream)
+      const cancel = { jsonrpc: '2.0', method: 'notifications/cancelled' } as const
+      for (const requestId of ['helio-ping', pingsOf(upstream)[0]?.id]) {
+        await forwarder.forward({ ...cancel, params: { requestId } })
+      }
+      expect(upstream.received.map((message) => message.method)).toEqual(['ping'])
+    })
+
+    it('gives up on an unanswered ping before the next, whatever the request timeout', async () => {
+      let waiting = 0
+      let most = 0
+      const upstream = await startUpstream(undefined, (message, res) => {
+        if (message.method !== 'ping') return false
+        // The POST stays open, so its end shows when the ping was given up.
+        waiting++
+        most = Math.max(most, waiting)
+        res.on('close', () => {
+          waiting--
+        })
+        return true
+      })
+      const forwarder = forwarderFor(upstream, { pingIntervalMs: 50, requestTimeoutMs: 60_000 })
+      await forwarder.connect()
+      await vi.waitFor(() => {
+        expect(pingsOf(upstream).length).toBeGreaterThanOrEqual(3)
+      })
+      expect(most).toBe(1)
+      await expectAnswer(forwarder)
+    })
+
+    it('takes an odd interval', async () => {
+      const upstream = await startUpstream()
+      const forwarder = forwarderFor(upstream, { pingIntervalMs: 25 })
+      await forwarder.connect()
+      await vi.waitFor(() => {
+        expect(pingsOf(upstream).length).toBeGreaterThanOrEqual(2)
+      })
+    })
+
+    it.each([
+      {
+        refusal: 'an error answer',
+        onPing: (upstream: StreamUpstream, id: unknown, res: ServerResponse) => {
+          const error = { code: -32601, message: 'no such method' }
+          const data = JSON.stringify({ jsonrpc: '2.0', id, error })
+          upstream.stream().write(`event: message\ndata: ${data}\n\n`)
+          res.writeHead(202).end()
+        },
+      },
+      {
+        refusal: 'a refused POST',
+        onPing: (_upstream: StreamUpstream, _id: unknown, res: ServerResponse) => {
+          res.writeHead(500).end()
+        },
+      },
+    ])('keeps going after $refusal, without a word', async ({ onPing }) => {
+      const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const upstream = await startUpstream(undefined, (message, res) => {
+        if (message.method !== 'ping') return false
+        onPing(upstream, message.id, res)
+        return true
+      })
+      const forwarder = forwarderFor(upstream, { pingIntervalMs: 50 })
+      await forwarder.connect()
+      await vi.waitFor(() => {
+        expect(pingsOf(upstream).length).toBeGreaterThanOrEqual(2)
+      })
+      await expectAnswer(forwarder)
+      expect(logged).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      {
+        end: 'close()',
+        stop: (_upstream: StreamUpstream, forwarder: SseUpstreamForwarder) => forwarder.close(),
+      },
+      {
+        end: 'the upstream ends the stream',
+        stop: async (upstream: StreamUpstream) => {
+          upstream.stream().end()
+          await sleep(30)
+        },
+      },
+    ])('stops when $end', async ({ stop }) => {
+      const upstream = await startUpstream()
+      const forwarder = forwarderFor(upstream, { pingIntervalMs: 150 })
+      await forwarder.connect()
+      await firstPing(upstream)
+      const refused = vi.spyOn(forwarder, 'forward')
+      await stop(upstream, forwarder)
+      refused.mockClear()
+      const sent = pingsOf(upstream).length
+      await sleep(300)
+      expect(pingsOf(upstream)).toHaveLength(sent)
+      expect(refused).not.toHaveBeenCalled()
+    })
+
+    it('runs one timer after close() and connect() during a ping', async () => {
+      // The POST is never answered, so the old ping outlives the reconnect.
+      const upstream = await startUpstream(undefined, (message) => message.method === 'ping')
+      const forwarder = forwarderFor(upstream, { pingIntervalMs: 200 })
+      await forwarder.connect()
+      await firstPing(upstream)
+      await forwarder.close()
+      await forwarder.connect()
+      const before = pingsOf(upstream).length
+      // Each round takes the interval and the ping's own limit, 300 ms in all.
+      await sleep(1_300)
+      expect(pingsOf(upstream).length - before).toBeLessThanOrEqual(5)
+      expect(pingsOf(upstream).length - before).toBeGreaterThanOrEqual(2)
+    })
+
+    it('goes on while an answer waits for room in the response budget', async () => {
+      const LARGE = 300 * 1_024
+      const upstream = await startUpstream(undefined, (message, res) => {
+        if (message.method !== 'large') return false
+        const answer = { jsonrpc: '2.0', id: message.id, result: 'a'.repeat(LARGE) }
+        upstream.stream().write(`event: message\ndata: ${JSON.stringify(answer)}\n\n`)
+        return accept(res)
+      })
+      const budget = new ResponseBudget({ largeShareBytes: 2 * LARGE })
+      const holder = budget.lease()
+      await holder.hold(2 * LARGE, 2 * LARGE)
+      const forwarder = forwarderFor(upstream, {
+        pingIntervalMs: 50,
+        requestTimeoutMs: 5_000,
+        responseBudget: budget,
+      })
+      await forwarder.connect()
+      const waiting = forwarder.forward(makeRequest(1, 'large'))
+      await vi.waitFor(() => {
+        expect(budget.waiting).toBe(1)
+      })
+      const before = pingsOf(upstream).length
+      await vi.waitFor(() => {
+        expect(pingsOf(upstream).length).toBeGreaterThanOrEqual(before + 3)
+      })
+      expect(budget.waiting).toBe(1)
+      holder.release()
+      const { response } = await waiting
+      expect((response.body as { result: string }).result).toHaveLength(LARGE)
+      expect(budget.inFlight).toBe(0)
+    })
+  })
+
+  it('follows a redirect', async () => {
+    const target = await startUpstream()
+    const redirect = await startUpstream((res) => {
+      res.writeHead(307, { location: target.url }).end()
+    })
+    const forwarder = forwarderFor(redirect)
+    await forwarder.connect()
+    expect(target.gets()).toBe(1)
+  })
 })
 
 // ---------------------------------------------------------------------------

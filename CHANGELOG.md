@@ -19,6 +19,48 @@ Maintainer notes:
 
 ## [Unreleased]
 
+### Fixed
+
+- **An `sse` upstream keeps working after `connect_timeout`** (#555). In every
+  release so far, the event stream was cut `upstream.connect_timeout` after start
+  (10 seconds by default), and every later call failed with
+  `SSE forwarder not connected` until the proxy was restarted. The timeout now ends
+  with the upstream's `endpoint` event. The `'24d'` workaround is no longer needed.
+- **A quiet `sse` upstream stays connected** (#555). Node ends a stream that
+  receives nothing for 300 seconds, which cut off an upstream that sends no
+  keepalives of its own. Helio now sends an `sse` upstream an MCP `ping` every 60
+  seconds. The upstream's logs show it; the audit trail does not, and it uses no
+  limit or budget.
+- **A stream that ends during a call no longer stops the proxy.** When an `sse`
+  upstream closed its event stream before it had answered the message POST of a
+  call, the proxy exited with
+  `Unhandled promise rejection: Error: SSE stream ended`, and the call had no audit
+  row. Now only the calls in flight fail. Helio still does not open the stream
+  again: an `sse` upstream that closes it needs a proxy restart.
+- **A very long approval timeout no longer ends at once** (#558). A duration over
+  about 24.8 days does not fit a Node timer, which then fires after 1 ms. With
+  `approval.timeout: '30d'` and `default_on_timeout: allow`, a tool that needed
+  approval ran without one; with `deny`, every approval was refused as timed out.
+  The same overflow made every call time out (`upstream.request_timeout`), and made
+  Helio send `tools/list` or dashboard heartbeats without a pause
+  (`policies.tool_revalidation.interval`, `dashboard.sse_heartbeat_interval`).
+  Such values are now refused, see below.
+- **A malformed duration is reported by name** (#543). In
+  `policies.tool_revalidation.interval`, and in the approval durations when the
+  dashboard is disabled, it ended validation with a bare `Invalid duration string`.
+  The message now names the setting and the format.
+
+### Changed
+
+- **Durations over `596h` are refused where they set a timer** (#558). Helio does
+  not start, and a hot reload keeps the running policy, when one of these is
+  longer: `upstream.connect_timeout`, `upstream.request_timeout`,
+  `approval.timeout` (also on a rule or a budget),
+  `policies.tool_revalidation.interval` and `dashboard.sse_heartbeat_interval`.
+  **Check these before you upgrade:** except for `connect_timeout` on an `sse`
+  upstream, such a config started before, but the setting did not do what it said.
+  Retention, limit and budget windows are not affected.
+
 ## [0.18.1] - 2026-12-27
 
 ### Security
