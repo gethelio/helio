@@ -12,9 +12,11 @@
 // Mirrors the SpendLimiter pattern: injectable clock, cleanup timer, close().
 // ---------------------------------------------------------------------------
 
+import { matchStopWarning, withMatchDeadline } from '../policy/match-deadline.js'
+import type { MatchStop } from '../policy/match-deadline.js'
 import { matchInput, resolvePath } from '../policy/matchers.js'
 import type { GatedCharges, GatedSession } from '../policy/session-gate.js'
-import type { CompiledBudget } from './types.js'
+import type { CompiledBudget, CompiledBudgetContributor } from './types.js'
 import { KeyCapacity } from '../util/key-capacity.js'
 
 /** Everything the engine needs about one tool call to resolve its charges. */
@@ -63,7 +65,13 @@ export interface BudgetCharge {
 export interface BudgetChargeFailure {
   readonly budget: CompiledBudget
   readonly bucketKey: string
-  readonly reason: 'invalid_amount'
+  /**
+   * `invalid_amount`: the amount was missing or invalid. `match_stopped`:
+   * matching gave no answer on whether the call feeds this budget.
+   */
+  readonly reason: 'invalid_amount' | 'match_stopped'
+  /** Why matching stopped, for `match_stopped`. */
+  readonly cause?: MatchStop['cause']
   /** The budget's config generation at resolve time, as on a charge. */
   readonly generation: number
   /** REAL accrued spend on the bucket the charge would have hit. */
@@ -340,7 +348,7 @@ export interface BudgetEngineOptions {
    * always kept. Default: 10,000 per 512 MiB of heap.
    */
   readonly maxKeys?: number
-  /** Operator log for refusals at that bound. Defaults to stderr. */
+  /** Operator log for refusals: at that bound, or by a stopped match. Defaults to stderr. */
   readonly log?: (line: string) => void
   /** Interval (ms) between GC sweeps. 0 disables the timer. Default: 60000. */
   readonly cleanupIntervalMs?: number
@@ -375,6 +383,7 @@ export class BudgetEngine {
   private readonly persistence: BudgetPersistence | null
   private readonly onCommit: ((event: BudgetCommitEvent) => void) | undefined
   private readonly onBreach: ((event: BudgetBreachEvent) => void) | undefined
+  private readonly log: (line: string) => void
   private timer: ReturnType<typeof setInterval> | null = null
   private closed = false
   private hydrated = false
@@ -399,6 +408,12 @@ export class BudgetEngine {
     this.persistence = isBudgetPersistence(this.ledger) ? this.ledger : null
     this.onCommit = options.onCommit
     this.onBreach = options.onBreach
+    this.log =
+      options.log ??
+      ((line) => {
+        // eslint-disable-next-line no-console -- Intentional operational warning
+        console.error(line)
+      })
     for (const budget of options.budgets ?? []) {
       this.budgets.set(budget.name, budget)
       this.generations.set(budget.name, 1)
@@ -431,7 +446,8 @@ export class BudgetEngine {
    * failure — and a later contributor may still participate. Once a
    * contributor is selected, a missing, non-numeric, negative, or non-finite
    * amount fails closed as a `failures` entry — the caller must deny the
-   * call.
+   * call. One match deadline covers every budget: the one it stopped at fails
+   * closed the same way, and those after it are not reached.
    */
   resolveCharges(ctx: BudgetChargeContext): {
     charges: BudgetCharge[]
@@ -451,40 +467,37 @@ export class BudgetEngine {
       ...(ctx.toolArguments !== undefined && { toolArguments: ctx.toolArguments }),
     }
 
+    // Selection runs under the deadline and may be stopped anywhere, so it
+    // only fills this map; charges are built after it.
+    const selected = new Map<CompiledBudget, CompiledBudgetContributor | null>()
+    const select = (): MatchStop | null => {
+      for (const budget of this.budgets.values()) {
+        const contributor = budget.contributors.find(
+          (c) =>
+            (c.upstreams === undefined ||
+              (ctx.upstream !== null && c.upstreams.includes(ctx.upstream))) &&
+            c.match.tool.test(ctx.toolName) &&
+            (c.match.input === undefined || matchInput(c.match.input, matchCtx)),
+        )
+        selected.set(budget, contributor ?? null)
+      }
+      return null
+    }
+    const stopped = this.budgets.size === 0 ? null : withMatchDeadline(select, (stop) => stop)
+
     for (const budget of this.budgets.values()) {
-      const contributor = budget.contributors.find(
-        (c) =>
-          (c.upstreams === undefined ||
-            (ctx.upstream !== null && c.upstreams.includes(ctx.upstream))) &&
-          c.match.tool.test(ctx.toolName) &&
-          (c.match.input === undefined || matchInput(c.match.input, matchCtx)),
-      )
-      if (!contributor) continue
+      const contributor = selected.get(budget)
+      if (contributor === undefined) {
+        const stop: MatchStop = stopped ?? { cause: 'error' }
+        this.log(matchStopWarning(`budget "${budget.name}"`, stop))
+        failures.push({ ...this.chargeFailure(budget, ctx, 'match_stopped'), cause: stop.cause })
+        break
+      }
+      if (contributor === null) continue
 
       const raw = resolvePath(contributor.field, ctx.toolArguments ?? {})
       if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) {
-        // Fail closed with the REAL bucket snapshot — feedback must not
-        // fabricate zero spend for a pot that has accrued state.
-        const bucketKey = this.bucketKey(budget, ctx)
-        const nowMs = this.now()
-        const bucket = this.liveBucket(budget, bucketKey, nowMs)
-        const spent = bucket ? this.spentOf(budget, bucket, nowMs) : 0
-        failures.push({
-          budget,
-          bucketKey,
-          reason: 'invalid_amount',
-          generation: this.generations.get(budget.name) ?? 0,
-          spent,
-          remaining: Math.max(0, budget.limit - spent),
-          // null is reserved for session pots on the wire; an empty duration
-          // bucket resets one window from now.
-          resetAtMs:
-            budget.window.kind === 'duration'
-              ? bucket && bucket.entries.length > 0
-                ? (bucket.entries[0]?.timestampMs ?? nowMs) + budget.window.windowMs
-                : nowMs + budget.window.windowMs
-              : null,
-        })
+        failures.push(this.chargeFailure(budget, ctx, 'invalid_amount'))
         continue
       }
 
@@ -498,6 +511,37 @@ export class BudgetEngine {
     }
 
     return { charges, failures }
+  }
+
+  /**
+   * A fail-closed entry with the REAL bucket snapshot: feedback must not
+   * fabricate zero spend for a pot that has accrued state.
+   */
+  private chargeFailure(
+    budget: CompiledBudget,
+    ctx: BudgetChargeContext,
+    reason: BudgetChargeFailure['reason'],
+  ): BudgetChargeFailure {
+    const bucketKey = this.bucketKey(budget, ctx)
+    const nowMs = this.now()
+    const bucket = this.liveBucket(budget, bucketKey, nowMs)
+    const spent = bucket ? this.spentOf(budget, bucket, nowMs) : 0
+    return {
+      budget,
+      bucketKey,
+      reason,
+      generation: this.generations.get(budget.name) ?? 0,
+      spent,
+      remaining: Math.max(0, budget.limit - spent),
+      // null is reserved for session pots on the wire; an empty duration
+      // bucket resets one window from now.
+      resetAtMs:
+        budget.window.kind === 'duration'
+          ? bucket && bucket.entries.length > 0
+            ? (bucket.entries[0]?.timestampMs ?? nowMs) + budget.window.windowMs
+            : nowMs + budget.window.windowMs
+          : null,
+    }
   }
 
   /**

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { GovernanceService } from './governance-service.js'
 import type { EvaluateInput, AuditInput } from './governance-service.js'
 import { GovernanceConfigError } from './errors.js'
@@ -4620,4 +4620,99 @@ describe('kill switch on the sideband (issue #402)', () => {
     service.sweep()
     expect(service.audit(auditInput(id), 'h').status).toBe(201)
   })
+})
+
+// ---------------------------------------------------------------------------
+// Match deadline
+// ---------------------------------------------------------------------------
+
+describe('GovernanceService past the match deadline', () => {
+  const value = `${'1'.repeat(60)}!`
+  const scan = (service: GovernanceService, name: string, channel: string) =>
+    service.installScan({
+      origin: 'openclaw',
+      agent_id: 'main',
+      session_id: null,
+      package: { name, source: 'npm' },
+      metadata: { channel_id: channel },
+    })
+
+  beforeEach(() => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+  })
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('denies and audits a call whose metadata regex is too slow', () => {
+    const { service, records } = makeService({
+      policy: compile({
+        default: 'allow',
+        rules: [
+          { match: { metadata: { channel_id: { regex: '^(\\w|\\d)+$' } } }, action: 'allow' },
+        ],
+      }),
+    })
+    const res = service.evaluate(evalInput({ metadata: { channel_id: value } }))
+    expect(res.body['decision']).toBe('deny')
+    expect(records.at(-1)?.record).toMatchObject({
+      policy_decision: 'deny',
+      evidence_chain: { match_stopped: { cause: 'timeout', rule: null, rule_index: 0 } },
+    })
+  })
+
+  it.each([
+    ['metadata regex', { metadata: { channel_id: { regex: '^(\\w|\\d)+$' } } }, 'left-pad'],
+    ['package name glob', { name: '+([0-9]|[a-z0-9])' }, value],
+  ])('denies and audits an install whose %s is too slow', (_label, match, name) => {
+    const { service, records } = makeService({
+      policy: compile({
+        default: 'allow',
+        rules: [],
+        install: { default: 'allow', rules: [{ name: 'slow', match, action: 'allow' }] },
+      }),
+    })
+    const res = scan(service, name, value)
+    expect(res.body['decision']).toBe('deny')
+    expect(res.body['matched_rule']).toBeNull()
+    expect(records.at(-1)?.record).toMatchObject({
+      policy_decision: 'deny',
+      block_reason: 'install_denied',
+      evidence_chain: { match_stopped: { cause: 'timeout', rule: 'slow', rule_index: 0 } },
+    })
+  })
+
+  it.each(['global', 'session'] as const)(
+    'refuses a call whose %s budget match is too slow, naming the cause',
+    (key) => {
+      const { service, records } = makeService({
+        budgets: [
+          {
+            name: 'pot',
+            limit: 100,
+            currency: 'USD',
+            window: '24h',
+            key,
+            on_exceed: 'deny',
+            contributors: [
+              {
+                match: { tool: 'send', input: { '$.memo': { regex: '^(\\w|\\d)+$' } } },
+                field: '$.a',
+              },
+            ],
+          },
+        ],
+      })
+      const res = service.evaluate(evalInput({ arguments: { a: 1, memo: value } }))
+      expect(res.body['decision']).toBe('budget_exceeded')
+      expect(res.body).toMatchObject({
+        limits: { budgets: [{ name: 'pot', reason: 'match_stopped', cause: 'timeout' }] },
+        feedback: { message: expect.stringContaining('could not be completed') as unknown },
+      })
+      expect(records.at(-1)?.record).toMatchObject({
+        block_reason: 'budget_exceeded',
+        evidence_chain: { budgets: [{ name: 'pot', reason: 'match_stopped' }] },
+      })
+    },
+  )
 })

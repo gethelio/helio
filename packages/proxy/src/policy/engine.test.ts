@@ -212,3 +212,80 @@ describe('evaluatePolicy', () => {
     expect(decision.reason).toContain('rule[0]')
   })
 })
+
+// ---------------------------------------------------------------------------
+// Match deadline
+// ---------------------------------------------------------------------------
+
+describe('evaluatePolicy match deadline', () => {
+  const memo = `${'a'.repeat(60)}!`
+
+  it.each(['allow', 'deny'] as const)(
+    'refuses the call when a slow regex in an %s rule passes the deadline',
+    (action) => {
+      const policy = compile({
+        default: 'allow',
+        rules: [
+          { name: 'slow', match: { input: { '$.memo': { regex: '^([a-z]+|\\d)+$' } } }, action },
+        ],
+      })
+      const decision = evaluatePolicy(policy, ctx({ toolName: 'send', toolArguments: { memo } }))
+      expect(decision.action).toBe('deny')
+      expect(decision.matchedRule).toBeUndefined()
+      expect(decision.stopped?.rule?.name).toBe('slow')
+      expect(decision.reason).toBe('Policy evaluation did not finish within 100 ms')
+    },
+  )
+
+  it('refuses the call when a polynomial regex meets a long value', () => {
+    const policy = compile({
+      default: 'allow',
+      rules: [{ match: { input: { '$.memo': { regex: '\\s+$' } } }, action: 'deny' }],
+    })
+    const long = `${' '.repeat(400_000)}x`
+    const decision = evaluatePolicy(policy, ctx({ toolArguments: { memo: long } }))
+    expect(decision.action).toBe('deny')
+    expect(decision.stopped?.rule?.index).toBe(0)
+  })
+
+  it('refuses the call when a slow tool glob passes the deadline', () => {
+    const policy = compile({
+      default: 'allow',
+      rules: [
+        { match: { tool: 'other' }, action: 'deny' },
+        { match: { tool: '+([a-z]|[a-z0-9])' }, action: 'allow' },
+      ],
+    })
+    const decision = evaluatePolicy(policy, ctx({ toolName: memo }))
+    expect(decision.action).toBe('deny')
+    expect(decision.stopped?.rule?.index).toBe(1)
+  })
+
+  // This regex overflows V8's backtrack stack on a value this long, and throws.
+  it('refuses the call when a match throws', () => {
+    const policy = compile({
+      default: 'allow',
+      rules: [
+        {
+          name: 'throws',
+          match: { input: { '$.memo': { regex: '^(?:(a)|(b)|(c)|(d)|(e))*x' } } },
+          action: 'deny',
+        },
+      ],
+    })
+    const long = 'ab'.repeat(2_050_000)
+    const decision = evaluatePolicy(policy, ctx({ toolArguments: { memo: long } }))
+    expect(decision.action).toBe('deny')
+    expect(decision.stopped).toMatchObject({ rule: { name: 'throws' }, cause: 'error' })
+  })
+
+  it('leaves an ordinary decision without a stopped rule', () => {
+    const policy = compile({
+      default: 'allow',
+      rules: [{ match: { input: { '$.memo': { regex: '^admin_' } } }, action: 'deny' }],
+    })
+    const decision = evaluatePolicy(policy, ctx({ toolArguments: { memo } }))
+    expect(decision.action).toBe('allow')
+    expect(decision).not.toHaveProperty('stopped')
+  })
+})

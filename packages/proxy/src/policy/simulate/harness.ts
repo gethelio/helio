@@ -801,7 +801,8 @@ class ReplayRun {
       this.ledgerAmounts.get(`${row.id}\u0000${name}`)
     // Every pot the call fed moves: at the ledger's amount when a row exists,
     // which also charges a pot whose candidate field the call's arguments do
-    // not resolve, else at the candidate's resolved amount.
+    // not resolve, else at the candidate's resolved amount. A row whose budget
+    // match is stopped leaves out the pots after the one it stopped at.
     const charges = concatGatedCharges(
       repriceGatedCharges(
         gated.charges,

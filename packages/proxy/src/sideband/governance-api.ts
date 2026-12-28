@@ -3,6 +3,7 @@ import type { Context } from 'hono'
 import { z } from 'zod'
 import { createHash } from 'node:crypto'
 import type { GovernanceService } from './governance-service.js'
+import { MAX_TOOL_NAME_LENGTH } from '../mcp/tool-name.js'
 import { canonicalize } from '../util/canonical-json.js'
 import { formatZodErrors } from '../util/format-zod-errors.js'
 
@@ -49,7 +50,8 @@ const installScanBody = z.object({
   agent_id: z.string().max(128).nullish(),
   session_id: z.string().max(256).nullish(),
   package: z.object({
-    name: z.string().min(1),
+    // Matched against operator globs and stored, like a tool name.
+    name: z.string().min(1).max(MAX_TOOL_NAME_LENGTH),
     version: z.string().optional(),
     source: z.string().max(64).optional(),
     spec: z.string().optional(),

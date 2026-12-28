@@ -19,6 +19,8 @@ Maintainer notes:
 
 ## [Unreleased]
 
+## [0.18.3] - 2026-12-29
+
 ### Fixed
 
 - **A fractional or `NaN` limit no longer makes `AuditStore` throw** (#136).
@@ -29,6 +31,16 @@ Maintainer notes:
 
 ### Security
 
+- **A slow regex or glob can no longer block the proxy** (GHSA-r2wg-jrqf-9672). In
+  every release so far, one call with a value that a `regex` condition or a glob in
+  `helio.yaml` is slow on, such as `^([a-z]+|\d)+$` or `*_*_*_*`, could stop the
+  proxy from answering anyone until it was killed. Each evaluation of a call now
+  stops after 100 ms and the call is refused; the log and the audit record name the
+  rule or budget. No config that loads today is refused. See
+  [Slow patterns](docs/policies.md#slow-patterns).
+- **Calls are refused while the proxy has fewer than 8 free file descriptors**, if
+  the config has any rule or budget: the time limit needs a few of them.
+- **An install scan refuses a package `name` over 1,024 characters** with a `400`.
 - **js-yaml `4.3.2` → `4.3.3`** (GHSA-2xrw-5p2q-h55j, high: a mapping key that is a
   sequence of repeated aliases could use enough memory to end the process, from a
   file of about 1 MB). js-yaml parses `helio.yaml`, which is operator-authored, so
@@ -2297,7 +2309,8 @@ Helio's first public release.
 - Secret scanning is now part of the default quality gate (pre-commit + CI),
   designed to prevent accidental credential commits before merge.
 
-[Unreleased]: https://github.com/gethelio/helio/compare/v0.18.2...HEAD
+[Unreleased]: https://github.com/gethelio/helio/compare/v0.18.3...HEAD
+[0.18.3]: https://github.com/gethelio/helio/compare/v0.18.2...v0.18.3
 [0.18.2]: https://github.com/gethelio/helio/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/gethelio/helio/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/gethelio/helio/compare/v0.17.0...v0.18.0

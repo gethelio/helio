@@ -71,6 +71,10 @@ What a call leaves behind is bounded too. The audit trail stores arguments over 
 
 These limits bound the memory that requests, responses and session state cost in the proxy's heap. Memory outside the heap can grow with the number of open connections, and parsing large answers can take the process well above its heap size, so size the container as [Heap and container size](docs/configuration.md#heap-and-container-size) says. They are not rate limiting: a client that can reach the port can still keep it busy, delay other large answers, or fill a limiter table and keep new sessions out, and a full share refuses other large calls until it drains. Keep the agent edge on loopback or a private network.
 
+### Time spent matching patterns
+
+Rules and budgets match `regex` conditions and globs against values the caller chose, on the thread that serves every port, and some patterns take exponentially longer as the value grows. An evaluation is therefore stopped after 100 ms and the call is refused, so a slow pattern costs the call that hit it and not the whole proxy. The load-time check for nested quantifiers finds only some of these patterns. Keeping the limit needs a few free file descriptors; when a client has used them up with open connections, every call is refused until some are free, unless the config has no rules and no budgets. This is not rate limiting: a client that keeps sending slow calls takes up to 100 ms for each evaluation, and a call can need three. See [Slow patterns](docs/policies.md#slow-patterns).
+
 ### Clients that share an upstream
 
 All clients of a proxy share its `stdio` server process, or its one `sse` stream. Helio sends every call to such an upstream under an id of its own and gives each answer only to the call it belongs to, whatever ids the clients chose. A cancellation is passed on only when it names exactly one waiting call of the same session.

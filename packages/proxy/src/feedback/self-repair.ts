@@ -147,11 +147,16 @@ export interface BudgetBreachBlock {
   readonly reset_at: string | null
   /**
    * `invalid_amount`: the contributor amount was missing or invalid (fail
-   * closed). `capacity`: the call needs a new pot and no further one can be
-   * tracked. Absent on an ordinary breach.
+   * closed). `match_stopped`: matching the call against the budget gave no
+   * answer (fail closed). `capacity`: the call needs a new pot and no
+   * further one can be tracked. Absent on an ordinary breach.
    */
-  readonly reason?: 'invalid_amount' | 'capacity'
+  readonly reason?: 'invalid_amount' | 'match_stopped' | 'capacity'
 }
+
+/** What a caller can do about a call whose matching gave no answer. */
+export const MATCH_STOPPED_SUGGESTION =
+  'Retry with shorter argument values, or later. If it keeps failing, ask the operator to check the Helio log.'
 
 /** One or more named budgets denied the call (issue #14). */
 export interface BudgetExceededFeedback extends SelfRepairFeedbackBase {
@@ -648,7 +653,7 @@ export function buildBudgetExceededFeedback(
       window: failure.budget.windowRaw,
       on_exceed: failure.budget.onExceed,
       reset_at: failure.resetAtMs === null ? null : new Date(failure.resetAtMs).toISOString(),
-      reason: 'invalid_amount' as const,
+      reason: failure.reason,
     })),
   ]
 
@@ -659,9 +664,11 @@ export function buildBudgetExceededFeedback(
   const atCapacity = failures.length === 0 && overspent.length === 0 && breaches.length > 0
   const suggestion = atCapacity
     ? capacitySuggestion('budgets')
-    : failures.length > 0
-      ? `Budget ${failures.map((f) => `"${f.budget.name}"`).join(', ')} could not read a valid spend amount from this call. Retry with a non-negative finite amount in the expected field.`
-      : `Budget ${overspent.map((b) => `"${b.budget.name}"`).join(', ')} would be exceeded by this call. Wait for the window to reset or reduce the amount.`
+    : failures.some((failure) => failure.reason === 'match_stopped')
+      ? MATCH_STOPPED_SUGGESTION
+      : failures.length > 0
+        ? `Budget ${failures.map((f) => `"${f.budget.name}"`).join(', ')} could not read a valid spend amount from this call. Retry with a non-negative finite amount in the expected field.`
+        : `Budget ${overspent.map((b) => `"${b.budget.name}"`).join(', ')} would be exceeded by this call. Wait for the window to reset or reduce the amount.`
 
   // Retryability hinges on the actual breaches: duration windows replenish,
   // session pots never do. Invalid amounts are fixable, but only when no

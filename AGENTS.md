@@ -103,7 +103,7 @@ Helio sits in the critical path between AI agents and external systems. A vulner
 
 ### Policy Engine Security
 
-- **Policy evaluation is pure and deterministic.** Given the same compiled policy and match context, the result must always be the same. No side effects during evaluation.
+- **Policy evaluation is pure and deterministic.** Given the same compiled policy and match context, the result must always be the same. No side effects during evaluation. The one exception is the match deadline (`policy/match-deadline.ts`): an evaluation that runs past 100 ms, or fails, is refused, and no later step may loosen that deny.
 - **Invalid config must never crash the proxy.** Hot-reload validation failures keep the previous valid policy set and log the error. The proxy must remain operational.
 - **Default-deny is the recommended production posture.** The default `policies.default: allow` is for development convenience. Documentation and examples should make clear that production deployments should use `default: deny`.
 

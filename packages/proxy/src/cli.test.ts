@@ -5934,6 +5934,16 @@ ${dashboard}audit:
     }
   }, 15_000)
 
+  it('starts when an upstream lists a name that a tool glob is slow on', async () => {
+    const stderr = await bootStderr({
+      tools: [{ name: `${'a'.repeat(60)}!`, inputSchema: { type: 'object' } }],
+      rules: `\n    - match: { tool: '+([a-z]|[a-z0-9])' }
+      action: deny
+`,
+    })
+    expect(stderr).toContain('could not be matched against the listed tool names in time')
+  }, 15_000)
+
   it('(e) prints none annotated for a zero-annotation upstream', async () => {
     const stderr = await bootStderr({ tools: BARE_TOOLS })
     expect(stderr).toContain(

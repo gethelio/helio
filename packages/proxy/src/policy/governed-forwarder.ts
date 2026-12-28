@@ -10,6 +10,7 @@ import type {
 import { INTERNAL_ERROR, INVALID_PARAMS } from '../mcp/types.js'
 import { isModernProtocolClaim } from '../mcp/protocol-version.js'
 import type { CompiledPolicy } from './types.js'
+import { matchStoppedBlock } from './engine.js'
 import type { PolicyDecision } from './engine.js'
 import { decide } from './decision-pipeline.js'
 import type { DriftMode } from './decision-pipeline.js'
@@ -67,7 +68,7 @@ import type { RateLimiter, RateLimitResult } from './rate-limiter.js'
 import type { SpendLimiter, SpendLimitResult } from './spend-limiter.js'
 import { ruleBucketKey, toolLimitKey } from './bucket-key.js'
 import { resolvePath } from './matchers.js'
-import type { BudgetEngine, BudgetPeekEntry } from '../budget/engine.js'
+import type { BudgetChargeFailure, BudgetEngine, BudgetPeekEntry } from '../budget/engine.js'
 import type { CompiledApproval } from './types.js'
 import {
   gateSession,
@@ -1339,19 +1340,27 @@ export class GovernedForwarder implements McpForwarder {
     if (overspent.length > 0) engine.reportBreaches(overspent)
 
     if (anyHardDeny) {
-      if (failures.length > 0) {
+      const names = (reason: BudgetChargeFailure['reason']) =>
+        failures
+          .filter((failure) => failure.reason === reason)
+          .map((failure) => `"${failure.budget.name}"`)
+          .join(', ')
+      const invalid = names('invalid_amount')
+      const stopped = names('match_stopped')
+      if (invalid) {
         // eslint-disable-next-line no-console -- Intentional operational warning
         console.error(
-          `[helio] Warning: budget ${failures.map((f) => `"${f.budget.name}"`).join(', ')} could not resolve a valid amount for tool "${toolName}", denying request`,
+          `[helio] Warning: budget ${invalid} could not resolve a valid amount for tool "${toolName}", denying request`,
         )
       }
       const feedback = buildBudgetExceededFeedback(decision, breaches, failures)
       // The message is budget-specific by design: a matched rule's feedback
       // describes the RULE (which may well have said allow), not the budget
       // that denied the call.
-      const message =
-        failures.length > 0
-          ? `Budget denied: invalid amount for ${failures.map((f) => `"${f.budget.name}"`).join(', ')}`
+      const message = stopped
+        ? `Budget denied: matching could not be completed for ${stopped}`
+        : invalid
+          ? `Budget denied: invalid amount for ${invalid}`
           : overspent.length > 0
             ? `Budget exceeded: ${overspent.map((entry) => `"${entry.budget.name}"`).join(', ')}`
             : `Budget cannot track another key: ${breaches.map((entry) => `"${entry.budget.name}"`).join(', ')}`
@@ -1365,6 +1374,7 @@ export class GovernedForwarder implements McpForwarder {
             bucket_key: failure.bucketKey,
             allowed: false,
             reason: failure.reason,
+            ...(failure.cause && { cause: failure.cause }),
             spent: failure.spent,
             limit: failure.budget.limit,
             remaining: failure.remaining,
@@ -2011,6 +2021,7 @@ export class GovernedForwarder implements McpForwarder {
               bucket_key: failure.bucketKey,
               allowed: false,
               reason: failure.reason,
+              ...(failure.cause && { cause: failure.cause }),
               spent: failure.spent,
               limit: failure.budget.limit,
               remaining: failure.remaining,
@@ -2243,6 +2254,13 @@ export class GovernedForwarder implements McpForwarder {
           mode: drift.mode,
           changes: drift.event.changes,
         },
+      }
+    }
+
+    if (decision.stopped) {
+      evidenceChain = {
+        ...(evidenceChain ?? {}),
+        match_stopped: matchStoppedBlock(decision.stopped),
       }
     }
 

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import {
+  classifyLiveSurface,
   classifySurface,
   formatSurfaceLine,
   formatCoverageLine,
@@ -628,5 +629,111 @@ describe('pairRuleLabel', () => {
     expect(pairRuleLabel(only, { default_action: 'allow', on_tool_drift: 'block' })).toBe(
       'drifted, on_tool_drift block',
     )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Match deadline
+// ---------------------------------------------------------------------------
+
+describe('classifyLiveSurface', () => {
+  const { policy } = compilePolicies({
+    default: 'allow',
+    dry_run: false,
+    rules: [{ match: { tool: '+([a-z]|[a-z0-9])' }, action: 'deny' }],
+  })
+
+  it('reports every door as unavailable when a name is too slow to classify', () => {
+    const report = classifyLiveSurface({
+      policy,
+      environment: undefined,
+      doors: [
+        {
+          kind: 'upstream',
+          name: 'files',
+          tools: [
+            {
+              name: 'read',
+              annotations: undefined,
+              current_annotations: undefined,
+              drifted: false,
+            },
+          ],
+        },
+        {
+          kind: 'adapter',
+          origin: 'openclaw',
+          tools: [
+            {
+              name: `${'a'.repeat(60)}!`,
+              annotations: undefined,
+              current_annotations: undefined,
+              drifted: false,
+            },
+          ],
+        },
+      ],
+    })
+    expect(report.pairs).toBe(0)
+    expect(report.doors.map((door) => door.available)).toEqual([false, false])
+    expect(report.doors[0]?.unavailable_reason).toContain('could not be matched')
+  })
+
+  it.each([
+    { flag_destructive: 'require_approval' },
+    { on_tool_drift: 'require_approval' },
+  ] as const)('reports the deny of a stopped evaluation, not an approval: %o', (extra) => {
+    const compiled = compile({
+      default: 'allow',
+      rules: [{ match: { tool: 'x' }, action: 'allow' }],
+      ...extra,
+    })
+    // Answers the report's own match, then fails inside the evaluation.
+    let calls = 0
+    const test = () => {
+      if (++calls === 1) return false
+      throw new RangeError('stack')
+    }
+    const report = classifySurface({
+      policy: {
+        ...compiled,
+        rules: compiled.rules.map((rule) => ({
+          ...rule,
+          match: { ...rule.match, tool: { pattern: 'x', test } },
+        })),
+      },
+      environment: undefined,
+      doors: [
+        {
+          kind: 'upstream',
+          name: 'files',
+          tools: [tool('send', undefined, { drifted: 'on_tool_drift' in extra })],
+        },
+      ],
+    })
+    expect(JSON.stringify(report)).toContain('"effective_action":"deny"')
+    expect(JSON.stringify(report)).not.toContain('"effective_action":"require_approval"')
+  })
+
+  it('is classifySurface when nothing is slow', () => {
+    const live = {
+      policy,
+      environment: undefined,
+      doors: [
+        {
+          kind: 'upstream' as const,
+          name: 'files',
+          tools: [
+            {
+              name: 'read',
+              annotations: undefined,
+              current_annotations: undefined,
+              drifted: false,
+            },
+          ],
+        },
+      ],
+    }
+    expect(classifyLiveSurface(live)).toEqual(classifySurface(live))
   })
 })

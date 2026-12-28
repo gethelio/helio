@@ -15,6 +15,7 @@
 import type { CompiledPolicy, PolicyAction, ToolAnnotationHints } from './types.js'
 import { evaluatePolicy } from './engine.js'
 import type { PolicyDecision } from './engine.js'
+import { matchStopWarning } from './match-deadline.js'
 import type { ToolDriftEvent } from './annotation-cache.js'
 import { isWellFormedSessionId, sessionRequiredForGroundingMessage } from './session-gate.js'
 import type { EvidenceStore } from '../evidence/store.js'
@@ -66,10 +67,10 @@ export interface DecideInput {
    */
   readonly upstream?: string | undefined
   /**
-   * Where the one operational line `decide()` can print goes: the
-   * `flag_destructive: log` notice. Absent, it prints to `console.error` as
-   * both doors expect; a policy simulation passes a collector so a replay
-   * emits no operational output.
+   * Where the operational lines `decide()` can print go: the
+   * `flag_destructive: log` notice and the match stop warning. Absent,
+   * they print to `console.error` as both doors expect; a policy simulation
+   * passes a collector so a replay emits no operational output.
    */
   readonly warn?: (message: string) => void
 }
@@ -94,11 +95,12 @@ export interface PipelineDecision {
 /**
  * Run the policy decision pipeline for one tool call.
  *
- * Pure with respect to limiter and audit state. The only side effect is an
- * operational line when `flag_destructive: log` matches an unguarded
+ * Pure with respect to limiter and audit state. The only side effects are
+ * operational lines: one when `flag_destructive: log` matches an unguarded
  * destructive tool, preserved verbatim from the original forwarder so MCP
- * behavior is bit-identical, printed through `input.warn` when a caller
- * supplies one and to `console.error` otherwise.
+ * behavior is bit-identical, and one when matching gives no answer. They
+ * go through `input.warn` when a caller supplies one and to `console.error`
+ * otherwise.
  */
 export function decide(input: DecideInput): PipelineDecision {
   const { toolName, toolArguments, policy, environment, evidenceStore } = input
@@ -130,7 +132,7 @@ export function decide(input: DecideInput): PipelineDecision {
   // annotations (what the operator reviewed) and the current upstream claim —
   // the stricter decision wins, so a definition flip cannot weaken enforcement
   // in either direction.
-  if (driftEvent && driftMode === 'log') {
+  if (driftEvent && driftMode === 'log' && !decision.stopped) {
     const currentDecision = evaluatePolicy(policy, {
       toolName,
       annotations: input.currentAnnotations,
@@ -142,6 +144,16 @@ export function decide(input: DecideInput): PipelineDecision {
     decision = stricterDecision(decision, currentDecision)
   }
 
+  // A call that could not be evaluated is refused. The steps below may replace
+  // a deny that has no matched rule with an approval, so they leave this one.
+  const stopped = decision.stopped
+  if (stopped) {
+    const { rule } = stopped
+    const label = rule?.name ? `"${rule.name}"` : `[${String(rule?.index ?? 0)}]`
+    const warn = input.warn ?? defaultWarn
+    warn(matchStopWarning(`policy rule ${label}`, stopped))
+  }
+
   // Irreversible action detection: when no explicit rule matched, check if the
   // tool is destructive and apply flag_destructive behavior.
   const baselineDestructive = annotations?.destructiveHint ?? true // MCP default
@@ -150,7 +162,7 @@ export function decide(input: DecideInput): PipelineDecision {
   const isDestructive = baselineDestructive || currentDestructive
   let flaggedDestructive = false
 
-  if (isDestructive && !decision.matchedRule && policy.flagDestructive) {
+  if (isDestructive && !decision.matchedRule && !stopped && policy.flagDestructive) {
     flaggedDestructive = true
 
     if (policy.flagDestructive === 'log') {
@@ -170,7 +182,7 @@ export function decide(input: DecideInput): PipelineDecision {
   // the operator reviewed, so on_tool_drift overrides whatever rule evaluation
   // produced ("log" leaves the decision untouched).
   let driftBlocked = false
-  if (driftEvent && driftMode !== 'log') {
+  if (driftEvent && (driftMode === 'block' || (driftMode === 'require_approval' && !stopped))) {
     driftBlocked = driftMode === 'block'
     decision = {
       action: driftMode === 'block' ? 'deny' : 'require_approval',
@@ -285,14 +297,20 @@ const ACTION_SEVERITY: Record<PolicyAction, number> = {
   allow: 0,
 }
 
-/** The doors' outlet for the `flag_destructive: log` line. */
+/** The doors' outlet for the operational lines. */
 function defaultWarn(message: string): void {
   // eslint-disable-next-line no-console -- Intentional operational warning
   console.error(message)
 }
 
-/** Pick the stricter of two policy decisions (ties keep the first). */
+/**
+ * Pick the stricter of two policy decisions. Ties keep the first, except that
+ * a deny from a stopped evaluation always wins: another deny may still be
+ * loosened by a later step, and that one may not.
+ */
 export function stricterDecision(a: PolicyDecision, b: PolicyDecision): PolicyDecision {
+  if (a.stopped) return a
+  if (b.stopped) return b
   return ACTION_SEVERITY[b.action] > ACTION_SEVERITY[a.action] ? b : a
 }
 

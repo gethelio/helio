@@ -317,3 +317,97 @@ describe('warn on DecideInput (issue #488)', () => {
     expect(printed).toEqual([[LINE]])
   })
 })
+
+// ---------------------------------------------------------------------------
+// Match deadline
+// ---------------------------------------------------------------------------
+
+describe('decide past the match deadline', () => {
+  const slow = (overrides: Partial<PoliciesConfig> = {}) =>
+    compile({
+      default: 'allow',
+      rules: [
+        {
+          name: 'slow',
+          match: { input: { '$.memo': { regex: '^(\\w|\\d)+$' } } },
+          action: 'allow',
+        },
+      ],
+      ...overrides,
+    })
+  const run = (policy: CompiledPolicy, overrides: Partial<DecideInput> = {}) => {
+    const lines: string[] = []
+    const result = decide(
+      input({
+        policy,
+        toolArguments: { memo: `${'1'.repeat(60)}!` },
+        warn: (line) => lines.push(line),
+        ...overrides,
+      }),
+    )
+    return { result, lines }
+  }
+
+  it('denies, and names the rule for the operator without the value', () => {
+    const { result, lines } = run(slow())
+    expect(result.decision.action).toBe('deny')
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('policy rule "slow"')
+    expect(lines[0]).not.toContain('1111')
+  })
+
+  it('stays a deny when flag_destructive would ask for approval', () => {
+    const { result } = run(slow({ flag_destructive: 'require_approval' }), {
+      baselineAnnotations: { destructiveHint: true },
+    })
+    expect(result.decision.action).toBe('deny')
+    expect(result.flaggedDestructive).toBe(false)
+  })
+
+  it('stays a deny when drift would ask for approval', () => {
+    const { result } = run(slow({ on_tool_drift: 'require_approval' }), {
+      driftEvent: drift(['description']),
+    })
+    expect(result.decision.action).toBe('deny')
+  })
+
+  it('is evaluated once in log-mode drift', () => {
+    const { result, lines } = run(slow({ on_tool_drift: 'log' }), {
+      driftEvent: drift(['description']),
+    })
+    expect(result.decision.action).toBe('deny')
+    expect(lines).toHaveLength(1)
+  })
+
+  it('stays a deny when only the evaluation on the current annotations is stopped', () => {
+    const policy = compile({
+      default: 'deny',
+      on_tool_drift: 'log',
+      flag_destructive: 'require_approval',
+      rules: [
+        {
+          name: 'slow',
+          match: {
+            annotations: { readOnlyHint: true },
+            input: { '$.memo': { regex: '^(\\w|\\d)+$' } },
+          },
+          action: 'allow',
+        },
+      ],
+    })
+    const { result, lines } = run(policy, {
+      driftEvent: drift(['annotations']),
+      baselineAnnotations: { readOnlyHint: false, destructiveHint: true },
+      currentAnnotations: { readOnlyHint: true },
+    })
+    expect(result.decision.action).toBe('deny')
+    expect(result.flaggedDestructive).toBe(false)
+    expect(lines).toHaveLength(1)
+  })
+
+  it('is a simulated deny under global dry_run', () => {
+    const { result } = run(slow({ dry_run: true }))
+    expect(result.decision.action).toBe('deny')
+    expect(result.isDryRun).toBe(true)
+  })
+})

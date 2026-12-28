@@ -112,7 +112,7 @@ When the call's tool matches a configured [budget](./policies.md#cross-tool-spen
 
 (The MCP door's self-repair feedback spells the reset field as ISO-8601 `reset_at`; the sideband and `GET /api/budgets` use epoch `reset_at_ms`. Each door keeps its established reset-field idiom — a deliberate per-surface split, not drift.)
 
-A breach of an `on_exceed: deny` budget returns `decision: "budget_exceeded"` — **terminal at `/evaluate`**, like the other blocking decisions: the audit record is written immediately and nothing is recorded on any budget. A budget whose contributor cannot read a valid amount from the arguments fails closed the same way, with `reason: "invalid_amount"` inside its block, regardless of its `on_exceed`. A breach of an `on_exceed: require_approval` budget instead returns `decision: "require_approval"` with the standard `approval` block — the break-glass ticket; see [Approvals](#approvals) for how it merges with a rule-level approval. When budgets alone triggered the approval, `feedback` explains the breach so the host dialog can show why. On an allowed call the budget charges commit at `/audit`, only when the call actually executed; `actual_amount`, when supplied, overrides every budget charge (a call has one true realized cost) as well as the spend-rule amount. Budget enforcement on this tier is subject to [the TOCTOU caveat](#the-crash-ttl-and-toctou-caveats) below, like every other counter this API consumes at `/audit`.
+A breach of an `on_exceed: deny` budget returns `decision: "budget_exceeded"` — **terminal at `/evaluate`**, like the other blocking decisions: the audit record is written immediately and nothing is recorded on any budget. A budget whose contributor cannot read a valid amount from the arguments fails closed the same way, with `reason: "invalid_amount"` inside its block, regardless of its `on_exceed`. So does a budget whose patterns [could not be matched](./policies.md#slow-patterns), with `reason: "match_stopped"` and the `cause` (`timeout`, `error` or `no_descriptors`). A breach of an `on_exceed: require_approval` budget instead returns `decision: "require_approval"` with the standard `approval` block — the break-glass ticket; see [Approvals](#approvals) for how it merges with a rule-level approval. When budgets alone triggered the approval, `feedback` explains the breach so the host dialog can show why. On an allowed call the budget charges commit at `/audit`, only when the call actually executed; `actual_amount`, when supplied, overrides every budget charge (a call has one true realized cost) as well as the spend-rule amount. Budget enforcement on this tier is subject to [the TOCTOU caveat](#the-crash-ttl-and-toctou-caveats) below, like every other counter this API consumes at `/audit`.
 
 ## `POST /audit`
 
@@ -196,7 +196,7 @@ Evaluates a package/skill install against the operator's `policies.install` rule
 { "evaluation_id": "…", "decision": "deny", "reason": "Matched \"block-evil\" → deny_install", "matched_rule": "block-evil", "matched_rule_index": 0, "feedback": { "message": "…" } }
 ```
 
-Install rules can match on the package `name` (glob), `source`, and `metadata.*` context (the same well-known keys). `metadata.agent_id` is rejected here too (see `/evaluate`).
+Install rules can match on the package `name` (glob; at most 1,024 characters, a longer one is a `400`), `source`, and `metadata.*` context (the same well-known keys). `metadata.agent_id` is rejected here too (see `/evaluate`).
 
 ## Approvals
 
