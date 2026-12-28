@@ -19,6 +19,8 @@ Maintainer notes:
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-28
+
 ### Fixed
 
 - **An `sse` upstream keeps working after `connect_timeout`** (#555). In every
@@ -2279,7 +2281,8 @@ Helio's first public release.
 - Secret scanning is now part of the default quality gate (pre-commit + CI),
   designed to prevent accidental credential commits before merge.
 
-[Unreleased]: https://github.com/gethelio/helio/compare/v0.18.1...HEAD
+[Unreleased]: https://github.com/gethelio/helio/compare/v0.18.2...HEAD
+[0.18.2]: https://github.com/gethelio/helio/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/gethelio/helio/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/gethelio/helio/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/gethelio/helio/compare/v0.16.1...v0.17.0
