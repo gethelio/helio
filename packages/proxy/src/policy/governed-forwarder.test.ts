@@ -1650,6 +1650,46 @@ describe('GovernedForwarder', () => {
       expect(record['origin']).toBe('mcp')
     })
 
+    it('audits a tools/call whose params cannot be cloned as a rejected record', async () => {
+      const inner = mockForwarder()
+      const auditWriter = fakeAuditWriter()
+      const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }), {
+        auditWriter,
+      })
+      // Nested too deeply for structuredClone to copy, so the params can be
+      // neither forwarded nor stored as they are.
+      let nested: unknown = 'leaf'
+      for (let depth = 0; depth < 4_000; depth++) nested = [nested]
+
+      const result = await governed.forward({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'deep_tool', arguments: { d: nested } },
+        session: { id: 'run-a', source: 'header' },
+      })
+
+      expect(inner.forward).not.toHaveBeenCalled()
+      const error = errorFromResult(result)
+      expect(error.code).toBe(-32602)
+      expect(error.data).toMatchObject({ blocked: true, reason: 'invalid_params' })
+      expect(auditWriter.push).not.toHaveBeenCalled()
+      expect(auditWriter.pushImmediate).toHaveBeenCalledTimes(1)
+      expect(auditWriter.pushImmediate.mock.calls[0]?.[0]).toMatchObject({
+        tool_name: 'deep_tool',
+        tool_input: {},
+        policy_decision: 'rejected',
+        block_reason: 'invalid_params',
+        matched_rule: null,
+        matched_rule_index: null,
+        session_id: 'run-a',
+        record_kind: 'tool_call',
+        origin: 'mcp',
+        upstream_response: null,
+        upstream_error: null,
+      })
+    })
+
     it('forwards a tool name of 1,024 characters', async () => {
       const inner = mockForwarder()
       const governed = new GovernedForwarder(inner, compile({ default: 'allow', rules: [] }))

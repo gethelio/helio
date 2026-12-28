@@ -19,6 +19,13 @@ Maintainer notes:
 
 ## [Unreleased]
 
+### Fixed
+
+- **A `tools/call` nested too deeply to copy leaves an audit record** (#550). It
+  was refused with `-32602` as before, but the trail had nothing. The record is
+  `rejected` with `block_reason: invalid_params` and no arguments. Thanks to
+  @jay23606.
+
 ## [0.18.2] - 2026-12-28
 
 ### Fixed

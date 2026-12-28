@@ -3110,7 +3110,7 @@ describe('kill_switch records and the aggregates (issue #402)', () => {
     )
     expect([...NON_BLOCK_REASONS]).toEqual(sorted)
     expect(NON_BLOCK_REASONS.indexOf('kill_switch')).toBe(
-      NON_BLOCK_REASONS.indexOf('install_denied') + 1,
+      NON_BLOCK_REASONS.indexOf('invalid_params') + 1,
     )
   })
 
