@@ -95,7 +95,12 @@ The attribution fields and the context fields are optional-absent: `session_sour
 ```ts
 import { createHmac, timingSafeEqual } from 'node:crypto'
 
-function verifyHelioSignature(rawBody: string, secret: string, signatureHeader: string): boolean {
+function verifyHelioSignature(
+  rawBody: string | Buffer,
+  secret: string,
+  signatureHeader: string | undefined,
+): boolean {
+  if (!signatureHeader) return false
   const expected = `sha256=${createHmac('sha256', secret).update(rawBody).digest('hex')}`
   const trusted = Buffer.from(expected)
   const received = Buffer.from(signatureHeader)
@@ -103,6 +108,8 @@ function verifyHelioSignature(rawBody: string, secret: string, signatureHeader: 
   return timingSafeEqual(trusted, received)
 }
 ```
+
+Pass the body exactly as it arrived, before any JSON parsing: a parsed and re-serialized body can differ in spacing or escaping, and then the signature does not match. Reject the request when the function returns `false`.
 
 > **Important:** Always use a timing-safe comparison (like `timingSafeEqual`)
 > rather than `===` to prevent timing attacks.
