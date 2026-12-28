@@ -97,9 +97,8 @@ overrides:
 auditConfig:
   ignoreGhsas:
     # esbuild dev-server file read (low, dev-only): only the 0.27.4 instance
-    # (via tsup/bundle-require and tsx) is in range, none of them run the dev
-    # server, and tsup's ^0.27.0 / tsx's ~0.27.0 cannot reach 0.28.1; triage
-    # record on #64.
+    # (via tsup/bundle-require) is in range, neither runs the dev server, and
+    # tsup's ^0.27.0 cannot reach 0.28.1; triage record on #64.
     - GHSA-g7r4-m6w7-qqqr
 
 # Native build scripts approved to run at install (pnpm 11 renamed
