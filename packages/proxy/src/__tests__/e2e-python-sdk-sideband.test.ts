@@ -60,7 +60,7 @@ const e2eDescribe = pyPreflight.ok ? describe : describe.skip
 // accidentally satisfy auth.
 const SDK_TOKEN = randomBytes(32).toString('hex')
 
-e2eDescribe('E2E: Python SDK → sideband → proxy → evidence grounding', () => {
+e2eDescribe('E2E: Python SDK → sideband → proxy → evidence grounding', { timeout: 15_000 }, () => {
   let upstream: { port: number; close: () => Promise<void> }
   let proxyManaged: ManagedServer
   let proxyUrl: string
@@ -227,5 +227,4 @@ e2eDescribe('E2E: Python SDK → sideband → proxy → evidence grounding', () 
     const errorPayload = JSON.parse(jsonLine ?? '') as { error: string; status_code: number }
     expect(errorPayload.status_code).toBe(401)
   })
-},
-15_000)
+})
