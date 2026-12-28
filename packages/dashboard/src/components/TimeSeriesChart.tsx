@@ -41,7 +41,9 @@ export function TimeSeriesChart({ data, height = 240, color = '#6366f1' }: TimeS
           width={40}
         />
         <Tooltip
-          labelFormatter={(label) => formatUtcHour(String(label), { label: true })}
+          labelFormatter={(label) =>
+            typeof label === 'string' ? formatUtcHour(label, { label: true }) : label
+          }
           formatter={(value) => [String(value), 'Actions']}
           contentStyle={{
             fontSize: 12,

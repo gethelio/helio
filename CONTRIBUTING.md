@@ -267,9 +267,9 @@ Our audit posture reflects that:
 
 Current ignores (each with no exploit path in our usage, tracked for removal):
 
-| GHSA                  | Package (path)                                                          | Why ignored                                                                                                                              | Tracking |
-| --------------------- | ----------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | -------- |
-| `GHSA-g7r4-m6w7-qqqr` | esbuild 0.27.4 (via `tsup`/`bundle-require` and `tsx`, build/exec only) | dev-server file read; none of those tools run the esbuild dev server, and their `^0.27.0` / `~0.27.0` ranges cannot reach the 0.28.1 fix | #64      |
+| GHSA                  | Package (path)                                           | Why ignored                                                                                                              | Tracking |
+| --------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ | -------- |
+| `GHSA-g7r4-m6w7-qqqr` | esbuild 0.27.4 (via `tsup`/`bundle-require`, build only) | dev-server file read; neither tool runs the esbuild dev server, and `tsup`'s `^0.27.0` range cannot reach the 0.28.1 fix | #64      |
 
 ## Issue Labels
 
