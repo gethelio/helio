@@ -19,6 +19,14 @@ Maintainer notes:
 
 ## [Unreleased]
 
+### Fixed
+
+- **A fractional or `NaN` limit no longer makes `AuditStore` throw** (#136).
+  `list()`, `listForExport()` and `iterateForExport()` failed with SQLite's
+  `datatype mismatch`. A fraction is now rounded down, and `NaN` counts as the
+  smallest limit. Only code that calls the store directly was affected. Thanks to
+  @ulrichheringer.
+
 ## [0.18.2] - 2026-12-28
 
 ### Fixed
@@ -360,10 +368,6 @@ Maintainer notes:
 
 ### Fixed
 
-- **`AuditStore.list()` and `listForExport()` accept any numeric limit.**
-  `clamp()` now returns `min` for NaN or Infinity and floors fractional
-  values, so the limit always binds to SQLite instead of throwing
-  `datatype mismatch` (#136).
 - **A `regex` that does not compile is reported as invalid, not catastrophic.**
   On a rule's `match.input`, a rule's `match.metadata` and a budget
   contributor's `match.input`, a pattern the engine rejects is now reported
