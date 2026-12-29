@@ -151,6 +151,14 @@ describe('ToolAnnotationCache limits', () => {
     expect(cache.snapshotTools().map((tool) => tool.name)).toEqual([longest])
   })
 
+  it('ignores a malformed listed name, which no call may carry', () => {
+    const cache = new ToolAnnotationCache()
+    const update = cache.update(
+      listOf([{ name: 'a\nb' }, { name: ' a' }, { name: '../a' }, { name: 'team/a' }]),
+    )
+    expect(update).toMatchObject({ baselined: ['team/a'], drifted: [], unbaselined: 0 })
+  })
+
   it('counts the names of repeated tools it has no baseline for, and gives them back', () => {
     const budget = new DefinitionBudget(2_000)
     const cache = new ToolAnnotationCache({ baselineBudget: budget })

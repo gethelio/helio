@@ -19,7 +19,8 @@ const originSchema = z
 
 // Reserved keys that have their own audit column (currently `agent_id`) are rejected
 // at the service layer (GovernanceService.evaluate/installScan), which also covers
-// direct embedders — so there is intentionally no route-level guard here.
+// direct embedders — so there is intentionally no route-level guard here. The same
+// holds for malformed tool and package names.
 const metadataSchema = z.record(z.string(), z.unknown()).nullish()
 
 const toolDefinitionSchema = z.object({

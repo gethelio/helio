@@ -647,3 +647,23 @@ describe('POST /evaluate — budget_exceeded over HTTP (issue #14)', () => {
     store.close()
   })
 })
+
+// ---------------------------------------------------------------------------
+// Malformed names
+// ---------------------------------------------------------------------------
+
+describe('malformed names', () => {
+  it.each(['\nblocked', 'blocked\n', 'blo\u2028cked', ' blocked', '../blocked'])(
+    'refuses %j with a 400',
+    async (name) => {
+      const { post, store } = setup()
+      const evaluated = await post('/evaluate', evalBody({ tool: { name } }))
+      const scanned = await post('/install-scan', { origin: 'openclaw', package: { name } })
+      for (const res of [evaluated, scanned]) {
+        expect(res.status).toBe(400)
+        expect(await res.json()).toMatchObject({ error: 'invalid_name' })
+      }
+      store.close()
+    },
+  )
+})

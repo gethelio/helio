@@ -284,6 +284,12 @@ describe('AuditFilterBar', () => {
     expect(option.getAttribute('value')).toBe('tool_name_too_long')
   })
 
+  it('exposes a Tool Name Malformed block-reason option', () => {
+    renderBar()
+    const option = screen.getByRole('option', { name: 'Tool Name Malformed' })
+    expect(option.getAttribute('value')).toBe('tool_name_malformed')
+  })
+
   it('renders an origin free-text input and a record-kind select, calling setFilter (#16)', () => {
     const setFilter = vi.fn()
     renderBar({ setFilter })

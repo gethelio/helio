@@ -29,7 +29,7 @@ The host-enforced grade is **cooperative**: it works only if the adapter faithfu
 
 An adapter built on this API **MUST**:
 
-1. **Fail closed.** If `/evaluate` is unreachable, times out, or returns 5xx, **block** the tool call. Never proceed on a failed decision — this is the property that couples tool execution to Helio's liveness.
+1. **Fail closed.** **Block** the tool call, or the install, unless `/evaluate` or `/install-scan` answers `200` with a `decision` that lets it proceed. That covers an unreachable server, a timeout, a 5xx, and a 4xx: a model can cause a `400` with a malformed tool name. Never proceed on a failed decision — this is the property that couples tool execution to Helio's liveness.
 2. **Resolve before auditing.** For a `require_approval` decision, call `/approval/:id/resolve` before `/audit` (see [Approvals](#approvals)).
 3. **Carry tool definitions where it can** (`tool.input_schema`, `tool.annotations`, …) so adapter-origin tools get the same rug-pull / drift guard as MCP tools.
 4. **Authenticate** with the adapter-scope bearer token (`HELIO_ADAPTER_TOKEN`), never the SDK token.
@@ -53,7 +53,7 @@ The annotation cache keeps its own copy of each `tool` definition it baselines: 
   "agent_id": "main",                    // optional, ≤128 chars
   "session_id": "oc-session-1",          // optional, ≤256 chars; required for evidence/dependency rules and, under session.on_unresolved: deny, for session-keyed limits/budgets. A whitespace-only value is treated as absent.
   "tool": {
-    "name": "send_message",              // required, ≤256 chars
+    "name": "send_message",              // required, ≤256 chars, not malformed
     "description": "…",                  // optional ┐ full definition enables the drift guard
     "input_schema": { },                 // optional ┤
     "annotations": { "destructiveHint": false } // optional ┘
@@ -83,7 +83,7 @@ The sideband door follows the same [`session.on_unresolved`](./configuration.md#
 
 While an operator's [kill switch](./kill-switch.md) is active, `POST /evaluate` answers `decision: "deny"`, `reason: "kill_switch"`, `matched_rule: null` and a `feedback` block, before any rule, limit, budget or cache is touched, under dry-run too; the audit record carries `block_reason: "kill_switch"`, never `policy_denied`, and a later `/audit` for that evaluation answers `already_finalized`. `POST /install-scan` refuses the same way (its record keeps `record_kind: install_scan`), and `POST /approval/:id/resolve` answers `409 { "error": "kill_switch_active" }` while every native ticket's deadline is held; on resume the deadlines continue with the time they had left.
 
-**Errors:** `400` validation / invalid JSON, `401` wrong-or-missing adapter token, `403` Origin header, `413` oversized `metadata`/`tool_input`/body, `400 reserved_metadata_key` (a reserved column key — currently `agent_id` — was passed inside `metadata`; use the top-level field), `400 origin_limit_exceeded` / `400 tool_baseline_limit` / `503 evaluation_backlog_full` / `503 limit_capacity_exhausted` (memory/cardinality budgets — see below), `503 governance_unavailable` (sideband running without the service). Unhandled server faults return `500 { "error": "Internal server error" }`; adapters must fail closed on any 5xx.
+**Errors:** `400` validation / invalid JSON, `400 invalid_name` (a [malformed](./audit.md#malformed-tool-names) tool name), `401` wrong-or-missing adapter token, `403` Origin header, `413` oversized `metadata`/`tool_input`/body, `400 reserved_metadata_key` (a reserved column key — currently `agent_id` — was passed inside `metadata`; use the top-level field), `400 origin_limit_exceeded` / `400 tool_baseline_limit` / `503 evaluation_backlog_full` / `503 limit_capacity_exhausted` (memory/cardinality budgets — see below), `503 governance_unavailable` (sideband running without the service). Unhandled server faults return `500 { "error": "Internal server error" }`; adapters must fail closed on every error. A `400 invalid_name` leaves no audit record.
 
 `match.metadata.*` rules and `sender_id`-scoped limits read the `metadata` object you supply here (well-known keys `channel_id`, `sender_id`, `sender_name`, `conversation_id`; the virtual `agent_id` comes from the top-level field). See the [Policy Guide](./policies.md#metadata).
 
@@ -185,7 +185,7 @@ The `sender_id` budget is a **reservation registry**: because `sender_id` is cal
 
 ## `POST /install-scan`
 
-Evaluates a package/skill install against the operator's `policies.install` rules (see the [Policy Guide](./policies.md#install-time-policy-deny_install)). When **no** `policies.install` block is configured it stays observational — always `decision: "allow"` with `reason: "no install-time rules defined"`. With rules, a matching `deny_install` returns `decision: "deny"` and writes an audit record with `record_kind: "install_scan"` and `block_reason: "install_denied"`. Either way the call is terminal — no `/audit` follow-up is expected.
+Evaluates a package/skill install against the operator's `policies.install` rules (see the [Policy Guide](./policies.md#install-time-policy-deny_install)). When **no** `policies.install` block is configured it stays observational — every valid request gets `decision: "allow"` with `reason: "no install-time rules defined"`. With rules, a matching `deny_install` returns `decision: "deny"` and writes an audit record with `record_kind: "install_scan"` and `block_reason: "install_denied"`. Either way the call is terminal — no `/audit` follow-up is expected.
 
 ```jsonc
 // Request
@@ -196,7 +196,7 @@ Evaluates a package/skill install against the operator's `policies.install` rule
 { "evaluation_id": "…", "decision": "deny", "reason": "Matched \"block-evil\" → deny_install", "matched_rule": "block-evil", "matched_rule_index": 0, "feedback": { "message": "…" } }
 ```
 
-Install rules can match on the package `name` (glob; at most 1,024 characters, a longer one is a `400`), `source`, and `metadata.*` context (the same well-known keys). `metadata.agent_id` is rejected here too (see `/evaluate`).
+Install rules can match on the package `name` (glob; at most 1,024 characters, a longer or [malformed](./audit.md#malformed-tool-names) one is a `400`, so send a local path in `spec`, not in `name`), `source`, and `metadata.*` context (the same well-known keys). `metadata.agent_id` is rejected here too (see `/evaluate`).
 
 ## Approvals
 

@@ -19,6 +19,29 @@ Maintainer notes:
 
 ## [Unreleased]
 
+## [0.18.4] - 2026-12-29
+
+### Security
+
+- **`*` now matches every tool name, as documented** (GHSA-3fw7-w85r-r7f3). On its own
+  it skipped names with a slash, such as `github/create_issue`, in rules and budgets,
+  and scoped packages such as `@scope/pkg` in install rules. A `deny` on `*` did not
+  stop those calls under `default: allow`.
+
+  **Check your rules when you upgrade.** The first matching rule wins, so a rule on `*`
+  that lets calls through (`allow`, `rate_limit`, `spend_limit` or `require_approval`)
+  now also decides for names with a slash. It hides a later, stricter rule, such as a
+  `deny` on `github/**`, whatever the default is. Put specific rules first. Inside a
+  longer glob, `*` still stops at a slash. See [tool](docs/policies.md#tool).
+
+- **A malformed tool or package name is refused**: one with a control character, with
+  whitespace at either end, or with a `.` or `..` segment. Rules could miss such a
+  name, and an upstream that trims names could then run a denied tool. The call gets
+  `-32602` and an audit record with `block_reason: tool_name_malformed`; the sideband
+  and `GovernanceService` answer `400 invalid_name`. An adapter must block on that
+  answer, and has to send a local path in `spec` instead of `name`. `helio scan`
+  warns of such names. See [Malformed tool names](docs/audit.md#malformed-tool-names).
+
 ## [0.18.3] - 2026-12-29
 
 ### Fixed

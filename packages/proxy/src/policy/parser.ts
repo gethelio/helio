@@ -1,8 +1,8 @@
-import picomatch from 'picomatch'
 import safeRegex from 'safe-regex2'
 import { parseDuration } from '../config/schema.js'
 import type { PoliciesConfig, PolicyRule } from '../config/schema.js'
 import { PolicyParseError } from './errors.js'
+import { compileToolGlob } from './tool-glob.js'
 import type {
   CompiledApproval,
   CompiledInstallPolicy,
@@ -149,8 +149,7 @@ export function compileToolMatcher(
   ruleName?: string,
 ): ToolMatcher {
   try {
-    const test = picomatch(pattern, { dot: true })
-    return { pattern, test }
+    return compileToolGlob(pattern)
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     throw new PolicyParseError(`invalid glob pattern "${pattern}": ${message}`, ruleIndex, ruleName)

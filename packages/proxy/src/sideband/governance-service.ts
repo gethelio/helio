@@ -66,6 +66,7 @@ import { DEFAULT_SESSION_IDENTITY } from '../mcp/session-resolver.js'
 import type { CompiledSessionIdentity } from '../mcp/session-resolver.js'
 import { GovernanceConfigError } from './errors.js'
 import { requiredToolsOf } from '../evidence/grounding.js'
+import { isCallableName, MAX_TOOL_NAME_LENGTH } from '../mcp/tool-name.js'
 import { HeldValue } from '../util/held-value.js'
 import { capacitySuggestion, limiterKeyCapacity } from '../util/key-capacity.js'
 
@@ -444,6 +445,7 @@ export class GovernanceService {
     if (reserved) {
       return { status: 400, body: { error: 'reserved_metadata_key', key: reserved } }
     }
+    if (!isCallableName(req.tool.name)) return invalidName('tool.name')
 
     // Trim-empty adapter session ids are not identity (issue #218):
     // normalized ONCE so the pipeline, the gates, the approval ticket, the
@@ -1256,6 +1258,7 @@ export class GovernanceService {
     if (reserved) {
       return { status: 400, body: { error: 'reserved_metadata_key', key: reserved } }
     }
+    if (!isCallableName(req.package.name)) return invalidName('package.name')
     const toolName = `install:${req.package.source ?? 'pkg'}:${req.package.name}`
     // The kill switch (issue #402) refuses the second governed entry the same
     // way, before the adapter touch; the row keeps its install_scan kind.
@@ -2352,6 +2355,22 @@ function matchInstallRule(
     return false
   }
   return true
+}
+
+/**
+ * The refusal of a name that a rule could miss. Made here, not in the HTTP
+ * route, so that direct embedders are covered too.
+ */
+function invalidName(field: 'tool.name' | 'package.name'): ServiceResult {
+  return {
+    status: 400,
+    body: {
+      error: 'invalid_name',
+      message:
+        `${field} must be 1 to ${String(MAX_TOOL_NAME_LENGTH)} characters, without control ` +
+        `characters, whitespace at either end, or "." and ".." segments`,
+    },
+  }
 }
 
 /**

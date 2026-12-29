@@ -108,6 +108,8 @@ export interface ScanReport {
   readonly coverage: SurfaceCoverage
   readonly tools: readonly ScanReportTool[]
   readonly duplicates: readonly DuplicateTool[]
+  /** Listed names that Helio refuses to call; counted nowhere else. */
+  readonly malformed: readonly string[]
   readonly unmatched_rules: readonly UnmatchedRule[]
   readonly summary: ScanReportSummary
 }
@@ -185,6 +187,7 @@ export function buildScanReport(input: ScanReportInput): ScanReport {
     coverage,
     tools,
     duplicates: listed?.duplicates ?? [],
+    malformed: listed?.malformed ?? [],
     unmatched_rules:
       listed === null
         ? []
@@ -209,6 +212,14 @@ function n(value: number): string {
 
 function plural(count: number, singular: string): string {
   return `${n(count)} ${count === 1 ? singular : `${singular}s`}`
+}
+
+/** A name in quotes, with every control character and line separator escaped for a terminal. */
+function escaped(name: string): string {
+  return JSON.stringify(name).replace(
+    /[\u007f-\u009f\u2028\u2029]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`,
+  )
 }
 
 function readOnlyCell(hint: ScanHint): string {
@@ -267,6 +278,12 @@ export function renderScanText(report: ScanReport): string {
     )
   }
 
+  for (const name of report.malformed) {
+    lines.push(
+      `Warning: ${escaped(name)} cannot be called through Helio, which refuses malformed tool names`,
+    )
+  }
+
   const policy = {
     default_action: report.coverage.default_action,
     on_tool_drift: report.policy?.on_tool_drift ?? 'block',
@@ -304,7 +321,10 @@ export function renderScanText(report: ScanReport): string {
     if (row.candidates !== '') cells.push(row.candidates)
     lines.push(`  ${cells.join('  ')}`)
   }
-  if (rows.length === 0) lines.push('  (the upstream lists no tool)')
+  if (rows.length === 0) {
+    const kind = report.malformed.length > 0 ? 'callable tool' : 'tool'
+    lines.push(`  (the upstream lists no ${kind})`)
+  }
 
   if (report.unmatched_rules.length > 0) {
     lines.push('')

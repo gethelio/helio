@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { ToolAnnotationHints } from './types.js'
 import type { SurfaceTool } from './surface.js'
 import { extractAnnotations, extractTools, pickHints } from './tool-definitions.js'
-import { MAX_TOOL_NAME_LENGTH } from '../mcp/tool-name.js'
+import { isCallableName } from '../mcp/tool-name.js'
 import { ResponseDiscardedError } from '../upstream/discarded-response.js'
 import { canonicalize } from '../util/canonical-json.js'
 import { textBytes } from '../util/text-bytes.js'
@@ -718,9 +718,9 @@ interface MutableResult extends ToolCacheUpdateResult {
   unbaselined: number
 }
 
-/** Whether a listed name is worth keeping: no call may carry a longer one. */
+/** Whether a listed name is worth keeping: no call may carry any other. */
 function isKeptName(name: unknown): name is string {
-  return typeof name === 'string' && name.length <= MAX_TOOL_NAME_LENGTH
+  return typeof name === 'string' && isCallableName(name)
 }
 
 /** A listed definition as canonical JSON. Throws the discard error when it is nested too deeply. */

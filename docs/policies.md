@@ -71,6 +71,18 @@ match:
   tool: '*' # Match any tool
 ```
 
+`*` or `**` on its own matches every tool. Inside a longer glob, `*` stops at a slash, and `**` crosses slashes only when it stands alone between them:
+
+| Glob          | Matches                                       | Does not match             |
+| ------------- | --------------------------------------------- | -------------------------- |
+| `delete_*`    | `delete_user`                                 | `team/delete_user`         |
+| `**/delete_*` | `delete_user`, `team/delete_user`             | `team/undelete_user`       |
+| `**delete_*`  | `delete_user`, `undelete_user`                | `team/delete_user`         |
+| `github/*`    | `github/create_issue`                         | `github/issues/create`     |
+| `github/**`   | `github/create_issue`, `github/issues/create` | `team/github/create_issue` |
+
+Names are matched exactly as they are sent. A name with an extra slash, such as `/delete_user` or `team//delete_user`, is a different name, and so is one in another case. If an upstream might treat such names as the same tool, use `default: deny`. The same holds for the package `name` in install rules and the `tool` in budget contributors.
+
 ### annotations
 
 Match by [MCP tool annotations](https://spec.modelcontextprotocol.io/specification/2025-03-26/server/tools/#annotations) — metadata hints that describe a tool's behavior:
@@ -411,7 +423,7 @@ policies:
 
 - Rules are first-match-wins; if none match, `install.default` applies (defaults to `allow`).
 - `action` is `deny_install` or `allow`. A `deny_install` outcome returns `decision: "deny"` to the adapter and records an audit row with `record_kind: install_scan` and `block_reason: install_denied`.
-- When no `policies.install` block is configured, `/install-scan` stays **observational** (always allows) so adapters can call it safely before any rules exist.
+- When no `policies.install` block is configured, `/install-scan` stays **observational** (allows every valid request) so adapters can call it safely before any rules exist.
 - Install-time policy is only reachable through the sideband; it has no effect on the MCP path.
 
 ## Rate Limits
@@ -1081,7 +1093,7 @@ Nested objects are walked three levels deep and rendered as the `$.a.b` dot-path
 - **Duplicates.** A name the list repeats prints `Warning: "<name>" appears N times in tools/list; its annotations are read as unset`, the same fail-closed reading the proxy applies.
 - **Summary.** `Summary: 7 tools exposed, 1 destructive (0 by MCP default), 0 governed` counts every tool, the annotated plus MCP-default destructive ones, and the pairs a rule can match (the coverage line's first number); `, K only when arguments match` is appended when conditional pairs exist.
 
-`--format json` prints one document for scripts: `schema_version` (1; scan's own document, separate from the policy status report's version), `generated_at`, `target` (`label`, `transport`, `upstream`, `config`), `policy` (null with no config), `surface` and `coverage` as the status report carries them, `tools[]` with `hints` (`{ value, source: "server" | "default" }`) and `candidates`, `duplicates`, `unmatched_rules` and `summary`. Everything the proxy prints while connecting (the era line, a protocol pin) goes to stderr, so stdout is the document alone. A failed list prints the document with `surface.unavailable` filled and exits 1, so a CI job keeps the artifact and still fails.
+`--format json` prints one document for scripts: `schema_version` (1; scan's own document, separate from the policy status report's version), `generated_at`, `target` (`label`, `transport`, `upstream`, `config`), `policy` (null with no config), `surface` and `coverage` as the status report carries them, `tools[]` with `hints` (`{ value, source: "server" | "default" }`) and `candidates`, `duplicates`, `malformed` (listed names that Helio [refuses to call](./audit.md#malformed-tool-names); they get a warning in the text report, and no row, count or rule), `unmatched_rules` and `summary`. Everything the proxy prints while connecting (the era line, a protocol pin) goes to stderr, so stdout is the document alone. A failed list prints the document with `surface.unavailable` filled and exits 1, so a CI job keeps the artifact and still fails.
 
 When the upstream cannot be listed, the text report ends on one line and the process exits 1. A bare URL prints the transport's message: `Error: cannot list tools on http://localhost:8080/mcp: Upstream MCP server at http://localhost:8080/mcp is unreachable (ECONNREFUSED) ...`. A target read from a config prints the target as written in the file plus one token, never the transport message, because that sentence carries the resolved URL or command, where a `${VAR}` has already been replaced by its value: `Error: cannot list tools on http://host/mcp?key=${API_KEY} (ECONNREFUSED)`. The token is the error's code when it has one (`ECONNREFUSED`, `ENOENT`, `EACCES`), else `HTTP <status>` or `timeout` taken from Helio's own phrases, else nothing; a message the server wrote is never quoted.
 
@@ -1224,6 +1236,7 @@ without a baseline on that upstream is handled as drift under `on_tool_drift`, w
 the aspect `no_baseline`: denied under `block`, held under `require_approval`, and
 recorded under `log`. Otherwise an upstream could list its way past drift detection.
 A listed name longer than 1,024 characters is ignored, because no call may carry one.
+So is a [malformed name](./audit.md#malformed-tool-names).
 
 At startup the stored baselines seen first are loaded, up to the same limit. If some
 were left out, Helio says so and baselines nothing new on that upstream, because an

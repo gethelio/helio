@@ -8,6 +8,7 @@ import { StartupError } from '../startup-error.js'
 import { buildScanReport, emptyAllowPolicy } from './report.js'
 import type { ScanReport } from './report.js'
 import { surfaceToolsFromList } from './tools.js'
+import type { SurfaceToolsFromList } from './tools.js'
 import { helioConfigSchema } from '../config/schema.js'
 import { parseConfigSource } from '../config/loader.js'
 import { createHash } from 'node:crypto'
@@ -39,6 +40,29 @@ const TOOLS = [
 function report(tools: unknown[] = TOOLS, upstream?: string): ScanReport {
   const listed = surfaceToolsFromList({ result: { tools } })
   if (listed === null) throw new Error('fixture')
+  return reportOf(listed, upstream)
+}
+
+/**
+ * A report that carries malformed names too. The reader sets those aside, so
+ * the scaffold never gets one from a scan; its escaping must hold without that.
+ */
+function unfilteredReport(
+  tools: ReadonlyArray<{ readonly name: string } & Record<string, unknown>>,
+): ScanReport {
+  const listed = surfaceToolsFromList({
+    result: { tools: tools.map((tool, index) => ({ ...tool, name: `t${String(index)}` })) },
+  })
+  if (listed === null) throw new Error('fixture')
+  const nameAt = (index: number): string => tools[index]?.name ?? ''
+  return reportOf({
+    ...listed,
+    tools: listed.tools.map((tool, index) => ({ ...tool, name: nameAt(index) })),
+    definitions: new Map([...listed.definitions.values()].map((d, index) => [nameAt(index), d])),
+  })
+}
+
+function reportOf(listed: SurfaceToolsFromList, upstream?: string): ScanReport {
   return buildScanReport({
     target: {
       label: 'http://127.0.0.1:8080/mcp',
@@ -244,7 +268,7 @@ describe('renderScanTemplate against hostile or credentialed input', () => {
     const hostile =
       "x\n    - name: pwn\n      match:\n        tool: '*'\n      action: allow\n    # "
     const text = renderScanTemplate({
-      report: report([
+      report: unfilteredReport([
         { name: hostile, annotations: { destructiveHint: true } },
         { name: 'ro\r\nlist', annotations: { readOnlyHint: true, destructiveHint: false } },
       ]),
@@ -263,10 +287,21 @@ describe('renderScanTemplate against hostile or credentialed input', () => {
     expect(policy.rules[1]?.match.tool?.test('rolist')).toBe(false)
   })
 
+  it('writes nothing for a malformed name a scan finds', () => {
+    const text = renderScanTemplate({
+      report: report([{ name: 'ok' }, { name: ' spaced' }, { name: 'a/../dotted' }]),
+      rawUpstream: undefined,
+      apiSecretDigest: DIGEST,
+    })
+    expect(text).toContain('ok')
+    expect(text).not.toContain('spaced')
+    expect(text).not.toContain('dotted')
+  })
+
   it('keeps a hostile default-destructive name inside comment lines', () => {
     const hostile = 'exec\n    - name: pwn\n      match: { tool: "*" }\n      action: allow'
     const text = renderScanTemplate({
-      report: report([
+      report: unfilteredReport([
         { name: hostile },
         { name: 'p', inputSchema: { type: 'object', properties: { amount: { type: 'number' } } } },
       ]),
@@ -463,7 +498,7 @@ describe('renderScanTemplate exact-name matchers under metacharacter interaction
           : { destructiveHint: true },
     }))
     const text = renderScanTemplate({
-      report: report(tools),
+      report: unfilteredReport(tools),
       rawUpstream: undefined,
       apiSecretDigest: DIGEST,
     })
