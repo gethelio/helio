@@ -261,22 +261,28 @@ describe('evaluatePolicy match deadline', () => {
     expect(decision.stopped?.rule?.index).toBe(1)
   })
 
-  // This regex overflows V8's backtrack stack on a value this long, and throws.
   it('refuses the call when a match throws', () => {
     const policy = compile({
       default: 'allow',
-      rules: [
-        {
-          name: 'throws',
-          match: { input: { '$.memo': { regex: '^(?:(a)|(b)|(c)|(d)|(e))*x' } } },
-          action: 'deny',
-        },
-      ],
+      rules: [{ name: 'throws', match: { tool: 'send' }, action: 'deny' }],
     })
-    const long = 'ab'.repeat(2_050_000)
-    const decision = evaluatePolicy(policy, ctx({ toolArguments: { memo: long } }))
+    const test = (): boolean => {
+      throw new RangeError('Maximum call stack size exceeded')
+    }
+    const throwing = {
+      ...policy,
+      rules: policy.rules.map((rule) => ({
+        ...rule,
+        match: { ...rule.match, tool: { pattern: 'send', test } },
+      })),
+    }
+    const decision = evaluatePolicy(throwing, ctx({ toolName: 'send' }))
     expect(decision.action).toBe('deny')
-    expect(decision.stopped).toMatchObject({ rule: { name: 'throws' }, cause: 'error' })
+    expect(decision.stopped).toMatchObject({
+      rule: { name: 'throws' },
+      cause: 'error',
+      error: 'RangeError',
+    })
   })
 
   it('leaves an ordinary decision without a stopped rule', () => {

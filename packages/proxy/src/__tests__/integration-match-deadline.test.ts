@@ -133,6 +133,8 @@ describe('match deadline on the MCP door', () => {
     })
   })
 
+  // This regex overflows V8's backtrack stack on a value this long, and throws.
+  // On a slow machine it passes the deadline first, which is refused the same way.
   it('refuses and audits a call whose match throws', async () => {
     const { call, forwarded, audited } = await start([
       {
@@ -146,7 +148,13 @@ describe('match deadline on the MCP door', () => {
     expect(forwarded).toHaveLength(0)
     expect(audited()[0]).toMatchObject({
       policy_decision: 'deny',
-      evidence_chain: { match_stopped: { cause: 'error', rule: 'throws', rule_index: 0 } },
+      evidence_chain: {
+        match_stopped: {
+          cause: expect.stringMatching(/^(error|timeout)$/) as unknown,
+          rule: 'throws',
+          rule_index: 0,
+        },
+      },
     })
   })
 

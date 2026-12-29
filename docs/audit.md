@@ -138,7 +138,7 @@ When a call matched one or more [budgets](./policies.md#cross-tool-spend-budgets
 
 Two rare markers: `stale: true` flags a charge that committed under a config generation a pot-resetting reload had replaced mid-flight — the block preserves the evaluate-time numbers the decision (and any approver) actually saw, not the reset pot. And when the MCP door blocks a call because the ledger write itself failed (`block_reason: budget_ledger_write_failed`), `evidence_chain.budgets` carries `ledger_write_failed: true` with the failure reason instead of per-budget blocks.
 
-When a call was refused because [matching a rule could not be completed](./policies.md#slow-patterns), `evidence_chain.match_stopped` carries the `cause` (`timeout`: it passed the time limit; `error`: the pattern failed on the value, with the error's name in `error`; `no_descriptors`: too few file descriptors were free) and the `rule` and `rule_index` it stopped at, null when no rule was reached. `policy_decision` is `deny` and `matched_rule` is null. A budget's block carries the same `cause`.
+When a call was refused because [matching a rule could not be completed](./policies.md#slow-patterns), `evidence_chain.match_stopped` carries the `cause` (`timeout`: it passed the time limit; `error`: the pattern failed on the value, with the error's name in `error`; `no_descriptors`: too few file descriptors were free) and the `rule` and `rule_index` it stopped at, null when no rule was reached. `policy_decision` is `deny` and `matched_rule` is null. A budget's block carries the same `cause`. A pattern that fails on a very long value can pass the time limit first on a slow machine, so the same call can be recorded as `error` or as `timeout`.
 
 ### Expired Sideband Evaluations
 
