@@ -661,11 +661,7 @@ describe('malformed names', () => {
       const scanned = await post('/install-scan', { origin: 'openclaw', package: { name } })
       for (const res of [evaluated, scanned]) {
         expect(res.status).toBe(400)
-        const body = (await res.json()) as { error: string; details: unknown }
-        expect(body.error).toBe('Validation error')
-        expect(JSON.stringify(body.details)).toContain(
-          'must not contain control characters, outer whitespace, or . and .. segments',
-        )
+        expect(await res.json()).toMatchObject({ error: 'invalid_name' })
       }
       store.close()
     },

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { isMalformedName } from './tool-name.js'
+import { isCallableName, isMalformedName } from './tool-name.js'
 
 describe('isMalformedName', () => {
   it.each(['\n', '\r', '\t', '\0', '\u001b', '\u007f', '\u0085', '\u2028', '\u2029'])(
@@ -46,5 +46,15 @@ describe('isMalformedName', () => {
     ]) {
       expect(isMalformedName(name), name).toBe(false)
     }
+  })
+})
+
+describe('isCallableName', () => {
+  it('refuses an empty or malformed name and one longer than 1,024 characters', () => {
+    expect(isCallableName('')).toBe(false)
+    expect(isCallableName('team/delete_x')).toBe(true)
+    expect(isCallableName('n'.repeat(1_024))).toBe(true)
+    expect(isCallableName('n'.repeat(1_025))).toBe(false)
+    expect(isCallableName(' delete_x')).toBe(false)
   })
 })

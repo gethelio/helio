@@ -4716,3 +4716,36 @@ describe('GovernanceService past the match deadline', () => {
     },
   )
 })
+
+// ---------------------------------------------------------------------------
+// Names no rule can be trusted to cover
+// ---------------------------------------------------------------------------
+
+describe('GovernanceService — names refused for direct embedders too', () => {
+  const policy = compile({
+    default: 'allow',
+    rules: [{ match: { tool: 'delete_*' }, action: 'deny' }],
+    install: { default: 'allow', rules: [{ match: { name: 'evil*' }, action: 'deny_install' }] },
+  })
+
+  it.each(['', ' delete_x', '\ndelete_x', 'team/../delete_x', 'n'.repeat(1_025)])(
+    'answers 400 for %j and writes no record',
+    (name) => {
+      const { service, records } = makeService({ policy })
+      const evaluated = service.evaluate(evalInput({ tool: { name } }))
+      const scanned = service.installScan({
+        origin: 'openclaw',
+        agent_id: null,
+        session_id: null,
+        package: { name },
+        metadata: null,
+      })
+      for (const res of [evaluated, scanned]) {
+        expect(res.status).toBe(400)
+        expect(res.body).toMatchObject({ error: 'invalid_name' })
+        expect(res.body).not.toHaveProperty('decision')
+      }
+      expect(records).toEqual([])
+    },
+  )
+})

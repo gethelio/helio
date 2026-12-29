@@ -41,7 +41,7 @@ function matchers(glob: string): Readonly<Record<string, Test>> {
 describe.each(['rule', 'install', 'budget'])('tool globs in a %s', (kind) => {
   const matches = (glob: string, name: string): boolean | undefined => matchers(glob)[kind]?.(name)
 
-  it.each(['*', '**', '***'])('%s alone matches every name', (glob) => {
+  it.each(['*', '**', '***', '****'])('%s alone matches every name', (glob) => {
     for (const name of [
       'send_email',
       'github/create_issue',
@@ -66,6 +66,14 @@ describe.each(['rule', 'install', 'budget'])('tool globs in a %s', (kind) => {
     expect(matches('github/*', 'github/a/b')).toBe(false)
     expect(matches('github/**', 'github/a/b')).toBe(true)
     expect(matches('*_delete', 'team/x_delete')).toBe(false)
+  })
+
+  it('lets a ** cross a slash only as a whole segment', () => {
+    for (const name of ['delete_x', 'team/delete_x', 'a/b/delete_x']) {
+      expect(matches('**/delete_*', name), name).toBe(true)
+    }
+    expect(matches('**delete_*', 'team/delete_x')).toBe(false)
+    expect(matches('delete_**', 'delete_a/b')).toBe(false)
   })
 
   it('reads an escaped star as the name "*", not as every name', () => {

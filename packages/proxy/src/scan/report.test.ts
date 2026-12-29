@@ -255,6 +255,25 @@ describe('buildScanReport', () => {
 // ---------------------------------------------------------------------------
 
 describe('renderScanText', () => {
+  it('warns of a malformed name, escaped, and counts it nowhere', () => {
+    const listed = surfaceToolsFromList({ result: { tools: [{ name: 'ok' }, { name: 'a\nb' }] } })
+    if (listed === null) throw new Error('fixture')
+    const report = buildScanReport(input({ listed }))
+    expect(report.malformed).toEqual(['a\nb'])
+    expect(report.summary.tools).toBe(1)
+    expect(renderScanText(report)).toContain(
+      'Warning: "a\\nb" cannot be called through Helio, which refuses malformed tool names',
+    )
+  })
+
+  it('escapes every control character of a malformed name, and says when no tool is left', () => {
+    const listed = surfaceToolsFromList({ result: { tools: [{ name: 'a\u009b31m\u2028' }] } })
+    if (listed === null) throw new Error('fixture')
+    const text = renderScanText(buildScanReport(input({ listed })))
+    expect(text).toContain(String.raw`Warning: "a\u009b31m\u2028" cannot be called`)
+    expect(text).toContain('  (the upstream lists no callable tool)')
+  })
+
   it('prints the header, the two surface lines, the tools, the no-match section and the summary', () => {
     const text = renderScanText(buildScanReport(input()))
     expect(text.split('\n')).toEqual([

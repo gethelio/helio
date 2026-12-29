@@ -24,3 +24,8 @@ const DOT_SEGMENT = /(?:^|\/)\.{1,2}(?:\/|$)/
 export function isMalformedName(name: string): boolean {
   return CONTROL_CHARACTER.test(name) || name !== name.trim() || DOT_SEGMENT.test(name)
 }
+
+/** Whether a call may carry this name; every door refuses the others before any rule. */
+export function isCallableName(name: string): boolean {
+  return name !== '' && name.length <= MAX_TOOL_NAME_LENGTH && !isMalformedName(name)
+}

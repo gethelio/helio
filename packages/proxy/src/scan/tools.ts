@@ -1,3 +1,4 @@
+import { isMalformedName } from '../mcp/tool-name.js'
 import { extractAnnotations, extractTools, pickHints } from '../policy/tool-definitions.js'
 import type { SurfaceTool } from '../policy/surface.js'
 
@@ -17,6 +18,8 @@ export interface SurfaceToolsFromList {
   /** The first occurrence's raw definition per name, for the argument-candidate walk. */
   readonly definitions: ReadonlyMap<string, Record<string, unknown>>
   readonly duplicates: ReadonlyArray<DuplicateTool>
+  /** Distinct names that no call may carry, so they are not among the tools. */
+  readonly malformed: readonly string[]
   /** Entries that were not an object with a string `name`. */
   readonly skipped: number
 }
@@ -33,6 +36,7 @@ export function surfaceToolsFromList(body: unknown): SurfaceToolsFromList | null
 
   const definitions = new Map<string, Record<string, unknown>>()
   const counts = new Map<string, number>()
+  const malformed = new Set<string>()
   let skipped = 0
   for (const entry of entries) {
     if (typeof entry !== 'object' || entry === null) {
@@ -43,6 +47,10 @@ export function surfaceToolsFromList(body: unknown): SurfaceToolsFromList | null
     const name = definition['name']
     if (typeof name !== 'string') {
       skipped += 1
+      continue
+    }
+    if (isMalformedName(name)) {
+      malformed.add(name)
       continue
     }
     counts.set(name, (counts.get(name) ?? 0) + 1)
@@ -59,5 +67,5 @@ export function surfaceToolsFromList(body: unknown): SurfaceToolsFromList | null
     if (count > 1) duplicates.push({ name, count })
     tools.push({ name, annotations, current_annotations: annotations, drifted: false })
   }
-  return { tools, definitions, duplicates, skipped }
+  return { tools, definitions, duplicates, malformed: [...malformed], skipped }
 }

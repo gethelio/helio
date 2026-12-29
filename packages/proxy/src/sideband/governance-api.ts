@@ -3,7 +3,7 @@ import type { Context } from 'hono'
 import { z } from 'zod'
 import { createHash } from 'node:crypto'
 import type { GovernanceService } from './governance-service.js'
-import { isMalformedName, MAX_TOOL_NAME_LENGTH } from '../mcp/tool-name.js'
+import { MAX_TOOL_NAME_LENGTH } from '../mcp/tool-name.js'
 import { canonicalize } from '../util/canonical-json.js'
 import { formatZodErrors } from '../util/format-zod-errors.js'
 
@@ -19,23 +19,14 @@ const originSchema = z
 
 // Reserved keys that have their own audit column (currently `agent_id`) are rejected
 // at the service layer (GovernanceService.evaluate/installScan), which also covers
-// direct embedders — so there is intentionally no route-level guard here.
+// direct embedders — so there is intentionally no route-level guard here. The same
+// holds for malformed tool and package names.
 const metadataSchema = z.record(z.string(), z.unknown()).nullish()
-
-/** A tool or package name: matched against operator globs, and stored. */
-const nameSchema = (maxLength: number) =>
-  z
-    .string()
-    .min(1)
-    .max(maxLength)
-    .refine((name) => !isMalformedName(name), {
-      message: 'must not contain control characters, outer whitespace, or . and .. segments',
-    })
 
 const toolDefinitionSchema = z.object({
   // Stored verbatim in pending entries and audit rows; capped so a
   // caller-minted name cannot inflate the pending-entry footprint.
-  name: nameSchema(256),
+  name: z.string().min(1).max(256),
   description: z.string().optional(),
   input_schema: z.unknown().optional(),
   output_schema: z.unknown().optional(),
@@ -61,7 +52,7 @@ const installScanBody = z.object({
   session_id: z.string().max(256).nullish(),
   package: z.object({
     // Matched against operator globs and stored, like a tool name.
-    name: nameSchema(MAX_TOOL_NAME_LENGTH),
+    name: z.string().min(1).max(MAX_TOOL_NAME_LENGTH),
     version: z.string().optional(),
     source: z.string().max(64).optional(),
     spec: z.string().optional(),
