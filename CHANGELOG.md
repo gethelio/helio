@@ -19,19 +19,20 @@ Maintainer notes:
 
 ## [Unreleased]
 
+## [0.18.4] - 2026-12-29
+
 ### Security
 
-- **`*` now matches every tool name, as documented.** On its own it skipped names
-  with a slash, such as `github/create_issue`, in rules and budgets, and scoped
-  packages such as `@scope/pkg` in install rules. A `deny` on `*` did not stop those
-  calls under `default: allow`.
+- **`*` now matches every tool name, as documented** (GHSA-3fw7-w85r-r7f3). On its own
+  it skipped names with a slash, such as `github/create_issue`, in rules and budgets,
+  and scoped packages such as `@scope/pkg` in install rules. A `deny` on `*` did not
+  stop those calls under `default: allow`.
 
-  **Check your rules when you upgrade.** The first matching rule wins, so a rule on
-  `*` that lets calls through (`allow`, `rate_limit`, `spend_limit` or
-  `require_approval`) now also decides for names with a slash. It hides
-  a later, stricter rule, such as a `deny` on `github/**`, whatever the default is.
-  Put specific rules first. Inside a longer glob, `*` still stops at a slash. See
-  [tool](docs/policies.md#tool).
+  **Check your rules when you upgrade.** The first matching rule wins, so a rule on `*`
+  that lets calls through (`allow`, `rate_limit`, `spend_limit` or `require_approval`)
+  now also decides for names with a slash. It hides a later, stricter rule, such as a
+  `deny` on `github/**`, whatever the default is. Put specific rules first. Inside a
+  longer glob, `*` still stops at a slash. See [tool](docs/policies.md#tool).
 
 - **A malformed tool or package name is refused**: one with a control character, with
   whitespace at either end, or with a `.` or `..` segment. Rules could miss such a
