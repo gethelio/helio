@@ -15,6 +15,10 @@ updates:
     ignore:
       - dependency-name: '@types/node'
         update-types: ['version-update:semver-major']
+      # These read some tool-name globs differently, so a rule could stop
+      # applying. Compare the next release with 4.0.4 before taking it (#568).
+      - dependency-name: 'picomatch'
+        versions: ['4.0.5', '4.0.6', '4.0.7']
 
   - package-ecosystem: github-actions
     directory: /
