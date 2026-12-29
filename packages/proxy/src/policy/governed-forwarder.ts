@@ -81,7 +81,12 @@ import {
 } from './session-gate.js'
 import { buildSessionUnresolvedFeedback } from '../feedback/self-repair.js'
 import { DEFAULT_SESSION_IDENTITY } from '../mcp/session-resolver.js'
-import { MAX_TOOL_NAME_LENGTH, TOOL_NAME_TOO_LONG } from '../mcp/tool-name.js'
+import {
+  hasControlCharacter,
+  MAX_TOOL_NAME_LENGTH,
+  TOOL_NAME_CONTROL_CHARACTER,
+  TOOL_NAME_TOO_LONG,
+} from '../mcp/tool-name.js'
 import type { CompiledSessionIdentity } from '../mcp/session-resolver.js'
 
 /**
@@ -844,6 +849,13 @@ export class GovernedForwarder implements McpForwarder {
         recordedName: TOOL_NAME_TOO_LONG,
       })
     }
+    if (hasControlCharacter(toolName)) {
+      return this.rejectUnusableToolName(request, params, timestamp, startTime, {
+        message: 'tools/call params.name contains a control character',
+        reason: 'tool_name_control_character',
+        recordedName: TOOL_NAME_CONTROL_CHARACTER,
+      })
+    }
 
     const toolArguments =
       params?.['arguments'] && typeof params['arguments'] === 'object'
@@ -1480,7 +1492,7 @@ export class GovernedForwarder implements McpForwarder {
     startTime: number,
     refusal: {
       readonly message: string
-      readonly reason: 'missing_tool_name' | 'tool_name_too_long'
+      readonly reason: 'missing_tool_name' | 'tool_name_too_long' | 'tool_name_control_character'
       /** The reserved `tool_name` the row carries in place of a real one. */
       readonly recordedName: string
     },

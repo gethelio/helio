@@ -19,6 +19,18 @@ Maintainer notes:
 
 ## [Unreleased]
 
+### Security
+
+- **`*` now matches every tool name, as documented.** On its own it skipped names
+  with a slash, such as `github/create_issue`, in rules and budgets, and scoped
+  packages such as `@scope/pkg` in install rules. A `deny` on `*` did not stop those
+  calls under `default: allow`. An `allow` rule on `*` now covers those names too:
+  check yours if you use `default: deny`. Inside a longer glob, `*` still stops at a
+  slash. See [tool](docs/policies.md#tool).
+- **A tool or package name with a control character is refused.** Some globs did not
+  match a name with a line break. Such a call gets `-32602` and an audit record with
+  `block_reason: tool_name_control_character`; the sideband answers `400`.
+
 ## [0.18.3] - 2026-12-29
 
 ### Fixed

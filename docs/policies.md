@@ -71,6 +71,8 @@ match:
   tool: '*' # Match any tool
 ```
 
+`*` or `**` on its own matches every tool. Inside a longer glob, `*` stops at a slash and `**` does not: `github/*` matches `github/create_issue` but not `github/issues/create`, which `github/**` does, and `delete_*` does not match `team/delete_user`. If an upstream has slashes in its tool names, write its rules with that in mind. The same holds for the package `name` in install rules and the `tool` in budget contributors.
+
 ### annotations
 
 Match by [MCP tool annotations](https://spec.modelcontextprotocol.io/specification/2025-03-26/server/tools/#annotations) — metadata hints that describe a tool's behavior:
@@ -1224,6 +1226,7 @@ without a baseline on that upstream is handled as drift under `on_tool_drift`, w
 the aspect `no_baseline`: denied under `block`, held under `require_approval`, and
 recorded under `log`. Otherwise an upstream could list its way past drift detection.
 A listed name longer than 1,024 characters is ignored, because no call may carry one.
+So is a name with a control character.
 
 At startup the stored baselines seen first are loaded, up to the same limit. If some
 were left out, Helio says so and baselines nothing new on that upstream, because an

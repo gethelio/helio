@@ -647,3 +647,22 @@ describe('POST /evaluate — budget_exceeded over HTTP (issue #14)', () => {
     store.close()
   })
 })
+
+// ---------------------------------------------------------------------------
+// Control characters in names
+// ---------------------------------------------------------------------------
+
+describe('names with a control character', () => {
+  it.each(['\nblocked', 'blocked\n', 'blo\u2028cked'])('refuses %j with a 400', async (name) => {
+    const { post, store } = setup()
+    const evaluated = await post('/evaluate', evalBody({ tool: { name } }))
+    const scanned = await post('/install-scan', { origin: 'openclaw', package: { name } })
+    for (const res of [evaluated, scanned]) {
+      expect(res.status).toBe(400)
+      const body = (await res.json()) as { error: string; details: unknown }
+      expect(body.error).toBe('Validation error')
+      expect(JSON.stringify(body.details)).toContain('must not contain control characters')
+    }
+    store.close()
+  })
+})

@@ -1,7 +1,7 @@
-import picomatch from 'picomatch'
 import { parseDuration } from '../config/schema.js'
 import type { BudgetConfig, BudgetsConfig } from '../config/schema.js'
 import { compileApproval, flattenInputConditionsWith } from '../policy/parser.js'
+import { compileToolGlob } from '../policy/tool-glob.js'
 import type { ToolMatcher } from '../policy/types.js'
 import type { CompiledBudget, CompiledBudgetContributor } from './types.js'
 
@@ -56,8 +56,7 @@ function compileContributor(
 ): CompiledBudgetContributor {
   let tool: ToolMatcher
   try {
-    const test = picomatch(contributor.match.tool, { dot: true })
-    tool = { pattern: contributor.match.tool, test }
+    tool = compileToolGlob(contributor.match.tool)
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     throw new BudgetParseError(

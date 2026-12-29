@@ -1704,6 +1704,44 @@ describe('GovernedForwarder', () => {
       evidenceStore.close()
     })
 
+    it.each(['\ndelete_x', 'delete_\nx', 'delete_x\u2028'])(
+      'refuses the name %j, which a glob could miss, before evaluation',
+      async (name) => {
+        const inner = mockForwarder()
+        const auditWriter = fakeAuditWriter()
+        const governed = new GovernedForwarder(
+          inner,
+          compile({ default: 'allow', rules: [{ match: { tool: 'delete_*' }, action: 'deny' }] }),
+          { auditWriter },
+        )
+        const params = { name, arguments: {} }
+
+        const result = await governed.forward({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params,
+        })
+
+        expect(inner.forward).not.toHaveBeenCalled()
+        const error = errorFromResult(result)
+        expect(error.code).toBe(-32602)
+        expect(error.message).toBe('tools/call params.name contains a control character')
+        expect(error.data).toMatchObject({
+          blocked: true,
+          reason: 'tool_name_control_character',
+        })
+        expect(auditWriter.pushImmediate).toHaveBeenCalledTimes(1)
+        expect(auditWriter.pushImmediate.mock.calls[0]?.[0]).toMatchObject({
+          tool_name: '<tool_name_control_character>',
+          tool_input: { raw_params: params },
+          policy_decision: 'rejected',
+          block_reason: 'tool_name_control_character',
+          matched_rule: null,
+        })
+      },
+    )
+
     it('wraps every params shape under raw_params without collision', async () => {
       const cases: Array<{ params: unknown; expected: unknown }> = [
         { params: undefined, expected: null }, // params field omitted

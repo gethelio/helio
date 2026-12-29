@@ -3,7 +3,7 @@ import type { Context } from 'hono'
 import { z } from 'zod'
 import { createHash } from 'node:crypto'
 import type { GovernanceService } from './governance-service.js'
-import { MAX_TOOL_NAME_LENGTH } from '../mcp/tool-name.js'
+import { hasControlCharacter, MAX_TOOL_NAME_LENGTH } from '../mcp/tool-name.js'
 import { canonicalize } from '../util/canonical-json.js'
 import { formatZodErrors } from '../util/format-zod-errors.js'
 
@@ -22,10 +22,20 @@ const originSchema = z
 // direct embedders — so there is intentionally no route-level guard here.
 const metadataSchema = z.record(z.string(), z.unknown()).nullish()
 
+/** A tool or package name: matched against operator globs, and stored. */
+const nameSchema = (maxLength: number) =>
+  z
+    .string()
+    .min(1)
+    .max(maxLength)
+    .refine((name) => !hasControlCharacter(name), {
+      message: 'must not contain control characters',
+    })
+
 const toolDefinitionSchema = z.object({
   // Stored verbatim in pending entries and audit rows; capped so a
   // caller-minted name cannot inflate the pending-entry footprint.
-  name: z.string().min(1).max(256),
+  name: nameSchema(256),
   description: z.string().optional(),
   input_schema: z.unknown().optional(),
   output_schema: z.unknown().optional(),
@@ -51,7 +61,7 @@ const installScanBody = z.object({
   session_id: z.string().max(256).nullish(),
   package: z.object({
     // Matched against operator globs and stored, like a tool name.
-    name: z.string().min(1).max(MAX_TOOL_NAME_LENGTH),
+    name: nameSchema(MAX_TOOL_NAME_LENGTH),
     version: z.string().optional(),
     source: z.string().max(64).optional(),
     spec: z.string().optional(),
