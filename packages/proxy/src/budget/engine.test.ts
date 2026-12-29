@@ -39,6 +39,7 @@ function createEngine(
     ledger?: BudgetLedgerSink
     onCommit?: (event: BudgetCommitEvent) => void
     onBreach?: (event: BudgetBreachEvent) => void
+    log?: (line: string) => void
   } = {},
 ) {
   let time = 1_000_000
@@ -1842,5 +1843,40 @@ describe('budgetBucketKey', () => {
     const [state] = engine.listStates()
     expect(state?.buckets).toHaveLength(1)
     expect(state?.buckets[0]).toMatchObject({ bucket_key: key, spent: 90, remaining: 10 })
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Match deadline
+// ---------------------------------------------------------------------------
+
+describe('BudgetEngine.resolveCharges match deadline', () => {
+  it('fails closed for the budget it stopped at, and names no other', () => {
+    const lines: string[] = []
+    const { engine } = createEngine(
+      [
+        budgetConfig({ name: 'first' }),
+        budgetConfig({
+          name: 'slow',
+          contributors: [
+            {
+              match: { tool: 'stripe_*', input: { '$.memo': { regex: '^(\\w|\\d)+$' } } },
+              field: '$.amount',
+            },
+          ],
+        }),
+        budgetConfig({ name: 'last' }),
+      ],
+      { log: (line) => lines.push(line) },
+    )
+    const { charges, failures } = engine.resolveCharges(
+      chargeCtx('stripe_charge', { amount: 5, memo: `${'1'.repeat(60)}!` }),
+    )
+    expect(charges.map((charge) => charge.budget.name)).toEqual(['first'])
+    expect(failures.map((failure) => [failure.budget.name, failure.reason])).toEqual([
+      ['slow', 'match_stopped'],
+    ])
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('budget "slow"')
   })
 })

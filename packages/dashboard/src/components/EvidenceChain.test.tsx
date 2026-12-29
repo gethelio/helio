@@ -126,4 +126,23 @@ describe('EvidenceChain session block (issue #218)', () => {
     expect(screen.getByText(/Unresolved/)).toBeTruthy()
     expect(screen.getByText(/x-helio-session-id/)).toBeTruthy()
   })
+
+  it('names the rule and cause of a stopped match', () => {
+    const chain = { match_stopped: { cause: 'timeout', rule: 'slow', rule_index: 2 } }
+    render(<EvidenceChain chain={chain} />)
+    expect(screen.getByText('Passed the time limit at rule "slow"')).toBeTruthy()
+  })
+
+  it('names an unnamed rule by index, and no rule when none was reached', () => {
+    render(
+      <>
+        <EvidenceChain chain={{ match_stopped: { cause: 'error', rule: null, rule_index: 2 } }} />
+        <EvidenceChain
+          chain={{ match_stopped: { cause: 'no_descriptors', rule: null, rule_index: null } }}
+        />
+      </>,
+    )
+    expect(screen.getByText('Failed on a value in the call at rule [2]')).toBeTruthy()
+    expect(screen.getByText('Not started: too few free file descriptors')).toBeTruthy()
+  })
 })

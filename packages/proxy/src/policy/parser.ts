@@ -158,7 +158,9 @@ export function compileToolMatcher(
 }
 
 /**
- * Compile a `regex` condition value and reject it when it is catastrophic.
+ * Compile a `regex` condition value and reject it when the analyzer finds it
+ * catastrophic. The analyzer misses some slow patterns; the match deadline
+ * (`match-deadline.ts`) is what bounds them.
  *
  * The order matters (issue #387): `new RegExp` runs first so a pattern that
  * does not compile is reported as invalid with the engine's reason, and only
@@ -182,11 +184,9 @@ function compileRegexCondition(
     const msg = err instanceof Error ? err.message : String(err)
     throw makeError(`invalid regex "${value}" for ${where}: ${msg}`)
   }
-  // Reject catastrophic-backtracking patterns at compile time so a
-  // fat-fingered operator regex cannot hang the policy hot path on a large
-  // tool input. safe-regex2 is a static analyzer (zero runtime cost after
-  // load) that rejects nested-quantifier and overlapping-alternation
-  // patterns that ret's AST walker flags as exponential.
+  // An early warning for the operator, not the control: safe-regex2 rejects
+  // nested quantifiers, but not alternatives that overlap inside a repeated
+  // group, nor patterns whose time is polynomial in the length of the value.
   if (!safeRegex(value)) {
     throw makeError(
       `catastrophic regex "${value}" for ${where}: ` +
@@ -259,8 +259,7 @@ function flattenMetadataConditions(
       if (value === undefined) continue
 
       if (op === 'regex') {
-        // The same compile-then-analyze path as input regexes, so a
-        // fat-fingered metadata regex cannot hang the policy hot path.
+        // The same compile-then-analyze path as input regexes.
         const compiledRegex = compileRegexCondition(
           value,
           `metadata key "${key}"`,

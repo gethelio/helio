@@ -115,9 +115,13 @@ export function gateBudgetCharges(
   gate: SessionGate,
   warn?: (message: string) => void,
 ): GatedBudgetCharges {
+  // A stopped match does not say whether the call feeds the budget, so it
+  // engages no session; it denies the call under its own reason.
   const sessionEngaged =
     resolved.charges.some((charge) => charge.budget.key === 'session') ||
-    resolved.failures.some((failure) => failure.budget.key === 'session')
+    resolved.failures.some(
+      (failure) => failure.budget.key === 'session' && failure.reason !== 'match_stopped',
+    )
   if (!gate.ok) {
     if (sessionEngaged) return { ok: false, unresolvedEngaged: true }
     return { ok: true, charges: resolved.charges as GatedCharges }

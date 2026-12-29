@@ -131,6 +131,16 @@ match:
 
 A `neq` condition matches only when the field is present; an absent field does not satisfy `neq`.
 
+#### Slow patterns
+
+Some regexes and globs take far longer on some values than on others. Helio refuses a config whose `regex` has nested quantifiers, such as `(a+)+$`, but that check does not find every slow pattern and does not look at globs. So matching also has a time limit: when evaluating a call against the rules, or against the budgets, takes more than 100 ms, the call is refused, whatever the rules or `policies.default` say. A call is refused the same way when a pattern fails on its value, or when Helio has too few free file descriptors to keep the time limit. The proxy's log says which of these happened and, for the first two, names the rule or budget to fix. So does the audit record: `evidence_chain.match_stopped` for a rule, or `reason: "match_stopped"` with a `cause` in a budget's block.
+
+To keep a pattern fast:
+
+- Write a repeated choice as one character class: `^[a-z\d]+$`, not `^([a-z]+|\d)+$`.
+- Anchor a regex at the start with `^`, or use `contains` to look for a fixed text.
+- Use one `*` in a glob, and list other tools in rules of their own.
+
 Multiple conditions on the same or different fields are AND-combined:
 
 ```yaml
@@ -249,7 +259,7 @@ policies:
         channel: slack
 ```
 
-All metadata conditions are AND-combined with each other and with the rest of the `match` block. A `regex` is compiled first (a malformed pattern is reported as invalid with the engine's reason) and then checked for catastrophic backtracking at load time, exactly like `match.input` regexes. Because metadata is absent on the MCP path, prefer pairing a metadata `deny` rule with a separate MCP-path control if you need both doors covered.
+All metadata conditions are AND-combined with each other and with the rest of the `match` block. A `regex` is compiled first (a malformed pattern is reported as invalid with the engine's reason) and then checked for nested quantifiers at load time, exactly like `match.input` regexes, and the same [time limit](#slow-patterns) applies. Because metadata is absent on the MCP path, prefer pairing a metadata `deny` rule with a separate MCP-path control if you need both doors covered.
 
 ## Actions
 
@@ -633,7 +643,7 @@ A denial returns structured feedback with `reason: budget_exceeded` and a `budge
 }
 ```
 
-`rule`/`rule_index` name the matched policy rule when one matched — a budget denial can shadow an `allow` rule, since budgets gate after the decision. `retry_allowed` is `true` only when every breached budget has a duration window (session pots never replenish, so retrying cannot help). `reset_at` is `null` for session windows; an invalid-amount failure carries `reason: "invalid_amount"` inside its block with `attempted_amount: null`. A budget that [cannot track another pot](#when-a-limit-cannot-track-another-key) carries `reason: "capacity"` and is retryable whatever its window. On the MCP door the reset field is ISO-8601 `reset_at`; the sideband's `limits.budgets` blocks and `GET /api/budgets` use epoch `reset_at_ms` instead — a deliberate per-surface idiom (each door keeps its existing reset-field convention), not drift.
+`rule`/`rule_index` name the matched policy rule when one matched — a budget denial can shadow an `allow` rule, since budgets gate after the decision. `retry_allowed` is `true` only when every breached budget has a duration window (session pots never replenish, so retrying cannot help). `reset_at` is `null` for session windows; an invalid-amount failure carries `reason: "invalid_amount"` inside its block with `attempted_amount: null`, and so does a call whose budget match was [stopped](#slow-patterns), with `reason: "match_stopped"`. A budget that [cannot track another pot](#when-a-limit-cannot-track-another-key) carries `reason: "capacity"` and is retryable whatever its window. On the MCP door the reset field is ISO-8601 `reset_at`; the sideband's `limits.budgets` blocks and `GET /api/budgets` use epoch `reset_at_ms` instead — a deliberate per-surface idiom (each door keeps its existing reset-field convention), not drift.
 
 ### Break-glass overages
 

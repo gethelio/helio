@@ -50,6 +50,12 @@ interface SessionBlockData {
   tried: string
 }
 
+interface MatchStoppedData {
+  cause: string
+  rule: string | null
+  rule_index: number | null
+}
+
 // ---------------------------------------------------------------------------
 // Type guards
 // ---------------------------------------------------------------------------
@@ -103,6 +109,28 @@ function isSessionBlockData(v: unknown): v is SessionBlockData {
   if (!v || typeof v !== 'object') return false
   const o = v as Record<string, unknown>
   return typeof o.unresolved === 'boolean' && typeof o.tried === 'string'
+}
+
+function isMatchStoppedData(v: unknown): v is MatchStoppedData {
+  if (!v || typeof v !== 'object') return false
+  const o = v as Record<string, unknown>
+  return (
+    typeof o.cause === 'string' &&
+    (o.rule === null || typeof o.rule === 'string') &&
+    (o.rule_index === null || typeof o.rule_index === 'number')
+  )
+}
+
+const MATCH_STOP_TEXT: Record<string, string> = {
+  timeout: 'Passed the time limit',
+  error: 'Failed on a value in the call',
+  no_descriptors: 'Not started: too few free file descriptors',
+}
+
+function matchStopText({ cause, rule, rule_index: index }: MatchStoppedData): string {
+  const text = MATCH_STOP_TEXT[cause] ?? cause
+  if (rule !== null) return `${text} at rule "${rule}"`
+  return index === null ? text : `${text} at rule [${String(index)}]`
 }
 
 // ---------------------------------------------------------------------------
@@ -160,8 +188,17 @@ export function EvidenceChain({ chain }: EvidenceChainProps) {
   const approval = isApprovalContextData(chain.approval) ? chain.approval : null
   const session = isSessionBlockData(chain.session) ? chain.session : null
 
+  const matchStopped = isMatchStoppedData(chain.match_stopped) ? chain.match_stopped : null
+
   const hasContent =
-    evidence || dependencies || rateLimit || spendLimit || breakGlass || approval || session
+    evidence ||
+    dependencies ||
+    rateLimit ||
+    spendLimit ||
+    breakGlass ||
+    approval ||
+    session ||
+    matchStopped
   if (!hasContent) return null
 
   return (
@@ -176,6 +213,17 @@ export function EvidenceChain({ chain }: EvidenceChainProps) {
             <span className="text-xs text-gray-700">
               {session.unresolved ? 'Unresolved' : 'Resolved'} (tried: {session.tried})
             </span>
+          </div>
+        </div>
+      )}
+
+      {/* Matching gave no answer, so the call was refused. */}
+      {matchStopped && (
+        <div>
+          <p className="mb-1.5 text-xs font-medium text-gray-500">Rule Matching</p>
+          <div className="flex items-center gap-2">
+            <XIcon />
+            <span className="text-xs text-gray-700">{matchStopText(matchStopped)}</span>
           </div>
         </div>
       )}

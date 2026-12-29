@@ -80,7 +80,7 @@ import type { GovernedForwarderOptions } from './policy/governed-forwarder.js'
 import { compileSessionIdentity } from './mcp/session-resolver.js'
 import { startAnnotationPrimeLoop } from './policy/annotation-prime-loop.js'
 import type { AnnotationPrimeController } from './policy/annotation-prime-loop.js'
-import { classifySurface, formatCoverageLine, formatSurfaceLine } from './policy/surface.js'
+import { classifyLiveSurface, formatCoverageLine, formatSurfaceLine } from './policy/surface.js'
 import type { SurfaceDoor } from './policy/surface.js'
 import {
   buildPolicyStatus,
@@ -1087,7 +1087,7 @@ async function startCommand(configPath: string, options: StartOptions): Promise<
   }
   let currentPolicy: CompiledPolicy = policy
   const classifyCurrentSurface = (activePolicy: CompiledPolicy) =>
-    classifySurface({
+    classifyLiveSurface({
       doors: surfaceDoors(),
       policy: activePolicy,
       environment: config.environment,

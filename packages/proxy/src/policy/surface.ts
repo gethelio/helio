@@ -24,6 +24,7 @@ import { matchRule } from './matchers.js'
 import { evaluatePolicy } from './engine.js'
 import type { PolicyDecision } from './engine.js'
 import { stricterDecision } from './decision-pipeline.js'
+import { withMatchDeadline } from './match-deadline.js'
 import type { CompiledBudget } from '../budget/types.js'
 
 // ---------------------------------------------------------------------------
@@ -63,6 +64,7 @@ export type SurfaceDoor =
       readonly unavailable: string
     }
   | { readonly kind: 'adapter'; readonly origin: string; readonly tools: readonly SurfaceTool[] }
+  | { readonly kind: 'adapter'; readonly origin: string; readonly unavailable: string }
 
 export interface SurfaceInput {
   readonly doors: readonly SurfaceDoor[]
@@ -231,7 +233,8 @@ function foldEffectiveAction(
       : false
   const isDestructive = baselineDestructive || currentDestructive
   let flagged = false
-  if (isDestructive && !decision.matchedRule && policy.flagDestructive) {
+  // As in `decide()`, nothing below loosens the deny of a stopped evaluation.
+  if (isDestructive && !decision.matchedRule && !decision.stopped && policy.flagDestructive) {
     flagged = true
     if (policy.flagDestructive === 'require_approval') {
       action = 'require_approval'
@@ -239,7 +242,10 @@ function foldEffectiveAction(
     }
   }
 
-  if (tool.drifted && driftMode !== 'log') {
+  if (
+    tool.drifted &&
+    (driftMode === 'block' || (driftMode === 'require_approval' && !decision.stopped))
+  ) {
     action = driftMode === 'block' ? 'deny' : 'require_approval'
     source = 'drift'
   }
@@ -294,6 +300,43 @@ function classifyPair(
     effective_action: fold.effective_action,
     effective_source: fold.effective_source,
   }
+}
+
+/** Longest the running proxy spends on one surface report, in milliseconds. */
+const SURFACE_DEADLINE_MS = 1_000
+
+/**
+ * `classifySurface` for the running proxy, where upstreams and adapters chose
+ * the tool names and every request waits for the report. A report that was
+ * stopped lists each door as unavailable, with the reason. A name that takes
+ * longer than one call's limit, but not the report's, is classified as if a
+ * call with it would finish.
+ */
+export function classifyLiveSurface(input: SurfaceInput): SurfaceReport {
+  return withMatchDeadline(
+    () => classifySurface(input),
+    ({ cause }) => {
+      const unavailable =
+        cause === 'no_descriptors'
+          ? 'too few free file descriptors to check the listed tool names'
+          : 'a rule could not be matched against the listed tool names in time'
+      return classifySurface({
+        ...input,
+        doors: input.doors.map(
+          (door): SurfaceDoor =>
+            door.kind === 'adapter'
+              ? { kind: 'adapter', origin: door.origin, unavailable }
+              : {
+                  kind: 'upstream',
+                  name: door.name,
+                  ...(door.label !== undefined && { label: door.label }),
+                  unavailable,
+                },
+        ),
+      })
+    },
+    SURFACE_DEADLINE_MS,
+  )
 }
 
 /**

@@ -27,9 +27,16 @@ import { DefinitionBudget, ToolAnnotationCache } from '../policy/annotation-cach
 import type { SurfaceTool } from '../policy/surface.js'
 import type { ToolDriftChange } from '../policy/annotation-cache.js'
 import { resolvePath, matchMetadata } from '../policy/matchers.js'
+import { matchStoppedBlock } from '../policy/engine.js'
+import { MATCH_STOP_REASON, matchStopWarning, withMatchDeadline } from '../policy/match-deadline.js'
+import type { MatchStop } from '../policy/match-deadline.js'
 import { canonicalize } from '../util/canonical-json.js'
 import { snapshotValue } from '../util/snapshot.js'
-import { KILL_SWITCH_MESSAGE, buildKillSwitchFeedback } from '../feedback/self-repair.js'
+import {
+  KILL_SWITCH_MESSAGE,
+  MATCH_STOPPED_SUGGESTION,
+  buildKillSwitchFeedback,
+} from '../feedback/self-repair.js'
 import type { EvidenceStore } from '../evidence/store.js'
 import type { AuditWriter } from '../audit/writer.js'
 import type { AuditRecord, AuditRecordInput } from '../audit/types.js'
@@ -626,7 +633,7 @@ export class GovernanceService {
     // cannot sequence them and the host executes after the one resolution.
     let budgetsBlock: Array<Record<string, unknown>> | undefined
     let budgetDryRunOk = true
-    let budgetDenial: { breached: string[]; invalid: string[] } | undefined
+    let budgetDenial: { breached: string[]; invalid: string[]; stopped: string[] } | undefined
     /** Set when require_approval breaches ride the call's native ticket. */
     let budgetBreachContexts: BudgetBreachContext[] | undefined
     /**
@@ -706,7 +713,12 @@ export class GovernanceService {
             wire = 'budget_exceeded'
             budgetDenial = {
               breached: overspent.map((entry) => entry.budget.name),
-              invalid: failures.map((failure) => failure.budget.name),
+              invalid: failures
+                .filter((failure) => failure.reason === 'invalid_amount')
+                .map((failure) => failure.budget.name),
+              stopped: failures
+                .filter((failure) => failure.reason === 'match_stopped')
+                .map((failure) => failure.budget.name),
             }
             // The peek denied for real (never for dry-run, whose guard we
             // are inside). Invalid-amount failures never emit — an
@@ -785,13 +797,17 @@ export class GovernanceService {
       // describes the RULE, not the budget that denied the call.
       responseBody['feedback'] = {
         message:
-          budgetDenial.invalid.length > 0
-            ? `Budget ${budgetDenial.invalid.map((n) => `"${n}"`).join(', ')} could not read a valid spend amount from this call`
-            : `Budget ${budgetDenial.breached.map((n) => `"${n}"`).join(', ')} would be exceeded by this call`,
+          budgetDenial.stopped.length > 0
+            ? `Matching this call against budget ${budgetDenial.stopped.map((n) => `"${n}"`).join(', ')} could not be completed`
+            : budgetDenial.invalid.length > 0
+              ? `Budget ${budgetDenial.invalid.map((n) => `"${n}"`).join(', ')} could not read a valid spend amount from this call`
+              : `Budget ${budgetDenial.breached.map((n) => `"${n}"`).join(', ')} would be exceeded by this call`,
         suggestion:
-          budgetDenial.invalid.length > 0
-            ? 'Retry with a non-negative finite amount in the expected field.'
-            : 'Wait for the window to reset or reduce the amount.',
+          budgetDenial.stopped.length > 0
+            ? MATCH_STOPPED_SUGGESTION
+            : budgetDenial.invalid.length > 0
+              ? 'Retry with a non-negative finite amount in the expected field.'
+              : 'Wait for the window to reset or reduce the amount.',
       }
     }
     if (capacityLabel !== undefined) {
@@ -850,6 +866,7 @@ export class GovernanceService {
         flaggedDestructive: pipeline.flaggedDestructive,
         dryRun: wire === 'dry_run',
         recordKind: 'tool_call',
+        ...(decision.stopped && { matchStopped: decision.stopped }),
         // A CLONE, for the same reason budgetsAtEvaluate is one below:
         // limitsBlock is also the response's `limits`, and the audit writer
         // buffers records by reference until flush — a direct embedder
@@ -1281,6 +1298,7 @@ export class GovernanceService {
       flaggedDestructive: false,
       dryRun: false,
       recordKind: 'install_scan',
+      ...(verdict.stopped && { matchStopped: verdict.stopped }),
     })
     this.remember(evaluationId, {
       auditRecordId: auditId,
@@ -1307,24 +1325,52 @@ export class GovernanceService {
     decision: 'allow' | 'deny'
     matchedRule?: CompiledInstallRule
     reason: string
+    stopped?: MatchStopped
   } {
     const install = this.policy.install
     if (!install) {
       return { decision: 'allow', reason: 'no install-time rules defined' }
+    }
+    if (install.rules.length === 0) {
+      return {
+        decision: install.defaultAction,
+        reason: `No matching install rule; default ${install.defaultAction}`,
+      }
     }
     const metadataView =
       req.agent_id != null
         ? { ...(req.metadata ?? {}), agent_id: req.agent_id }
         : (req.metadata ?? undefined)
 
-    for (const rule of install.rules) {
-      if (matchInstallRule(rule, req.package, metadataView)) {
-        const label = rule.name ? `"${rule.name}"` : `install_rule[${String(rule.index)}]`
-        return {
-          decision: rule.action === 'deny_install' ? 'deny' : 'allow',
-          matchedRule: rule,
-          reason: `Matched ${label} → ${rule.action}`,
-        }
+    let current: CompiledInstallRule | undefined
+    const matched = withMatchDeadline<
+      { readonly rule: CompiledInstallRule | undefined } | MatchStop
+    >(
+      () => ({
+        rule: install.rules.find((rule) => {
+          current = rule
+          return matchInstallRule(rule, req.package, metadataView)
+        }),
+      }),
+      (stop) => stop,
+    )
+    if ('cause' in matched) {
+      const label = current?.name ? `"${current.name}"` : `[${String(current?.index ?? 0)}]`
+      // eslint-disable-next-line no-console -- Intentional operational warning
+      console.error(matchStopWarning(`install rule ${label}`, matched))
+      return {
+        decision: 'deny',
+        reason: MATCH_STOP_REASON[matched.cause],
+        stopped: { ...matched, rule: current },
+      }
+    }
+    const { rule } = matched
+    if (rule) {
+      const label = rule.name ? `"${rule.name}"` : `install_rule[${String(rule.index)}]`
+      return {
+        decision: rule.action === 'deny_install' ? 'deny' : 'allow',
+        matchedRule: rule,
+        reason: `Matched ${label} → ${rule.action}`,
       }
     }
     return {
@@ -2052,6 +2098,12 @@ export class GovernanceService {
         session: { unresolved: true, tried: this.session.strategySummary },
       }
     }
+    if (args.matchStopped) {
+      evidenceChain = {
+        ...(evidenceChain ?? {}),
+        match_stopped: matchStoppedBlock(args.matchStopped),
+      }
+    }
     if (args.sidebandUnreported) {
       evidenceChain = {
         ...(evidenceChain ?? {}),
@@ -2126,6 +2178,8 @@ export class GovernanceService {
 // Free helpers
 // ---------------------------------------------------------------------------
 
+type MatchStopped = Parameters<typeof matchStoppedBlock>[0]
+
 interface WriteAuditArgs {
   /** Caller-supplied record id (pre-allocated when ledger rows reference it). */
   id?: string
@@ -2146,6 +2200,8 @@ interface WriteAuditArgs {
   matchedRuleIndex: number | null
   flaggedDestructive: boolean
   dryRun: boolean
+  /** Set when the call was refused because its matching gave no answer. */
+  matchStopped?: MatchStopped
   recordKind: AuditRecord['record_kind']
   limitsChain?: Record<string, unknown>
   approvalStatus?: string | null
@@ -2384,7 +2440,8 @@ function budgetFailureBlock(failure: BudgetChargeFailure): Record<string, unknow
     window: failure.budget.windowRaw,
     on_exceed: failure.budget.onExceed,
     allowed: false,
-    reason: 'invalid_amount',
+    reason: failure.reason,
+    ...(failure.cause && { cause: failure.cause }),
     reset_at_ms: failure.resetAtMs,
   }
 }
