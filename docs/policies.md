@@ -139,6 +139,7 @@ To keep a pattern fast:
 
 - Write a repeated choice as one character class: `^[a-z\d]+$`, not `^([a-z]+|\d)+$`.
 - Anchor a regex at the start with `^`, or use `contains` to look for a fixed text.
+- Use at most one `.*` in a regex. With two, a regex anchored at the start is still slow.
 - Use one `*` in a glob, and list other tools in rules of their own.
 
 Multiple conditions on the same or different fields are AND-combined:
