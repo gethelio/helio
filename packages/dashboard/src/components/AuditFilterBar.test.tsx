@@ -284,10 +284,10 @@ describe('AuditFilterBar', () => {
     expect(option.getAttribute('value')).toBe('tool_name_too_long')
   })
 
-  it('exposes a Tool Name Control Character block-reason option', () => {
+  it('exposes a Tool Name Malformed block-reason option', () => {
     renderBar()
-    const option = screen.getByRole('option', { name: 'Tool Name Control Character' })
-    expect(option.getAttribute('value')).toBe('tool_name_control_character')
+    const option = screen.getByRole('option', { name: 'Tool Name Malformed' })
+    expect(option.getAttribute('value')).toBe('tool_name_malformed')
   })
 
   it('renders an origin free-text input and a record-kind select, calling setFilter (#16)', () => {

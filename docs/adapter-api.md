@@ -53,7 +53,7 @@ The annotation cache keeps its own copy of each `tool` definition it baselines: 
   "agent_id": "main",                    // optional, ≤128 chars
   "session_id": "oc-session-1",          // optional, ≤256 chars; required for evidence/dependency rules and, under session.on_unresolved: deny, for session-keyed limits/budgets. A whitespace-only value is treated as absent.
   "tool": {
-    "name": "send_message",              // required, ≤256 chars, no control characters
+    "name": "send_message",              // required, ≤256 chars, not malformed
     "description": "…",                  // optional ┐ full definition enables the drift guard
     "input_schema": { },                 // optional ┤
     "annotations": { "destructiveHint": false } // optional ┘
@@ -196,7 +196,7 @@ Evaluates a package/skill install against the operator's `policies.install` rule
 { "evaluation_id": "…", "decision": "deny", "reason": "Matched \"block-evil\" → deny_install", "matched_rule": "block-evil", "matched_rule_index": 0, "feedback": { "message": "…" } }
 ```
 
-Install rules can match on the package `name` (glob; at most 1,024 characters, a longer one, or one with a control character, is a `400`), `source`, and `metadata.*` context (the same well-known keys). `metadata.agent_id` is rejected here too (see `/evaluate`).
+Install rules can match on the package `name` (glob; at most 1,024 characters, a longer or [malformed](./audit.md#malformed-tool-names) one is a `400`, so send a local path in `spec`, not in `name`), `source`, and `metadata.*` context (the same well-known keys). `metadata.agent_id` is rejected here too (see `/evaluate`).
 
 ## Approvals
 

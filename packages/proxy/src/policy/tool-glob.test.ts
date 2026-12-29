@@ -41,7 +41,7 @@ function matchers(glob: string): Readonly<Record<string, Test>> {
 describe.each(['rule', 'install', 'budget'])('tool globs in a %s', (kind) => {
   const matches = (glob: string, name: string): boolean | undefined => matchers(glob)[kind]?.(name)
 
-  it.each(['*', '**'])('%s alone matches every name', (glob) => {
+  it.each(['*', '**', '***'])('%s alone matches every name', (glob) => {
     for (const name of [
       'send_email',
       'github/create_issue',

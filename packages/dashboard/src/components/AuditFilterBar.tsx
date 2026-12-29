@@ -74,7 +74,7 @@ const BLOCK_REASON_FILTERS: ReadonlyArray<{ label: string; value: string | null 
   { label: 'Install Denied', value: 'install_denied' },
   { label: 'Missing Tool Name', value: 'missing_tool_name' },
   { label: 'Tool Name Too Long', value: 'tool_name_too_long' },
-  { label: 'Tool Name Control Character', value: 'tool_name_control_character' },
+  { label: 'Tool Name Malformed', value: 'tool_name_malformed' },
   { label: 'Header Mismatch', value: 'header_mismatch' },
   { label: 'Rate Limited', value: 'rate_limited' },
   { label: 'Spend Limited', value: 'spend_limited' },

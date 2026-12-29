@@ -3,7 +3,7 @@ import type { Context } from 'hono'
 import { z } from 'zod'
 import { createHash } from 'node:crypto'
 import type { GovernanceService } from './governance-service.js'
-import { hasControlCharacter, MAX_TOOL_NAME_LENGTH } from '../mcp/tool-name.js'
+import { isMalformedName, MAX_TOOL_NAME_LENGTH } from '../mcp/tool-name.js'
 import { canonicalize } from '../util/canonical-json.js'
 import { formatZodErrors } from '../util/format-zod-errors.js'
 
@@ -28,8 +28,8 @@ const nameSchema = (maxLength: number) =>
     .string()
     .min(1)
     .max(maxLength)
-    .refine((name) => !hasControlCharacter(name), {
-      message: 'must not contain control characters',
+    .refine((name) => !isMalformedName(name), {
+      message: 'must not contain control characters, outer whitespace, or . and .. segments',
     })
 
 const toolDefinitionSchema = z.object({

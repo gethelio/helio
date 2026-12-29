@@ -151,9 +151,11 @@ describe('ToolAnnotationCache limits', () => {
     expect(cache.snapshotTools().map((tool) => tool.name)).toEqual([longest])
   })
 
-  it('ignores a listed name with a control character, which no call may carry', () => {
+  it('ignores a malformed listed name, which no call may carry', () => {
     const cache = new ToolAnnotationCache()
-    const update = cache.update(listOf([{ name: 'a\nb' }, { name: 'team/a' }]))
+    const update = cache.update(
+      listOf([{ name: 'a\nb' }, { name: ' a' }, { name: '../a' }, { name: 'team/a' }]),
+    )
     expect(update).toMatchObject({ baselined: ['team/a'], drifted: [], unbaselined: 0 })
   })
 

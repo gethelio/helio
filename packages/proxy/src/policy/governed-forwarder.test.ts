@@ -1704,7 +1704,7 @@ describe('GovernedForwarder', () => {
       evidenceStore.close()
     })
 
-    it.each(['\ndelete_x', 'delete_\nx', 'delete_x\u2028'])(
+    it.each(['\ndelete_x', 'delete_\nx', 'delete_x\u2028', ' delete_x', 'team/../delete_x'])(
       'refuses the name %j, which a glob could miss, before evaluation',
       async (name) => {
         const inner = mockForwarder()
@@ -1726,17 +1726,17 @@ describe('GovernedForwarder', () => {
         expect(inner.forward).not.toHaveBeenCalled()
         const error = errorFromResult(result)
         expect(error.code).toBe(-32602)
-        expect(error.message).toBe('tools/call params.name contains a control character')
+        expect(error.message).toBe('tools/call params.name is malformed')
         expect(error.data).toMatchObject({
           blocked: true,
-          reason: 'tool_name_control_character',
+          reason: 'tool_name_malformed',
         })
         expect(auditWriter.pushImmediate).toHaveBeenCalledTimes(1)
         expect(auditWriter.pushImmediate.mock.calls[0]?.[0]).toMatchObject({
-          tool_name: '<tool_name_control_character>',
+          tool_name: '<tool_name_malformed>',
           tool_input: { raw_params: params },
           policy_decision: 'rejected',
-          block_reason: 'tool_name_control_character',
+          block_reason: 'tool_name_malformed',
           matched_rule: null,
         })
       },
