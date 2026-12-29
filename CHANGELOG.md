@@ -2332,7 +2332,8 @@ Helio's first public release.
 - Secret scanning is now part of the default quality gate (pre-commit + CI),
   designed to prevent accidental credential commits before merge.
 
-[Unreleased]: https://github.com/gethelio/helio/compare/v0.18.3...HEAD
+[Unreleased]: https://github.com/gethelio/helio/compare/v0.18.4...HEAD
+[0.18.4]: https://github.com/gethelio/helio/compare/v0.18.3...v0.18.4
 [0.18.3]: https://github.com/gethelio/helio/compare/v0.18.2...v0.18.3
 [0.18.2]: https://github.com/gethelio/helio/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/gethelio/helio/compare/v0.18.0...v0.18.1
