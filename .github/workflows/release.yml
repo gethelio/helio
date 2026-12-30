@@ -14,6 +14,11 @@ on:
 # tags. Never push the same tag again while a run is in progress, and do not
 # add a workflow_dispatch on a tag ref to this file: either joins this group
 # and cancels a release in flight.
+#
+# No job here uses a GitHub Actions cache: it is shared with the CI runs on
+# main, and what a release publishes must not come from there. Two Docker setup
+# actions cache by default, so they are told not to. workflow-caches.test.ts
+# checks this.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: true
@@ -59,7 +64,6 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version-file: '.nvmrc'
-          cache: 'pnpm'
 
       - name: Setup Python
         uses: actions/setup-python@v7
@@ -136,7 +140,6 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version-file: '.nvmrc'
-          cache: 'pnpm'
           registry-url: 'https://registry.npmjs.org'
 
       - name: Upgrade npm for trusted publishing
@@ -217,7 +220,6 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version-file: '.nvmrc'
-          cache: 'pnpm'
 
       - name: Extract version from tag
         id: version
@@ -315,9 +317,13 @@ jobs:
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
+        with:
+          cache-image: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
+        with:
+          cache-binary: false
 
       - name: Login to GHCR
         uses: docker/login-action@v4
@@ -356,8 +362,6 @@ jobs:
           # assets.
           provenance: mode=max
           sbom: 'generator=docker/buildkit-syft-scanner:1.12.0'
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       # Read the SBOM attestations back from the registry, both platforms,
       # the way a consumer does, and assert each lists exactly the proxy's
@@ -402,7 +406,6 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version-file: '.nvmrc'
-          cache: 'pnpm'
 
       - name: Extract version from tag
         id: version
