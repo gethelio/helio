@@ -19,6 +19,13 @@ Maintainer notes:
 
 ## [Unreleased]
 
+### Security
+
+- **The Docker image carries pnpm 11.29.1** instead of 11.13.0, which has known
+  advisories, among them GHSA-vhr2-359g-qgjm and GHSA-288g-9q44-phgg (both high). They
+  concern installing packages, which the proxy never does. The npm package is not
+  affected.
+
 ## [0.18.4] - 2026-12-29
 
 ### Security
