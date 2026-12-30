@@ -99,6 +99,24 @@ The attribution fields and the context fields are optional-absent: `session_sour
 
 > **Note:** The sideband binds to `127.0.0.1` by default, which an external system cannot reach. If the callback comes from another host, set `dashboard.host` to a reachable interface — Helio warns at startup when a webhook channel is configured against a loopback-bound sideband. The dashboard must also stay enabled while a webhook channel is configured (`dashboard.enabled: false` plus a webhook channel is a startup error).
 
+#### Email approvals via webhook relay
+
+Helio does not include a native email approval channel. To deliver approvals by email, point a `webhook` channel at a small relay that you operate, which sends the email and calls Helio back.
+
+A typical relay flow is:
+
+1. Receive the webhook `approval_requested` payload and check its `x-helio-signature` header (see **HMAC signing** above).
+2. Send an email with the ticket summary and a link to a page on the relay. Put a random, single-use token in the link that expires at the ticket's `timeout_at`, never the API secret.
+3. When the recipient opens the link, show the ticket with **Approve** and **Deny** buttons. Opening the link must not decide anything: mail scanners and link previews open links on their own, and would approve the call.
+4. When the recipient presses a button, have the relay call the dashboard callback API with `Authorization: Bearer <secret>`, naming the person who decided:
+   - `POST /api/approvals/:id/approve` with `{ "approved_by": "alice@example.com" }`
+   - `POST /api/approvals/:id/deny` with `{ "denied_by": "alice@example.com", "reason": "Denied from email" }`
+5. Show the result that Helio returned. A `200` means the decision was recorded. A `409` means it was not, for example because the ticket was already resolved or had timed out.
+
+Keep the API secret on the relay only. It is the full operator credential, which also covers break-glass and the kill switch. The audit trail records the name the relay sends, so the relay must check who is acting.
+
+Approvals time out after 300 seconds by default, which is short for email. Set a longer `approval.timeout` on the rules that use this channel, and make sure the MCP client waits that long. The arguments in `tool_input` can hold sensitive data, so choose what the email includes.
+
 ### Slack
 
 The Slack channel sends a Block Kit message with interactive Approve and Deny buttons to a Slack channel. When a user clicks a button, Helio resolves the ticket and updates the message with the result. The card shows the arguments as JSON up to 2,000 characters; a longer value ends with an ellipsis, and the section is kept under Slack's 3,000-character limit.
