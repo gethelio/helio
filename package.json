@@ -24,13 +24,13 @@
     "prepare": "husky"
   },
   "devDependencies": {
-    "@eslint/js": "9.39.5",
-    "eslint": "9.39.5",
+    "@eslint/js": "10.0.1",
+    "eslint": "10.17.0",
     "eslint-plugin-react-hooks": "7.1.1",
     "husky": "9.1.7",
     "js-yaml": "4.3.3",
-    "prettier": "3.8.1",
-    "typescript": "5.9.3",
-    "typescript-eslint": "8.57.1"
+    "prettier": "3.10.3",
+    "typescript": "7.1.2",
+    "typescript-eslint": "8.77.0"
   }
 }
