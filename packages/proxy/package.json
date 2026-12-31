@@ -57,15 +57,15 @@
     "vitest": "4.1.12"
   },
   "dependencies": {
-    "@hono/node-server": "2.1.13",
-    "@slack/web-api": "7.19.0",
-    "better-sqlite3": "12.11.1",
-    "chokidar": "5.0.0",
-    "commander": "14.0.3",
-    "hono": "4.13.28",
-    "js-yaml": "4.3.3",
+    "@hono/node-server": "2.2.0",
+    "@slack/web-api": "8.10.0",
+    "better-sqlite3": "13.2.0",
+    "chokidar": "6.0.1",
+    "commander": "15.1.0",
+    "hono": "5.0.6",
+    "js-yaml": "5.6.1",
     "picomatch": "4.0.4",
-    "safe-regex2": "5.0.0",
+    "safe-regex2": "5.1.2",
     "zod": "4.6.7"
   }
 }
