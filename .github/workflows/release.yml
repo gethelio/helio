@@ -443,7 +443,7 @@ jobs:
         run: test -f sbom.json && test -f sbom-dashboard.json
 
       - name: Upload SBOM artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: sbom
           path: |
